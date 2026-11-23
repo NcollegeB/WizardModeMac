@@ -2,12 +2,12 @@
 
 Not in Deimos. When the wizard's level allows a new spell from his own school's trainer, the engine takes him to the trainer in Ravenwood, buys that spell, and asks the deck updater to rebuild the deck. Then questing goes on.
 
-**Status: tested offline only.** The spell lists and the window layout come from the installed game's own files, the decision logic runs against a stand-in for the trainer window (`Tests/Engine`), and the modules import cleanly inside the game's runtime. It has not yet been run against the live game. The first live run should be a dry run, and the first real purchase should be watched. What a dry run will tell us is listed at the end.
+**Status: the trainer window has not been read live yet.** The spell lists and the window layout come from the installed game's own files, the decision logic runs against a stand-in for the trainer window (`Tests/Engine`), and the modules import cleanly inside the game's runtime. One live dry run was made on November 23, 2026 (see the end); it did not get as far as the trainer. The first real purchase should be watched.
 
 ## What it does
 
 1. About every ten seconds, while Questing is on and the wizard is free and outdoors in Wizard City, it compares his level with the list for his school in `Engine/spell_plan.py`.
-2. If a listed spell is due, it uses the game's dorm button, walks out of the dorm into Ravenwood, and teleports to the trainer.
+2. If a listed spell is due, it goes home to the dorm (the game's dorm button, then the Home key if the button does nothing, then the button once more), walks out of the dorm into Ravenwood, and teleports to the trainer.
 3. It presses X, gets through a greeting or the NPC's menu, and reads the trainer window: each row's name, level, cost and whether the game has greyed it out, plus the training point counter.
 4. For each listed spell his level allows, in the game's order, it selects the row, checks the preview pane, presses Train, answers Yes to "Are you sure you want to add this spell to your spellbook?", and checks the result.
 5. It closes the window, records what it learned in `spell-training.json` in the run folder, and calls `deck_update.request_rebuild("spell learned: <name>")`.
@@ -72,6 +72,8 @@ It only acts while Questing is on, because it runs as a step of the questing loo
 | Event | Meaning |
 | --- | --- |
 | `spell_training_visit` | A visit starts: school, trainer, level, the spells it is after. |
+| `spell_training_travel` | Each try at going home: which way, whether the button was found, and the zone afterwards. |
+| `spell_training_travel_blocked` | It could not leave: the zone, and the names of the visible top-level windows, to see what was in the way. |
 | `spell_trainer_approach` | Where it stood, whether the interact prompt showed and whose it was. |
 | `spell_trainer_menu` | The NPC menu's entries, if one came up, and the one chosen. |
 | `spell_trainer_rows` | Every row as read: name, level, cost, greyed, the raw level and cost text, and the training points. |
@@ -99,3 +101,7 @@ These are read from the game's layout files but have not been seen live:
 6. Whether a learned spell disappears from the list or stays greyed. Both are handled.
 
 Only a real purchase can show what the game displays after Yes, and whether anything is left open that `close_trainer` does not close.
+
+## Live runs
+
+**November 23, 2026, 00:50 local, dry run.** Started from Cyclops Lane about a minute after a fresh login, game window in front. The engine read the school (Death) and level (6) and started a visit for Ghoul, which answers point 5 above. The dorm button was clicked once and the zone did not change in 40 seconds, so the visit ended with "could not get to Ravenwood" and nothing else was touched; the engine detached cleanly after 48 seconds. The same button had taken the wizard home in ten of ten earlier uses that night. Whether the button was found, or something was open over the HUD after the login, was not recorded. Since then the trip home tries the Home key as well and records what it saw.

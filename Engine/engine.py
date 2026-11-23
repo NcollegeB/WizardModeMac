@@ -271,7 +271,7 @@ async def leave_dorm(client) -> bool:
 
 
 spell_training.configure(emit=emit, state=state, flags=flags, run_dir=os.path.dirname(os.path.abspath(args.events)),
-                         go_to_dorm=go_to_dorm, leave_dorm=leave_dorm)
+                         dorm_button=DORM_BUTTON, leave_dorm=leave_dorm)
 
 
 async def guarded_auto_quest_solo(self, *args_, **kwargs):

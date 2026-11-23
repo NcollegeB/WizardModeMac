@@ -41,16 +41,16 @@ VISIT_SECONDS = 150.0   # under the engine's 180 s "nothing changed" limit, so a
 RECORD_FILE = "spell-training.json"
 
 _engine = {"emit": lambda kind, **data: None, "state": {}, "flags": {}, "run_dir": None,
-           "go_to_dorm": None, "leave_dorm": None}
+           "dorm_button": None, "leave_dorm": None}
 _run = {"checked": 0.0, "note": "", "said": set(), "failures": {}, "left_open": False}
 _sleep = asyncio.sleep
 _now = time.time
 
 
-def configure(emit, state, flags, run_dir, go_to_dorm=None, leave_dorm=None):
-    """Called once by engine.py. `go_to_dorm(client, health)` and `leave_dorm(client)` are the
-    engine's own way into Ravenwood (the game's dorm button, then out of the door)."""
-    _engine.update(emit=emit, state=state, flags=flags, run_dir=run_dir, go_to_dorm=go_to_dorm, leave_dorm=leave_dorm)
+def configure(emit, state, flags, run_dir, dorm_button=None, leave_dorm=None):
+    """Called once by engine.py. `dorm_button` is the window path of the game's dorm teleport
+    and `leave_dorm(client)` walks out of the dorm door; together they lead into Ravenwood."""
+    _engine.update(emit=emit, state=state, flags=flags, run_dir=run_dir, dorm_button=dorm_button, leave_dorm=leave_dorm)
     _run.update(checked=0.0, note="", said=set(), failures={}, left_open=False)
 
 
@@ -232,7 +232,7 @@ def _settle(records, key, record, plan, level, dry_run, outcome):
 
 async def _visit(game, plan, level, record, dry_run) -> dict:
     outcome = {"opened": False, "why": None, "results": [], "known": []}
-    if not await game.go_to_zone(plan["zone"]):
+    if not await _travel(game, plan["zone"]):
         outcome["why"] = "could not get to Ravenwood"
         return outcome
     opened, why = await _open_trainer(game, plan)
@@ -253,6 +253,39 @@ async def _visit(game, plan, level, record, dry_run) -> dict:
         if result["result"] in ("failed", "would train"):
             break  # after a surprise nothing more is clicked; a dry run stops where a real one would buy
     return outcome
+
+
+# The dorm button took the wizard home in ten of ten uses on 2026-11-22, and then did nothing
+# on the first live trainer visit, seconds after a fresh login. So it is tried, then the game's
+# own Home key (what Deimos's navigate_to_ravenwood presses), then the button once more, and
+# what happened is written down each time.
+WAYS_HOME = ("dorm button", "home key", "dorm button")
+
+
+async def _travel(game, zone) -> bool:
+    """Into Ravenwood: home to the dorm, then out of its door."""
+    here = await game.zone()
+    if here == zone:
+        return True
+    for attempt, how in enumerate(WAYS_HOME):
+        if here == DORM:
+            break
+        detail = await (game.press_dorm_button() if how == "dorm button" else game.press_home_key())
+        here = await game.wait_for_zone_change(here, 10)
+        _emit("spell_training_travel", attempt=attempt, how=how, detail=detail, zone=here)
+        if here == zone:
+            return True
+    if here != DORM:
+        _emit("spell_training_travel_blocked", zone=here, windows=await game.visible_windows())
+        return False
+    await game.leave_dorm()
+    for _ in range(40):
+        if await game.zone() == zone and not await game.loading():
+            await _sleep(2)
+            return True
+        await _sleep(0.5)
+    _emit("spell_training_travel_blocked", zone=await game.zone(), windows=await game.visible_windows())
+    return False
 
 
 def _ancestors(plan, spell) -> list:
@@ -444,20 +477,49 @@ class Game:
                 return len(await behavior.spell_id_list())
         return None
 
-    async def go_to_zone(self, zone) -> bool:
-        here = await self.zone()
-        if here == zone:
-            return True
-        if here != DORM:
-            await _engine["go_to_dorm"](self.client, await self.client.stats.current_hitpoints())
-        if await self.zone() == DORM:
-            await _engine["leave_dorm"](self.client)
-        for _ in range(40):
-            if await self.zone() == zone and not await self.client.is_loading():
-                await _sleep(2)
-                return True
+    async def loading(self) -> bool:
+        return await self.client.is_loading()
+
+    async def press_dorm_button(self) -> str:
+        from src.utils import get_window_from_path
+        button = await get_window_from_path(self.client.root_window, _engine["dorm_button"]) if _engine["dorm_button"] else None
+        if not button:
+            return "button not found"
+        shown = await button.is_visible()
+        await self.client.mouse_handler.click_window(button)
+        return "clicked" if shown else "clicked, though the game marks it hidden"
+
+    async def press_home_key(self) -> str:
+        from wizwalker import Keycode
+        await self.client.send_key(Keycode.HOME, 0.1)
+        await self.client.send_key(Keycode.HOME, 0.1)
+        return "pressed twice"
+
+    async def wait_for_zone_change(self, old, seconds) -> str:
+        """The zone after waiting for it to differ from `old` and finish loading."""
+        for _ in range(int(seconds * 2)):
             await _sleep(0.5)
-        return False
+            here = await self.zone()
+            if here not in (old, None) and not await self.client.is_loading():
+                return here
+        return await self.zone() or old
+
+    async def leave_dorm(self):
+        await _engine["leave_dorm"](self.client)
+
+    async def visible_windows(self) -> list:
+        """Names of the visible top-level windows, to see what is in the way when a click does nothing."""
+        out = []
+        with contextlib.suppress(Exception):
+            for child in await self.client.root_window.children():
+                name = await child.name()
+                if await child.is_visible():
+                    out.append(name)
+                if name == "WorldView":
+                    for inner in await child.children():
+                        if await inner.is_visible():
+                            out.append("WorldView/" + await inner.name())
+        return out[:80]
 
     async def approach(self, plan, attempt) -> dict:
         from wizwalker import XYZ

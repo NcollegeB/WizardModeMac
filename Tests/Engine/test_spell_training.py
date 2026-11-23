@@ -35,6 +35,7 @@ class FakeGame:
         self.buttons = [("leftButton", "<center>Yes</center>", True), ("rightButton", "<center>No</center>", True), ("centerButton", "OK", False)]
         self.charge_on_train = 0        # training points the "game" takes although the row said Free
         self.is_free = True
+        self.dorm_button_works, self.home_key_works = True, True
         self.window = self.box = False
         self.selected = None
         self.calls = []
@@ -49,10 +50,27 @@ class FakeGame:
     async def spell_count(self): return len(self.known)
     async def training_points(self): return self.points if self.window else None
 
-    async def go_to_zone(self, zone):
-        self.calls.append(("go", zone))
-        self.zone_now = zone
-        return True
+    async def loading(self): return False
+
+    async def press_dorm_button(self):
+        self.calls.append(("dorm button",))
+        if self.dorm_button_works:
+            self.zone_now = spell_training.DORM
+        return "clicked"
+
+    async def press_home_key(self):
+        self.calls.append(("home key",))
+        if self.home_key_works:
+            self.zone_now = spell_training.DORM
+        return "pressed twice"
+
+    async def wait_for_zone_change(self, old, seconds): return self.zone_now
+
+    async def leave_dorm(self):
+        self.calls.append(("leave dorm",))
+        self.zone_now = RAVENWOOD
+
+    async def visible_windows(self): return ["WorldView", "WorldView/windowHUD", "WorldView/SomePopup"]
 
     async def approach(self, plan, attempt):
         self.calls.append(("approach", plan["trainer"], attempt))
@@ -158,7 +176,8 @@ class SpellTrainingTests(unittest.TestCase):
         self.flags["spellTrainingDryRun"] = True
         game = FakeGame(level=6)
         self.assertTrue(self.run_step(game))
-        self.assertEqual(game.did("go"), [("go", RAVENWOOD)])
+        self.assertEqual(game.calls[:2], [("dorm button",), ("leave dorm",)])
+        self.assertEqual(game.zone_now, RAVENWOOD)
         self.assertEqual(game.did("select"), [("select", "Ghoul")])
         self.assertEqual(game.did("train"), [], "a dry run never presses Train")
         self.assertEqual(game.known, ["Dark Sprite"])
@@ -196,7 +215,7 @@ class SpellTrainingTests(unittest.TestCase):
         game = FakeGame(level=10)
         self.assertTrue(self.run_step(game))
         self.assertEqual(game.did("train"), [("train", "Ghoul"), ("train", "Dream Shield"), ("train", "Banshee")])
-        self.assertEqual(len(game.did("go")), 1)
+        self.assertEqual(len(game.did("leave dorm")), 1)
         self.assertEqual(self.record()["learned"], ["Ghoul", "Dream Shield", "Banshee"])
 
     def test_a_spell_already_known_costs_one_look_only(self):
@@ -292,7 +311,9 @@ class SpellTrainingTests(unittest.TestCase):
         busy = FakeGame(level=6)
         busy.is_free = False
         self.assertFalse(self.run_step(busy), "in a duel, loading or talking")
-        self.assertTrue(self.run_step(FakeGame(level=6, zone=spell_training.DORM)), "the dorm is a fine place to start from")
+        dorm = FakeGame(level=6, zone=spell_training.DORM)
+        self.assertTrue(self.run_step(dorm), "the dorm is a fine place to start from")
+        self.assertEqual(dorm.calls[0], ("leave dorm",))
         self.assertEqual(self.kinds().count("spell_training_visit"), 1)
 
     def test_unknown_school_and_indoor_trainers_do_nothing(self):
@@ -326,6 +347,28 @@ class SpellTrainingTests(unittest.TestCase):
         self.assertTrue(self.run_step(game))
         self.assertEqual(game.calls.count(("close",)), 2, "closed first, then the normal visit")
         self.assertEqual(game.known, ["Dark Sprite", "Ghoul"])
+
+    def test_the_home_key_is_the_second_way_into_the_dorm(self):
+        game = FakeGame(level=6)
+        game.dorm_button_works = False
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.calls[:3], [("dorm button",), ("home key",), ("leave dorm",)])
+        self.assertEqual(game.known, ["Dark Sprite", "Ghoul"])
+        ways = [(data["how"], data["zone"]) for kind, data in self.events if kind == "spell_training_travel"]
+        self.assertEqual(ways, [("dorm button", "WizardCity/WC_Streets/WC_Unicorn"), ("home key", spell_training.DORM)])
+
+    def test_a_visit_that_cannot_leave_reports_what_is_on_screen(self):
+        game = FakeGame(level=6)
+        game.dorm_button_works = game.home_key_works = False
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.calls, [("dorm button",), ("home key",), ("dorm button",)])
+        self.assertEqual(self.event("spell_training_travel_blocked")["windows"], ["WorldView", "WorldView/windowHUD", "WorldView/SomePopup"])
+        self.assertEqual(self.event("spell_training_done")["why"], "could not get to Ravenwood")
+
+    def test_starting_in_ravenwood_or_the_dorm_skips_the_trip_home(self):
+        there = FakeGame(level=6, zone=RAVENWOOD)
+        self.assertTrue(self.run_step(there))
+        self.assertEqual(there.calls[0], ("approach", "Malorn Ashthorn", 0))
 
     def test_the_toggle_off_never_touches_the_game(self):
         self.flags["spellTraining"] = False
