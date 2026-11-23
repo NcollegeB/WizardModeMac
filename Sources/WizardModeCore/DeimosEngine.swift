@@ -10,11 +10,14 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     public var potions: Bool
     /// Not in Deimos: below 70% health, stop questing, collect wisps and rest until back at 95%.
     public var healthGuard: Bool
+    /// Not in Deimos: with automatic login, close and restart a game whose screen has stood still
+    /// for three minutes while the engine also saw no progress. Off unless turned on.
+    public var restartFrozenGame: Bool
 
     public init(questing: Bool = true, combat: Bool = true, dialogue: Bool = true, sideQuests: Bool = true,
-                potions: Bool = true, healthGuard: Bool = true) {
+                potions: Bool = true, healthGuard: Bool = true, restartFrozenGame: Bool = false) {
         self.questing = questing; self.combat = combat; self.dialogue = dialogue; self.sideQuests = sideQuests
-        self.potions = potions; self.healthGuard = healthGuard
+        self.potions = potions; self.healthGuard = healthGuard; self.restartFrozenGame = restartFrozenGame
     }
 
     public init(from decoder: Decoder) throws {
@@ -25,13 +28,14 @@ public struct EngineFlags: Codable, Equatable, Sendable {
         sideQuests = try values.decodeIfPresent(Bool.self, forKey: .sideQuests) ?? true
         potions = try values.decodeIfPresent(Bool.self, forKey: .potions) ?? true
         healthGuard = try values.decodeIfPresent(Bool.self, forKey: .healthGuard) ?? true
+        restartFrozenGame = try values.decodeIfPresent(Bool.self, forKey: .restartFrozenGame) ?? false
     }
 
     /// Starting values for `Engine/engine.py`. The control file carries later changes.
     public var launchArguments: [String] {
         (questing ? ["--questing"] : []) + (combat ? ["--combat"] : []) + (dialogue ? ["--dialogue"] : [])
             + (sideQuests ? [] : ["--no-side-quests"]) + (potions ? [] : ["--no-potions"])
-            + (healthGuard ? [] : ["--no-health-guard"])
+            + (healthGuard ? [] : ["--no-health-guard"]) + (restartFrozenGame ? ["--restart-frozen-game"] : [])
     }
 }
 
@@ -60,6 +64,7 @@ public struct EngineStatus: Codable, Equatable, Sendable {
     public var sideQuests: Bool?
     public var potions: Bool?
     public var healthGuard: Bool?
+    public var restartFrozenGame: Bool?
     /// True while the health guard is holding questing.
     public var recovering: Bool?
     /// True when this engine was given a login and will restart the game by itself.
@@ -213,12 +218,15 @@ public final class DeimosEngine: @unchecked Sendable {
     public var stopFile: URL { runDirectory.appendingPathComponent("stop") }
     public var eventsFile: URL { runDirectory.appendingPathComponent("events.jsonl") }
     public var logFile: URL { runDirectory.appendingPathComponent("engine.log") }
+    /// Written by `ScreenWatchdog`, read by the engine.
+    public var screenReportFile: URL { runDirectory.appendingPathComponent("watchdog.json") }
 
     /// `withLogin` only says that a login will arrive on stdin. The login itself is never an argument.
     public func arguments(flags: EngineFlags, withLogin: Bool = false) -> [String] {
         [layout.runner.path, layout.script.path,
          "--events", eventsFile.path, "--stop", stopFile.path,
          "--control", controlFile.path, "--status", statusFile.path,
+         "--screen-report", screenReportFile.path,
          "--max-minutes", "0"] + flags.launchArguments + (withLogin ? ["--credentials-stdin"] : [])
     }
 

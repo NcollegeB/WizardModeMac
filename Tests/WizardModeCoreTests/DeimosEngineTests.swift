@@ -22,6 +22,7 @@ final class DeimosEngineTests: XCTestCase {
         XCTAssertEqual(EngineFlags().launchArguments, ["--questing", "--combat", "--dialogue"])
         XCTAssertEqual(EngineFlags(questing: false, combat: true, dialogue: false, sideQuests: false, potions: false, healthGuard: false).launchArguments,
                        ["--combat", "--no-side-quests", "--no-potions", "--no-health-guard"])
+        XCTAssertEqual(EngineFlags(restartFrozenGame: true).launchArguments.last, "--restart-frozen-game")
     }
 
     func testControlFileUsesTheKeysTheEngineReads() throws {
@@ -29,7 +30,8 @@ final class DeimosEngineTests: XCTestCase {
         let engine = DeimosEngine(layout: .checkout(root), runDirectory: root.appendingPathComponent("run"))
         try engine.setFlags(EngineFlags(questing: true, combat: false, dialogue: true, sideQuests: false))
         let object = try JSONSerialization.jsonObject(with: Data(contentsOf: engine.controlFile)) as? [String: Bool]
-        XCTAssertEqual(object, ["questing": true, "combat": false, "dialogue": true, "sideQuests": false, "potions": true, "healthGuard": true])
+        XCTAssertEqual(object, ["questing": true, "combat": false, "dialogue": true, "sideQuests": false, "potions": true, "healthGuard": true,
+                                "restartFrozenGame": false])
         let older = try JSONDecoder().decode(EngineFlags.self, from: Data(#"{"questing": false, "combat": true, "dialogue": true, "sideQuests": true}"#.utf8))
         XCTAssertEqual(older, EngineFlags(questing: false), "settings saved before the potion toggle existed still load")
     }
@@ -76,7 +78,7 @@ final class DeimosEngineTests: XCTestCase {
         let arguments = engine.arguments(flags: EngineFlags(questing: true, combat: true, dialogue: false, sideQuests: true))
         XCTAssertEqual(Array(arguments.prefix(2)), [layout.runner.path, layout.script.path])
         XCTAssertEqual(arguments.suffix(4), ["--max-minutes", "0", "--questing", "--combat"])
-        for (flag, file) in [("--events", engine.eventsFile), ("--stop", engine.stopFile), ("--control", engine.controlFile), ("--status", engine.statusFile)] {
+        for (flag, file) in [("--events", engine.eventsFile), ("--stop", engine.stopFile), ("--control", engine.controlFile), ("--status", engine.statusFile), ("--screen-report", engine.screenReportFile)] {
             let index = try XCTUnwrap(arguments.firstIndex(of: flag))
             XCTAssertEqual(arguments[index + 1], file.path)
         }

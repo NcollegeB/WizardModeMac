@@ -8,6 +8,7 @@ unmodified Quester, SprintyCombat and combat config from the pinned source.
 usage: engine.py --events out.jsonl --stop stopfile [--questing] [--combat] [--dialogue]
                  [--no-side-quests] [--until-objective-changes] [--max-minutes N]
                  [--control control.json] [--status status.json]
+                 [--screen-report watchdog.json] [--restart-frozen-game]
 
 --questing/--combat/--dialogue are the starting toggle values. While the engine
 runs, the control file can change them: {"questing": true, "combat": true,
@@ -27,6 +28,9 @@ in-game gold) unless --no-potions is given or the control file turns them off.
   wizard stops questing, collects health wisps, and rests where health regenerates
   (using the game's own dorm teleport if nothing else helps) until back at 95%.
   Deimos alone walks a low-level wizard without potions straight back into the fight.
+- screen watchdog (not in Deimos): see screen_watch.py. The app reports pop-ups, a still
+  screen and Wine crash boxes; the engine closes the pop-ups and crash boxes and, with
+  --restart-frozen-game and automatic login, restarts a frozen client.
 """
 import argparse
 import asyncio
@@ -42,6 +46,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bootstrap  # noqa: E402,F401
 import mac_adapter  # noqa: E402,F401
 import autologin  # noqa: E402
+import screen_watch  # noqa: E402
 
 from loguru import logger  # noqa: E402
 from wizwalker import XYZ, Keycode, utils  # noqa: E402
@@ -81,12 +86,15 @@ parser.add_argument("--max-minutes", type=float, default=30)
 parser.add_argument("--control")
 parser.add_argument("--status")
 parser.add_argument("--credentials-stdin", action="store_true")
+parser.add_argument("--screen-report", help="watchdog.json written by the app's screen watchdog")
+parser.add_argument("--restart-frozen-game", action="store_true")
 args = parser.parse_args()
 
 EVENTS = open(args.events, "a", encoding="utf-8")
 state = {"stop": None, "phase": "starting"}
 flags = {"questing": args.questing, "combat": args.combat, "dialogue": args.dialogue, "sideQuests": not args.no_side_quests,
-         "potions": not args.no_potions, "healthGuard": not args.no_health_guard}
+         "potions": not args.no_potions, "healthGuard": not args.no_health_guard,
+         "restartFrozenGame": args.restart_frozen_game}
 
 
 def emit(kind, **data):
@@ -649,7 +657,7 @@ async def watch_for_stall(client, now):
             recovery["active"], round(place.x / 50), round(place.y / 50), tuple(sorted(flags.items())))
     if mark != state.get("progress_mark"):
         state["progress_mark"] = mark
-        state["progress_at"] = clock
+        state["progress_at"] = state["changed_at"] = clock
         if stuck["text"] and not stuck["failed"] and clock - stuck["at"] > STUCK_SHOWN_SECONDS:
             stuck["text"] = None
     objective = now.get("objective") or state.get("quest_objective")  # the tracker reads empty while a zone loads
@@ -742,11 +750,48 @@ async def watchdog(client):
                 request_stop("objective changed")
         with contextlib.suppress(Exception):
             await watch_for_stall(client, now)
+        with contextlib.suppress(Exception):
+            await act_on_screen(client)
         changed = {k: v for k, v in now.items() if last.get(k) != v}
         if changed:
             emit("state", foreground=client.is_foreground, **changed)
             last = now
         await asyncio.sleep(0.5)
+
+
+screen = screen_watch.Watch()
+
+
+async def act_on_screen(client):
+    """Follow up on what the app's screen watchdog saw. See screen_watch.py."""
+    report = screen_watch.read_report(args.screen_report)
+    if report is None or state["phase"] != "running":
+        return
+    clock = time.time()
+    closed = await screen_watch.handle_popup(client, report, screen, emit, notify, now=clock)
+    if closed:
+        state["changed_at"] = clock  # a cleared pop-up is progress
+    idle = clock - state.get("changed_at", clock)
+    verdict = screen.freeze_verdict(report, idle, flags["restartFrozenGame"] and bool(state.get("autoLogin")))
+    if verdict is None:
+        return
+    frozen = round(float(report.get("frozenSeconds") or 0))
+    emit("screen_" + verdict, frozen_seconds=frozen, engine_idle_seconds=round(idle))
+    if verdict == "notice":
+        notify(f"The game screen has not changed for {frozen} seconds. It may have frozen.")
+    elif verdict == "restart":
+        ended = screen_watch.terminate_client(client.window_handle)
+        emit("frozen_client_closed", ok=ended)
+        notify("The game froze for 3 minutes, so it was closed and is being started again." if ended
+               else "The game looks frozen and could not be closed. It may need a hand.")
+
+
+async def sweep_crash_dialogs():
+    """For the engine's whole life: close Wine's crash box for the game whenever it shows."""
+    while True:
+        with contextlib.suppress(Exception):
+            screen_watch.close_crash_dialogs(emit)
+        await asyncio.sleep(5)
 
 
 async def refuse_other_world(*_args, **_kwargs):
@@ -977,6 +1022,7 @@ async def main():
     credentials = autologin.read_credentials_from_stdin() if args.credentials_stdin else None
     state["autoLogin"] = credentials is not None
     relaunches = []
+    sweeper = asyncio.create_task(sweep_crash_dialogs(), name="crash dialogs")
     while True:
         outcome = await session(credentials)
         if outcome != "client lost" or state["stop"] is not None:
@@ -996,6 +1042,7 @@ async def main():
         recovery["active"] = False
         emit("relaunching", attempt=len(relaunches))
         await asyncio.sleep(8)
+    sweeper.cancel()
     state["phase"] = "stopped"
     write_status()
 

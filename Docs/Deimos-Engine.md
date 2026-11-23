@@ -39,6 +39,7 @@
 15. **A wizard under the map is lifted** onto the nearest navigation point if he is more than 300 units below every one around him.
 16. **Messages to a dead client time out.** wizwalker's `SendMessageW` calls wait forever on a client whose window is gone; they now give up after two seconds so the engine can notice and recover.
 17. **Automatic login (optional).** The app saves the login in the macOS Keychain and passes it to the engine as one line on a pipe. The engine starts the client with wizwalker's `start_instance`, clicks and fills the login boxes (wizwalker's `instance_login` relies on a Tab this client ignores), presses Play, and repeats that after a crash, at most three times an hour. Starting the client directly skips the launcher's update step.
+18. **Screen watchdog (not in Deimos).** Memory reads only see windows whose names the code knows, so a pop-up such as the post-Team Up "endorse a wizard" panel could sit on screen while every loop waited behind it. While the engine runs, the app captures the game window every three seconds with ScreenCaptureKit (in the background, no pointer, no input) and writes `watchdog.json`: how long the picture has not changed, any pop-up it read, and any Wine "Program Error" crash box. The engine (`Engine/screen_watch.py`) then finds the game window that shows the pop-up's text and presses its closing button through the usual background mouse hook (Close, Not Now, No, Decline, Cancel, or a lone OK; never Accept, Yes, Join or Endorse), three tries at most before it tells the user. Endorsement, friend request, invitation and membership pop-ups are closed; disconnect messages and unknown boxes are only logged (and a disconnect is notified). A still screen counts as frozen only when the engine also saw no progress for most of that time, because macOS can stop redrawing a covered window: after 60 s the user is notified, and with "Restart the game if it freezes" on (needs automatic login, off by default) the client is closed after 3 minutes so automatic login starts it again. The engine closes Wine's crash box for the game whenever it shows, so a crashed client exits instead of keeping a dead window. Pictures of each new problem are kept in `run/watchdog/` (newest twelve). Toggle: "Watch the screen for pop-ups and freezes".
 
 Potions follow the Deimos defaults (use, and buy refills in the Commons from level 6).
 
@@ -53,7 +54,7 @@ WizardModeMac --engine-status
 WizardModeMac --engine-stop
 ```
 
-The app and the engine talk through three files in `~/Library/Application Support/WizardModeMac/run`: `control.json` (toggles, read by the engine twice a second), `status.json` (written by the engine) and `stop`. `events.jsonl` and `engine.log` in the same folder record each run. A second engine refuses to attach while one is running.
+The app and the engine talk through four files in `~/Library/Application Support/WizardModeMac/run`: `control.json` (toggles, read by the engine twice a second), `status.json` (written by the engine), `watchdog.json` (written by the app's screen watchdog) and `stop`. `events.jsonl` and `engine.log` in the same folder record each run. A second engine refuses to attach while one is running.
 
 ## Build and run
 

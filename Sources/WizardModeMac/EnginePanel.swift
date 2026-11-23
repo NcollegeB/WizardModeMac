@@ -1,3 +1,4 @@
+import CoreGraphics
 import Security
 import SwiftUI
 import WizardModeCore
@@ -10,6 +11,18 @@ final class EngineSession: ObservableObject {
     @Published private(set) var running = false
     @Published private(set) var message = ""
     @Published var autoLogin: Bool { didSet { UserDefaults.standard.set(autoLogin, forKey: Self.autoLoginKey) } }
+    /// The screen watchdog runs in this app while the engine runs. On unless turned off.
+    @Published var screenWatch: Bool {
+        didSet {
+            UserDefaults.standard.set(screenWatch, forKey: Self.screenWatchKey)
+            if screenWatch, !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
+            if !screenWatch { watchdog?.clear(); screenLine = "" }
+        }
+    }
+    @Published private(set) var screenLine = ""
+    private static let screenWatchKey = "screenWatch"
+    private let watchdog: ScreenWatchdog?
+    private var lastCrashBox: String?
     @Published private(set) var savedUsername: String?
     @Published var usernameField = ""
     @Published var passwordField = ""
@@ -27,10 +40,12 @@ final class EngineSession: ObservableObject {
            let saved = try? JSONDecoder().decode(EngineFlags.self, from: data) { flags = saved }
         else { flags = EngineFlags() }
         autoLogin = UserDefaults.standard.bool(forKey: Self.autoLoginKey)
+        screenWatch = UserDefaults.standard.object(forKey: Self.screenWatchKey) as? Bool ?? true
         let saved = LoginKeychain().savedUsername()
         savedUsername = saved
         usernameField = saved ?? ""
         engine = EngineLayout.locate().map { DeimosEngine(layout: $0) }
+        watchdog = engine.map { ScreenWatchdog(runDirectory: $0.runDirectory) }
         if engine == nil { message = EngineError.notInstalled.localizedDescription }
     }
 
@@ -86,6 +101,24 @@ final class EngineSession: ObservableObject {
         }
     }
 
+    /// Every three seconds while the engine runs: look at the game window and write what is
+    /// on it for the engine. It only looks; the engine does any clicking.
+    func watchScreen() async {
+        while !Task.isCancelled {
+            if running, screenWatch, let watchdog {
+                let report = await watchdog.tick()
+                screenLine = report.summary
+                if let box = report.crashDialog, box != lastCrashBox {
+                    Self.notify("Wizard101 crashed and shows a \u{201C}\(box)\u{201D} box. The engine will close it" + (autoLogin ? " and start the game again." : "."))
+                }
+                lastCrashBox = report.crashDialog
+            } else if !running, !screenLine.isEmpty {
+                watchdog?.clear(); screenLine = ""; lastCrashBox = nil
+            }
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+        }
+    }
+
     private func refresh() {
         guard let engine else { return }
         let latest = engine.status()
@@ -98,7 +131,8 @@ final class EngineSession: ObservableObject {
                 adopting = true
                 flags = EngineFlags(questing: latest.questing ?? flags.questing, combat: latest.combat ?? flags.combat,
                                     dialogue: latest.dialogue ?? flags.dialogue, sideQuests: latest.sideQuests ?? flags.sideQuests,
-                                    potions: latest.potions ?? flags.potions, healthGuard: latest.healthGuard ?? flags.healthGuard)
+                                    potions: latest.potions ?? flags.potions, healthGuard: latest.healthGuard ?? flags.healthGuard,
+                                      restartFrozenGame: latest.restartFrozenGame ?? flags.restartFrozenGame)
                 adopting = false
             }
         }
@@ -117,7 +151,8 @@ final class EngineSession: ObservableObject {
             // Toggles changed somewhere else (a terminal, another window): show what the engine has.
             let current = EngineFlags(questing: latest.questing ?? flags.questing, combat: latest.combat ?? flags.combat,
                                       dialogue: latest.dialogue ?? flags.dialogue, sideQuests: latest.sideQuests ?? flags.sideQuests,
-                                      potions: latest.potions ?? flags.potions, healthGuard: latest.healthGuard ?? flags.healthGuard)
+                                      potions: latest.potions ?? flags.potions, healthGuard: latest.healthGuard ?? flags.healthGuard,
+                                      restartFrozenGame: latest.restartFrozenGame ?? flags.restartFrozenGame)
             if current != flags { adopting = true; flags = current; adopting = false }
         }
         guard alive, !stopping, let latest else { return }
@@ -175,6 +210,10 @@ struct EnginePanel: View {
             Toggle("Accept side quests", isOn: $session.flags.sideQuests).disabled(!session.flags.dialogue).padding(.leading, 20)
             Toggle("Use and buy potions", isOn: $session.flags.potions)
             Toggle("Recover health before fights", isOn: $session.flags.healthGuard)
+            Toggle("Watch the screen for pop-ups and freezes", isOn: $session.screenWatch)
+            Toggle("Restart the game if it freezes", isOn: $session.flags.restartFrozenGame)
+                .disabled(!session.screenWatch || !session.autoLogin).padding(.leading, 20)
+                .help("Needs automatic login. After three minutes of a still screen and no progress, the game is closed and started again.")
             DisclosureGroup("Automatic login") {
                 VStack(alignment: .leading, spacing: 8) {
                     Toggle("Start the game, log in and recover after a crash", isOn: $session.autoLogin)
@@ -198,6 +237,9 @@ struct EnginePanel: View {
             }
             Divider()
             Text(session.message).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            if !session.screenLine.isEmpty {
+                Text(session.screenLine).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Spacer()
                 if session.running { Button("Stop") { session.stop() }.keyboardShortcut(.cancelAction) }
@@ -208,5 +250,6 @@ struct EnginePanel: View {
         }
         .padding(22).frame(width: 380)
         .task { await session.poll() }
+        .task { await session.watchScreen() }
     }
 }

@@ -1,0 +1,177 @@
+"""Offline tests for screen_watch.py: python3 -m unittest Engine/test_screen_watch.py"""
+import asyncio
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import screen_watch as sw  # noqa: E402
+
+
+class FakeWindow:
+    def __init__(self, name, text="", children=(), visible=True):
+        self._name, self._text, self._children, self._visible = name, text, list(children), visible
+
+    async def name(self):
+        return self._name
+
+    async def maybe_text(self):
+        return self._text
+
+    async def children(self):
+        return self._children
+
+    async def is_visible(self):
+        return self._visible
+
+
+class FakeMouse:
+    def __init__(self):
+        self.clicked = []
+
+    async def click_window(self, window):
+        self.clicked.append(window)
+
+
+class FakeClient:
+    def __init__(self, root):
+        self.root_window = root
+        self.mouse_handler = FakeMouse()
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+class TextMatching(unittest.TestCase):
+    def test_tags_are_ignored_and_ocr_noise_tolerated(self):
+        window = "<center>Would you like to endorse Test Spellwizard?</center>"
+        self.assertTrue(sw.text_matches("Would you like to endorse Test Spellwlzard?", window))
+
+    def test_unrelated_text_does_not_match(self):
+        self.assertFalse(sw.text_matches("Would you like to endorse Wizard?", "Defeat Skeletal Pirates in Unicorn Way"))
+
+    def test_a_short_common_word_alone_is_not_enough(self):
+        self.assertFalse(sw.text_matches("Close", "Close"))
+        self.assertTrue(sw.text_matches("Endorse this wizard", "Endorse"))
+
+
+class Buttons(unittest.TestCase):
+    def test_prefers_close_and_never_accepts(self):
+        buttons = [("a", "acceptButton", "Accept"), ("d", "declineButton", "Decline")]
+        self.assertEqual(sw.pick_close_button(buttons)[0], "d")
+        self.assertIsNone(sw.pick_close_button([("a", "leftButton", "Accept"), ("y", "rightButton", "Yes")]))
+
+    def test_ok_only_when_it_is_the_only_button(self):
+        self.assertEqual(sw.pick_close_button([("o", "centerButton", "OK")])[0], "o")
+        self.assertIsNone(sw.pick_close_button([("o", "leftButton", "OK"), ("y", "rightButton", "Endorse")]))
+        self.assertEqual(sw.pick_close_button([("o", "leftButton", "OK"), ("c", "rightButton", "Cancel")])[0], "c")
+
+    def test_unlabelled_close_button_found_by_name(self):
+        self.assertEqual(sw.pick_close_button([("e", "btnEndorse", "Endorse"), ("x", "CloseButton", "")])[0], "x")
+
+    def test_screen_label_is_used_when_it_is_safe(self):
+        buttons = [("n", "leftButton", "No"), ("l", "rightButton", "Not Now")]
+        self.assertEqual(sw.pick_close_button(buttons, preferred="Not Now")[0], "l")
+        self.assertEqual(sw.pick_close_button(buttons, preferred="Yes")[0], "l", "an unsafe label falls back to the usual order")
+
+
+def endorse_ui():
+    close = FakeWindow("CloseButton")
+    endorse = FakeWindow("EndorseButton", "Endorse")
+    panel = FakeWindow("EndorsementWindow", children=[
+        FakeWindow("Layout", children=[FakeWindow("txtMessage", "<center>Endorse a wizard you played with!</center>")]),
+        endorse, close])
+    hud = FakeWindow("WorldView", children=[FakeWindow("chat", "Wizard: hello"), panel])
+    return FakeWindow("root", children=[hud]), close, endorse
+
+
+class Popups(unittest.TestCase):
+    def test_finds_the_panel_that_shows_the_text_and_presses_close(self):
+        root, close, _ = endorse_ui()
+        client, events = FakeClient(root), []
+        report = {"popup": {"id": "p1", "kind": "endorse", "text": "Endorse a wizard you played with!"}}
+        pressed = run(sw.handle_popup(client, report, sw.Watch(), lambda k, **d: events.append(k), lambda t: None, now=100))
+        self.assertEqual(client.mouse_handler.clicked, [close])
+        self.assertEqual(pressed, "CloseButton")
+        self.assertIn("screen_popup_closed", events)
+
+    def test_hidden_panels_are_skipped(self):
+        root, _, _ = endorse_ui()
+        root._children[0]._children[1]._visible = False
+        self.assertIsNone(run(sw.find_popup(root, "Endorse a wizard you played with!")))
+
+    def test_does_not_climb_into_the_hud(self):
+        buttons = [FakeWindow(f"btn{i}Button", f"Thing {i}") for i in range(20)]
+        text = FakeWindow("label", "Endorse a wizard you played with!")
+        root = FakeWindow("root", children=[FakeWindow("WorldView", children=[FakeWindow("box", children=[text])] + buttons)])
+        self.assertIsNone(run(sw.find_popup(root, "Endorse a wizard you played with!")))
+
+    def test_retries_then_gives_up_and_tells_the_user(self):
+        client, notes = FakeClient(FakeWindow("root")), []
+        watch = sw.Watch()
+        report = {"popup": {"id": "p2", "kind": "friend", "text": "Wizard wants to be your friend"}}
+        for t in (0, 1, 5, 10, 15, 20):
+            run(sw.handle_popup(client, report, watch, lambda k, **d: None, notes.append, now=t))
+        self.assertEqual(watch.popup_attempts, sw.POPUP_ATTEMPTS)
+        self.assertEqual(len(notes), 1)
+
+    def test_unknown_boxes_are_only_reported(self):
+        root, _, _ = endorse_ui()
+        client, events, notes = FakeClient(root), [], []
+        report = {"popup": {"id": "p3", "kind": "disconnected", "text": "You have been disconnected"}}
+        run(sw.handle_popup(client, report, sw.Watch(), lambda k, **d: events.append(k), notes.append, now=1))
+        self.assertEqual(client.mouse_handler.clicked, [])
+        self.assertEqual(events, ["screen_popup_seen"])
+        self.assertEqual(len(notes), 1)
+
+
+class Freeze(unittest.TestCase):
+    def test_still_screen_with_engine_progress_is_not_a_freeze(self):
+        watch = sw.Watch()
+        self.assertEqual(watch.freeze_verdict({"frozenSeconds": 90}, 5, True), "static_but_moving")
+        self.assertIsNone(watch.freeze_verdict({"frozenSeconds": 200}, 5, True))
+
+    def test_notice_then_restart_only_when_allowed(self):
+        watch = sw.Watch()
+        self.assertIsNone(watch.freeze_verdict({"frozenSeconds": 30}, 30, True))
+        self.assertEqual(watch.freeze_verdict({"frozenSeconds": 70}, 70, True), "notice")
+        self.assertIsNone(watch.freeze_verdict({"frozenSeconds": 120}, 120, True))
+        self.assertEqual(watch.freeze_verdict({"frozenSeconds": 190}, 190, True), "restart")
+        self.assertIsNone(watch.freeze_verdict({"frozenSeconds": 400}, 400, True))
+        other = sw.Watch()
+        other.freeze_verdict({"frozenSeconds": 70}, 70, False)
+        self.assertIsNone(other.freeze_verdict({"frozenSeconds": 400}, 400, False))
+
+    def test_a_moving_screen_resets_the_episode(self):
+        watch = sw.Watch()
+        watch.freeze_verdict({"frozenSeconds": 70}, 70, False)
+        watch.freeze_verdict({"frozenSeconds": 0}, 0, False)
+        self.assertEqual(watch.freeze_verdict({"frozenSeconds": 70}, 70, False), "notice")
+
+
+class Report(unittest.TestCase):
+    def test_stale_or_broken_reports_are_ignored(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "watchdog.json")
+            self.assertIsNone(sw.read_report(path))
+            with open(path, "w") as f:
+                json.dump({"updated": 1000, "frozenSeconds": 5}, f)
+            self.assertEqual(sw.read_report(path, now=1005)["frozenSeconds"], 5)
+            self.assertIsNone(sw.read_report(path, now=1100))
+            with open(path, "w") as f:
+                f.write("{half")
+            self.assertIsNone(sw.read_report(path, now=1001))
+
+
+class CrashBox(unittest.TestCase):
+    def test_only_the_games_crash_box(self):
+        self.assertTrue(sw.is_crash_box("Program Error", ["The program WizardGraphicalClient.exe has encountered a serious problem"]))
+        self.assertFalse(sw.is_crash_box("Program Error", ["The program notepad.exe has encountered a serious problem"]))
+        self.assertFalse(sw.is_crash_box("Wizard101", ["WizardGraphicalClient.exe"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
