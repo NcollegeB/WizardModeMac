@@ -287,6 +287,13 @@ class SpellTrainingTests(unittest.TestCase):
         self.assertEqual(game.did("menu"), [("menu", "Train")])
         self.assertEqual(game.known, ["Dark Sprite", "Ghoul"])
 
+    def test_picks_the_unlabelled_entry_next_to_a_quest(self):
+        game = FakeGame(level=8, known=("Dark Sprite", "Ghoul"))
+        game.menu = ["The Buried Truth", ""]
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.did("menu"), [("menu", "")])
+        self.assertEqual(game.known, ["Dark Sprite", "Ghoul", "Dream Shield"])
+
     def test_a_menu_without_training_is_closed(self):
         game = FakeGame(level=6)
         game.menu = ["Quests", "Shop"]
@@ -418,6 +425,12 @@ class SpellPlanTests(unittest.TestCase):
         self.assertEqual(spell_plan.training_option(["Learn Spells"]), 0)
         self.assertIsNone(spell_plan.training_option(["Train", "Train pets"]))
         self.assertIsNone(spell_plan.training_option(["Quests", "Restrain"]))
+        self.assertEqual(spell_plan.training_option(["The Buried Truth", ""]), 1, "Malorn Ashthorn at level 8, as read live")
+        self.assertEqual(spell_plan.training_option(["The Buried Truth", "<string;GUI_Training>"]), 1)
+        self.assertEqual(spell_plan.training_option(["<string;GUI_Training>", "<string;GUI_RespecService>", "A Quest"]), 0)
+        self.assertIsNone(spell_plan.training_option(["", ""]), "two unlabelled entries: no guess")
+        self.assertIsNone(spell_plan.training_option([""]), "a lone unlabelled entry is not known to be training")
+        self.assertIsNone(spell_plan.training_option(["The Buried Truth", "Another Quest"]))
 
     def test_learned_needs_one_more_spell_at_the_expected_price(self):
         self.assertTrue(spell_plan.learned_confirmed(3, 4, 2, 2, 0, False))

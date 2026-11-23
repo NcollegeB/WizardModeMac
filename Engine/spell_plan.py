@@ -189,9 +189,27 @@ def yes_button(buttons) -> Optional[str]:
 
 
 def training_option(options) -> Optional[int]:
-    """Index of the NPC menu entry that opens training. `options` are the button texts."""
-    hits = [i for i, text in enumerate(options) if re.search(r"\btrain|\bspells?\b", clean(text), re.IGNORECASE)]
-    return hits[0] if len(hits) == 1 else None
+    """Index of the NPC menu entry that opens training. `options` are the raw button texts.
+
+    A trainer who also has a quest shows a menu: the quest's title, and the training entry.
+    Seen live on 2026-11-23, the training entry's text came back empty once layout tags were
+    removed, so three things are tried in order, each only if it points at exactly one entry:
+    a visible label saying train or spell; a label that is only a tag naming training (such
+    as <string;GUI_Training>); the one entry with no readable label among labelled ones.
+    """
+    labels = [clean(text) for text in options]
+    named = [i for i, label in enumerate(labels) if re.search(r"\btrain|\bspells?\b", label, re.IGNORECASE)]
+    if len(named) == 1:
+        return named[0]
+    if named:
+        return None
+    tagged = [i for i, text in enumerate(options) if not labels[i] and re.search(r"train", text or "", re.IGNORECASE)]
+    if len(tagged) == 1:
+        return tagged[0]
+    blank = [i for i, label in enumerate(labels) if not label]
+    if len(blank) == 1 and len(options) > 1 and not tagged:
+        return blank[0]
+    return None
 
 
 def learned_confirmed(spells_before: Optional[int], spells_after: Optional[int], points_before: Optional[int],

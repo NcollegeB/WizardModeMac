@@ -582,7 +582,7 @@ class Game:
         self._menu_buttons = []
         for button in await menu.get_windows_with_name("OptionButton"):
             if await button.is_visible():
-                self._menu_buttons.append((button, clean(await _text(button))))
+                self._menu_buttons.append((button, await _text(button)))  # raw: a label can be nothing but a tag
         return [text for _button, text in self._menu_buttons]
 
     async def choose_npc_menu(self, index):
