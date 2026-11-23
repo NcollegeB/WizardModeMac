@@ -276,7 +276,9 @@ async def guarded_auto_quest_solo(self, *args_, **kwargs):
         # next attempt does not start from the spot that led nowhere.
         await go_to_dorm(self.client, await self.client.stats.current_hitpoints())
         return
-    if await health_guard(self.client):
+    # Inside a Team Up instance the team is waiting on him and the dorm is not an option:
+    # resting there left him standing still after the live test, so the guard stands aside.
+    if not in_team_up_instance(await self.client.zone_name()) and await health_guard(self.client):
         return
     return await _auto_quest_solo(self, *args_, **kwargs)
 
@@ -486,7 +488,54 @@ TEAM_UP_BUTTON = ["WorldView", "NPCRangeWin", "imgBackground", "TeamUpButton"]  
 TEAM_UP_CONFIRM = ["WorldView", "TeamUpConfirmationWindow", "TeamUpConfirmationBackground", "TeamUpButton"]
 TEAM_UP_WAIT = 300
 TEAM_UP_ARMED_FOR = 45 * 60
-team_up = {"armed": None, "waiting": False, "status": None}
+TEAM_UP_JOIN_FIGHT_FOR = 180
+team_up = {"armed": None, "waiting": False, "status": None, "instance": None}
+
+
+def in_team_up_instance(zone) -> bool:
+    """True while the wizard is still inside the instance a Team Up loaded him into."""
+    if team_up["instance"] and zone not in (team_up["instance"], None):
+        emit("team_up_instance_left", instance=team_up["instance"], zone=zone)
+        team_up["instance"] = None
+    return bool(team_up["instance"]) and zone == team_up["instance"]
+
+
+async def join_team_fight(client):
+    """After a Team Up loads in, go to the fight instead of waiting for the team.
+
+    Live test 2026-11-23: the team loaded into Bastilla Gravewynd's instance and Wizard stood
+    at the entrance until the user walked him in. Teammates usually start the duel at the
+    boss; touching that duel circle joins it. Try the nearest mob first (Deimos's Auto Sigil
+    does the same after entering), then the quest marker, which points at the boss.
+    """
+    team_up["status"] = "Going to the Team Up fight"
+    started = time.time()
+    attempt = 0
+    await asyncio.sleep(2)
+    while time.time() - started < TEAM_UP_JOIN_FIGHT_FOR and state["stop"] is None and flags["questing"]:
+        if await client.in_battle():
+            emit("team_up_fight_joined", seconds=round(time.time() - started), attempts=attempt)
+            return True
+        if not await is_free(client):
+            await asyncio.sleep(0.5)
+            continue
+        attempt += 1
+        moved = False
+        with contextlib.suppress(Exception):
+            if attempt % 2 == 1:
+                moved = await SprintyClient(client).tp_to_closest_mob()
+            else:
+                await client.teleport(await client.quest_position.position())
+                moved = True
+        emit("team_up_go_to_fight", attempt=attempt, via="closest mob" if attempt % 2 == 1 else "quest marker", moved=moved)
+        for _ in range(6):  # step around so the circle notices him
+            if await client.in_battle():
+                break
+            await client.send_key(Keycode.W, 0.1)
+            await asyncio.sleep(0.4)
+        await asyncio.sleep(1.5)
+    emit("team_up_fight_not_found", seconds=round(time.time() - started), attempts=attempt)
+    return False
 
 
 async def note_duel_outcome(client, before):
@@ -572,7 +621,10 @@ async def try_team_up(client) -> bool:
             if await client.is_loading() or await client.zone_name() not in (zone, None):
                 while await client.is_loading():
                     await asyncio.sleep(0.2)
-                emit("team_up_joined", zone=await client.zone_name(), waited=round(time.time() - started))
+                team_up["instance"] = await client.zone_name()
+                emit("team_up_joined", zone=team_up["instance"], waited=round(time.time() - started),
+                     health=await client.stats.current_hitpoints())
+                await join_team_fight(client)
                 return True
             await asyncio.sleep(0.5)
         left = await leave_team_up_queue(client)
