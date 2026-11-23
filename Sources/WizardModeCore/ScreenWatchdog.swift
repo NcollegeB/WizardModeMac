@@ -183,6 +183,9 @@ public final class ScreenWatchdog: @unchecked Sendable {
     public let snapshotFolder: URL
     /// Text recognition is the costly part, so it runs less often than the freeze check.
     public var readEvery: TimeInterval = 6
+    /// When set, also keeps a plain picture of the game this often (in `snapshotFolder/periodic`).
+    public var periodicEvery: TimeInterval?
+    private var lastPeriodic = Date.distantPast
     private var trackers: [CGWindowID: FreezeTracker] = [:]
     private var lastRead = Date.distantPast
     private var popup: ScreenPopup?
@@ -227,6 +230,10 @@ public final class ScreenWatchdog: @unchecked Sendable {
         }
         let image = main.image
         report.windowSeen = true
+        if let every = periodicEvery, locked({ now.timeIntervalSince(lastPeriodic) >= every }) {
+            locked { lastPeriodic = now }
+            savePeriodic(image)
+        }
         report.frozenSeconds = main.still
         // A picture that has not changed since the last read has nothing new to read.
         let frozen = report.frozenSeconds
@@ -291,6 +298,21 @@ public final class ScreenWatchdog: @unchecked Sendable {
         guard let data = try? encoder.encode(report) else { return }
         try? FileManager.default.createDirectory(at: reportFile.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? data.write(to: reportFile, options: .atomic)
+    }
+
+    private func savePeriodic(_ image: CGImage) {
+        let folder = snapshotFolder.appendingPathComponent("periodic", isDirectory: true)
+        let files = FileManager.default
+        try? files.createDirectory(at: folder, withIntermediateDirectories: true)
+        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        let url = folder.appendingPathComponent("\(stamp).png")
+        if let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) {
+            CGImageDestinationAddImage(destination, image, nil)
+            CGImageDestinationFinalize(destination)
+        }
+        let saved = ((try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == "png" }.sorted { $0.lastPathComponent > $1.lastPathComponent }
+        for old in saved.dropFirst(40) { try? files.removeItem(at: old) }
     }
 
     /// Keeps a picture of each new problem (newest twelve) for working out what happened later.
