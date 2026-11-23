@@ -1,3 +1,4 @@
+import Security
 import SwiftUI
 import WizardModeCore
 
@@ -17,6 +18,7 @@ final class EngineSession: ObservableObject {
     private let engine: DeimosEngine?
     private var stopping = false
     private var adopting = false
+    private var lastLocalEdit = Date.distantPast
     private static let defaultsKey = "engineFlags"
 
     init() {
@@ -35,8 +37,17 @@ final class EngineSession: ObservableObject {
 
     func start() {
         guard let engine else { return }
-        let login = autoLogin ? keychain.load() : nil
-        if autoLogin, login == nil { message = "Automatic login is on but no login is saved (or Keychain access was refused)."; return }
+        var login: GameLogin?
+        if autoLogin {
+            let found = keychain.loadWithStatus()
+            login = found.login
+            if login == nil {
+                message = found.status == errSecItemNotFound
+                    ? "Automatic login is on but no login is saved."
+                    : "The Keychain would not hand over the saved login (status \(found.status)). Save it again from this window, then press Start."
+                return
+            }
+        }
         do {
             try engine.start(flags: flags, login: login)
             stopping = false; running = true; message = "Starting the engine…"
@@ -94,6 +105,13 @@ final class EngineSession: ObservableObject {
             running = false; stopping = false
             message = latest?.stopReason.map { "Stopped: \($0)" } ?? "Stopped"
         }
+        if alive, let latest, latest.phase == "running", Date().timeIntervalSince(lastLocalEdit) > 2 {
+            // Toggles changed somewhere else (a terminal, another window): show what the engine has.
+            let current = EngineFlags(questing: latest.questing ?? flags.questing, combat: latest.combat ?? flags.combat,
+                                      dialogue: latest.dialogue ?? flags.dialogue, sideQuests: latest.sideQuests ?? flags.sideQuests,
+                                      potions: latest.potions ?? flags.potions, healthGuard: latest.healthGuard ?? flags.healthGuard)
+            if current != flags { adopting = true; flags = current; adopting = false }
+        }
         guard alive, !stopping, let latest else { return }
         switch latest.phase {
         case "waiting for the game": message = "Waiting for Wizard101. Open the game and enter the world."
@@ -111,6 +129,7 @@ final class EngineSession: ObservableObject {
     private func flagsChanged() {
         if let data = try? JSONEncoder().encode(flags) { UserDefaults.standard.set(data, forKey: Self.defaultsKey) }
         guard running, !adopting, let engine else { return }
+        lastLocalEdit = Date()
         do { try engine.setFlags(flags) } catch { message = error.localizedDescription }
     }
 }
@@ -166,7 +185,7 @@ struct EnginePanel: View {
                 if session.running { Button("Stop") { session.stop() }.keyboardShortcut(.cancelAction) }
                 else { Button("Start") { session.start() }.keyboardShortcut(.defaultAction).disabled(!session.canStart) }
             }
-            Text("Runs Deimos in the background on the official game. Toggles apply immediately. Stays in Wizard City, one wizard, no speed changes. It hooks the game client, which can get an account banned.")
+            Text("Runs in the background on the official game. Toggles apply immediately. Stays in Wizard City, one wizard, no speed changes. It hooks the game client, which can get an account banned.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .padding(22).frame(width: 380)

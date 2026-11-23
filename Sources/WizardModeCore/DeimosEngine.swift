@@ -158,7 +158,7 @@ public enum EngineError: LocalizedError, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case .notInstalled: return "The Deimos engine files are missing. Rebuild the app with scripts/build-app.sh."
+        case .notInstalled: return "The engine files are missing. Rebuild the app with scripts/build-app.sh."
         case .gameMissing: return "The official Wizard101 app is not installed."
         case .alreadyRunning: return "The engine is already running."
         }

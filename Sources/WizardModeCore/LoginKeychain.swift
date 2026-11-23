@@ -45,18 +45,23 @@ public struct LoginKeychain: Sendable {
         return attributes[kSecAttrAccount as String] as? String
     }
 
-    public func load() -> GameLogin? {
+    public func load() -> GameLogin? { loadWithStatus().login }
+
+    /// The status tells a missing item (errSecItemNotFound) from a refused one. macOS ties an item to the
+    /// exact build that saved it, so a rebuilt app is asked again or refused.
+    public func loadWithStatus() -> (login: GameLogin?, status: OSStatus) {
         var request = query
         request[kSecReturnAttributes as String] = true
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        guard SecItemCopyMatching(request as CFDictionary, &result) == errSecSuccess,
+        let status = SecItemCopyMatching(request as CFDictionary, &result)
+        guard status == errSecSuccess,
               let item = result as? [String: Any],
               let username = item[kSecAttrAccount as String] as? String,
               let data = item[kSecValueData as String] as? Data,
-              let password = String(data: data, encoding: .utf8), !username.isEmpty, !password.isEmpty else { return nil }
-        return GameLogin(username: username, password: password)
+              let password = String(data: data, encoding: .utf8), !username.isEmpty, !password.isEmpty else { return (nil, status) }
+        return (GameLogin(username: username, password: password), status)
     }
 
     public func delete() { SecItemDelete(query as CFDictionary) }
