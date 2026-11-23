@@ -101,6 +101,9 @@ public actor OfficialWindowKeys {
     private var generation = 0
     private var releaseFailure: String?
     private var active: (action: OfficialKeyAction, signal: KeyCancellation, task: Task<OfficialKeyReceipt, Error>)?
+    // This caches identity metadata only. The C sender still uniquely rechecks
+    // PID/image/class/HWND/title/client/outer geometry on every pulse.
+    private var binding: (window: WizardWindow, target: RuntimeKeyWindow, verifiedAt: Date)?
 
     public init() {
         transport = BundledKeyTransport()
@@ -127,15 +130,26 @@ public actor OfficialWindowKeys {
         }
         busy = true
         let token = generation
-        defer { busy = false; active = nil }
+        var confirmed = false
+        defer {
+            busy = false; active = nil
+            if !confirmed { binding = nil }
+        }
 
-        let candidates = try await transport.inspect()
+        let target: RuntimeKeyWindow
+        if let cached = binding, cached.window == window,
+           (0...10).contains(Date().timeIntervalSince(cached.verifiedAt)) {
+            target = cached.target
+        } else {
+            binding = nil
+            let candidates = try await transport.inspect()
+            target = try Self.match(window, candidates: candidates)
+        }
         try Task.checkCancellation()
         guard token == generation, validate(window), background(window) else { throw OfficialKeyError.staleWindow }
         guard !action.requiresFocusEvidence || evidence?.permits(action, window: window, now: Date()) == true else {
             throw OfficialKeyError.refused("The keyboard focus observation expired before input.")
         }
-        let target = try Self.match(window, candidates: candidates)
         let background = self.background
         let signal = KeyCancellation(checkContext: {
             background(window) && (!action.requiresFocusEvidence || evidence?.permits(action, window: window, now: Date()) == true)
@@ -153,6 +167,8 @@ public actor OfficialWindowKeys {
             if token != generation || receipt.cancelled { throw CancellationError() }
             try Task.checkCancellation()
             if receipt.targetChanged || !validate(window) { throw OfficialKeyError.staleWindow }
+            binding = (window, target, Date())
+            confirmed = true
             return receipt
         } catch let error as OfficialKeyError {
             if case .releaseUnconfirmed(let reason) = error { releaseFailure = reason }
@@ -164,6 +180,7 @@ public actor OfficialWindowKeys {
     /// or throws a release error and blocks further keys. Inspection is read-only.
     public func stop() async throws {
         generation += 1
+        binding = nil
         guard let job = active else { return }
         job.signal.cancel()
         do {
