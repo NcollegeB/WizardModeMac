@@ -19,6 +19,7 @@ final class EngineSession: ObservableObject {
     private var stopping = false
     private var adopting = false
     private var lastLocalEdit = Date.distantPast
+    private var lastNoticeID = 0.0
     private static let defaultsKey = "engineFlags"
 
     init() {
@@ -102,8 +103,15 @@ final class EngineSession: ObservableObject {
             }
         }
         if !alive, running {
+            let asked = stopping || latest?.stopReason == "stop file"
             running = false; stopping = false
             message = latest?.stopReason.map { "Stopped: \($0)" } ?? "Stopped"
+            if !asked { Self.notify(latest?.stopReason.map { "The engine stopped: \($0)" } ?? "The engine stopped unexpectedly.") }
+        }
+        if alive, let notice = latest?.notice, notice.id != lastNoticeID {
+            // A notice from before this window opened is old news.
+            if Date().timeIntervalSince1970 - notice.id < 60 { Self.notify(notice.text) }
+            lastNoticeID = notice.id
         }
         if alive, let latest, latest.phase == "running", Date().timeIntervalSince(lastLocalEdit) > 2 {
             // Toggles changed somewhere else (a terminal, another window): show what the engine has.
@@ -119,11 +127,21 @@ final class EngineSession: ObservableObject {
         case "attaching": message = "Attaching to the game…"
         case "waiting for a wizard to enter the world": message = "Waiting for you to pick a wizard and enter the world."
         case "running":
-            message = latest.battle == true ? "In a duel"
+            message = latest.stuck != nil ? latest.stuck!
+                : latest.battle == true ? "In a duel"
                 : latest.recovering == true ? "Recovering health before the next fight" : "Running in the background"
         case "stopping": message = "Detaching from the game…"
         default: break
         }
+    }
+
+    /// Posted through the system's script runner, which needs no permission prompt of its own.
+    static func notify(_ text: String) {
+        let quoted = text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let run = Process()
+        run.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        run.arguments = ["-e", "display notification \"\(quoted)\" with title \"WizardModeMac\" sound name \"Glass\""]
+        try? run.run()
     }
 
     private func flagsChanged() {

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Send a snippet (stdin) to a running Engine/console.py and print its output.
-DIR="${ENGINE_CONSOLE_DIR:-$(cd "$(dirname "$0")/../.." && pwd)/.build/console4}"
+DIR="${ENGINE_CONSOLE_DIR:-$(cd "$(dirname "$0")/../.." && pwd)/.build/console5}"
 id="$(date +%s)-$$"
 cat > "$DIR/$id.tmp" && mv "$DIR/$id.tmp" "$DIR/$id.py"
 i=0

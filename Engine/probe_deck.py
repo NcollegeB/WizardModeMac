@@ -153,6 +153,7 @@ async def main():
         # As in the engine: the background mouse goes on once and stays on.
         await c.mouse_handler.__aenter__()
         held = True
+        await c.hook_handler.write_mouse_position(mac_adapter.PARKED, mac_adapter.PARKED)
         print("foreground:", c.is_foreground, "zone:", await c.zone_name(), "duel:", await c.in_battle(), "free:", await game.is_free())
         print("level:", await game.level(), "school:", repr(await game.school()), "school id:", await c.stats.school_id())
         print("trained spell ids from memory:", await game.spellbook_ids())

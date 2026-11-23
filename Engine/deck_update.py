@@ -560,6 +560,11 @@ class Game:
             await self._wait_page(False, 2.0)
         closed = not await self.page_open()
         self.ours = not closed
+        with contextlib.suppress(Exception):
+            # The builder hovers over cards without clicking, which leaves the engine's pointer
+            # in the game. Park it again so the player's own mouse works there.
+            import mac_adapter
+            await self.client.hook_handler.write_mouse_position(mac_adapter.PARKED, mac_adapter.PARKED)
         return closed
 
     async def refresh(self):

@@ -16,7 +16,9 @@ import time. Everything else in wizwalker/Deimos runs unmodified.
 4. A cross-process write that spans two memory pages can be refused by the
    runtime although each page is writable. Writes are split at page borders.
 """
+import ctypes
 import struct
+from ctypes import wintypes
 
 from wizwalker.errors import PatternFailed, PatternMultipleResults
 from wizwalker.memory import hooks
@@ -36,13 +38,96 @@ GAME = "WizardGraphicalClient.exe"
 _PAGE = 0x1000
 _write_bytes = MemoryReader.write_bytes
 
+# Writes into the game's own code are made from inside the game.
+#
+# On 2026-11-23 the client died half a second after a clean detach with an access
+# violation whose address was the first instruction of the movement function: nothing
+# there can fault, unless the page itself stopped being executable code for a moment. The
+# detach had just restored hook bytes on that same page from outside the process. An
+# outside write goes through the runtime's debugger-style path (and under Apple's x86
+# translation, around the translator's own bookkeeping for changed code); a write made by
+# a thread of the game is the ordinary self-modifying-code case. So for any address that
+# belongs to a loaded module, the bytes are staged in fresh memory and copied by a short
+# routine run in the game: push rsi; push rdi; mov rdi,[rcx]; mov rsi,[rcx+8];
+# mov rcx,[rcx+16]; rep movsb; pop rdi; pop rsi; xor eax,eax; ret
+_COPY_STUB = bytes.fromhex("5657 488b39 488b7108 488b4910 f3a4 5f5e 31c0 c3")
+_MEM_IMAGE = 0x1000000
+_PAGE_EXECUTE_READWRITE = 0x40
+_INSIDE = {"stub": {}, "enabled": True, "count": 0, "fallbacks": 0}
+
+
+class _MemoryBasicInformation(ctypes.Structure):
+    _fields_ = [("BaseAddress", ctypes.c_void_p), ("AllocationBase", ctypes.c_void_p), ("AllocationProtect", wintypes.DWORD),
+                ("PartitionId", wintypes.WORD), ("RegionSize", ctypes.c_size_t), ("State", wintypes.DWORD),
+                ("Protect", wintypes.DWORD), ("Type", wintypes.DWORD)]
+
+
+# A private handle to kernel32: setting argtypes on the shared one breaks pymem's own calls.
+_K32 = ctypes.WinDLL("kernel32")
+
+
+def _is_module_code(handle, address) -> bool:
+    info = _MemoryBasicInformation()
+    k32 = _K32
+    k32.VirtualQueryEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+    k32.VirtualQueryEx.restype = ctypes.c_size_t
+    if not k32.VirtualQueryEx(handle, ctypes.c_void_p(address), ctypes.byref(info), ctypes.sizeof(info)):
+        return False
+    return info.Type == _MEM_IMAGE
+
+
+def _write_from_inside(reader, address: int, value: bytes) -> bool:
+    process = reader.process
+    handle = process.process_handle
+    k32 = _K32
+    k32.VirtualProtectEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    k32.CreateRemoteThread.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p,
+                                       wintypes.DWORD, ctypes.c_void_p]
+    k32.CreateRemoteThread.restype = wintypes.HANDLE
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    stub = _INSIDE["stub"].get(process.process_id)
+    if stub is None:
+        stub = process.allocate(4096)
+        process.write_bytes(stub, _COPY_STUB, len(_COPY_STUB))
+        _INSIDE["stub"][process.process_id] = stub
+    staged = stub + 64  # [dst, src, len] then the bytes themselves; one page is plenty for any hook
+    if len(value) > 4096 - 64 - 24:
+        return False
+    block = struct.pack("<QQQ", address, staged + 24, len(value)) + value
+    process.write_bytes(staged, block, len(block))
+    old = wintypes.DWORD()
+    if not k32.VirtualProtectEx(handle, ctypes.c_void_p(address), len(value), _PAGE_EXECUTE_READWRITE, ctypes.byref(old)):
+        return False
+    thread = k32.CreateRemoteThread(handle, None, 0, ctypes.c_void_p(stub), ctypes.c_void_p(staged), 0, None)
+    if not thread:
+        return False
+    waited = k32.WaitForSingleObject(thread, 5000)
+    k32.CloseHandle(ctypes.c_void_p(thread))
+    # Back to what it was: wizwalker's pattern scans skip pages with any other protection.
+    k32.VirtualProtectEx(handle, ctypes.c_void_p(address), len(value), old.value, ctypes.byref(wintypes.DWORD()))
+    return waited == 0 and process.read_bytes(address, len(value)) == value
+
 
 async def _write_bytes_by_page(self, address: int, value: bytes):
     offset = 0
     while offset < len(value):
         step = min(len(value) - offset, _PAGE - ((address + offset) % _PAGE))
-        await _write_bytes(self, address + offset, value[offset:offset + step])
+        piece = value[offset:offset + step]
+        done = False
+        if _INSIDE["enabled"]:
+            try:
+                if _is_module_code(self.process.process_handle, address + offset):
+                    done = _write_from_inside(self, address + offset, piece)
+                    _INSIDE["count" if done else "fallbacks"] += 1
+            except Exception:
+                _INSIDE["fallbacks"] += 1
+        if not done:
+            await _write_bytes(self, address + offset, piece)
         offset += step
+
+
+def inside_write_counts():
+    return {"inside": _INSIDE["count"], "fallbacks": _INSIDE["fallbacks"]}
 
 
 MemoryReader.write_bytes = _write_bytes_by_page
@@ -78,6 +163,7 @@ _GETCURSORPOS_PREFIX = bytes.fromhex("488da42400000000 4883ec28 ba07000000 e8")
 _GETCURSORPOS_TAIL = bytes.fromhex("4883c428 c3")
 _SETCURSORPOS_PREFIX = bytes.fromhex("488da42400000000 ff25")
 _Mouse = hooks.MouselessCursorMoveHook
+PARKED = -100
 
 
 async def _mouse_hook(self):
@@ -87,12 +173,28 @@ async def _mouse_hook(self):
     if not (original.startswith(_GETCURSORPOS_PREFIX) and original.endswith(_GETCURSORPOS_TAIL)):
         raise RuntimeError("GetCursorPos in this runtime is not the expected code; refusing to patch")
     await self.set_mouse_pos_addr()
-    body = (
+    # The engine's pointer position is used only while the engine is clicking. wizwalker
+    # parks it at (-100, -100) after every click; while it is parked the real GetCursorPos
+    # runs, so the player's own mouse keeps working in the game. (With the position always
+    # substituted, the backpack and quest book could not be clicked while the engine was on.)
+    await self.write_bytes(self.mouse_pos_addr, struct.pack("<ii", PARKED, PARKED))
+    inner = address + 22 + struct.unpack("<i", original[18:22])[0]
+    cave = await self.allocate(64)
+    await self.write_bytes(cave, (
         b"\x48\xA1" + struct.pack("<Q", self.mouse_pos_addr) +  # mov rax, [mouse_pos]
+        b"\x3D" + struct.pack("<i", PARKED) +  # cmp eax, PARKED
+        b"\x74\x09"  # je real
         b"\x48\x89\x01"  # mov [rcx], rax
         b"\xB8\x01\x00\x00\x00"  # mov eax, TRUE
         b"\xC3"  # ret
-    )
+        b"\x48\x83\xEC\x28"  # real: sub rsp, 28h
+        b"\xBA\x07\x00\x00\x00"  # mov edx, 7
+        b"\x48\xB8" + struct.pack("<Q", inner) +  # mov rax, win32u entry
+        b"\xFF\xD0"  # call rax
+        b"\x48\x83\xC4\x28"  # add rsp, 28h
+        b"\xC3"  # ret
+    ))
+    body = b"\x48\xB8" + struct.pack("<Q", cave) + b"\xFF\xE0"  # mov rax, cave; jmp rax
     # The original epilogue after the inner call stays intact for a thread that
     # is inside that call while the bytes change.
     assert len(body) <= 22
@@ -274,7 +376,33 @@ async def _zone_vertices(client):
     return zone, _nav_vertices[zone]
 
 
+ZONE_SETTLE_SECONDS = 3.0
+TELEPORT_GAP_SECONDS = 0.5
+_settle = {"zone": None, "since": 0.0, "last": 0.0}
+
+
+async def _wait_until_settled(client):
+    """No teleport while a zone loads, in its first seconds, or right on the heels of another.
+
+    Unproven as a cause, but several client deaths on 2026-11-22 came within seconds of
+    entering a zone with teleports already going.
+    """
+    for _ in range(120):
+        if not await client.is_loading():
+            break
+        await asyncio.sleep(0.25)
+    zone = await client.zone_name()
+    if zone != _settle["zone"]:
+        _settle.update(zone=zone, since=time.time())
+    wait = max(_settle["since"] + ZONE_SETTLE_SECONDS, _settle["last"] + TELEPORT_GAP_SECONDS) - time.time()
+    if wait > 0:
+        await asyncio.sleep(wait)
+    _settle["last"] = time.time()
+
+
 async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
+    with contextlib.suppress(Exception):
+        await _wait_until_settled(self)
     try:
         current = await self.body.position()
         if current.distance(xyz) > MAX_TELEPORT_HOP:
@@ -545,7 +673,16 @@ _user32.SendMessageTimeoutW.argtypes = [_wintypes.HWND, _wintypes.UINT, _wintype
 _user32.SendMessageTimeoutW.restype = ctypes.c_size_t
 
 
+_WM_KEYDOWN = 0x0100
+
+
 def _send_message_with_timeout(window, message, wparam, lparam):
+    if message == _WM_KEYDOWN and _user32.GetForegroundWindow() != window:
+        # A modifier stuck down in the runtime turns this key into a combination the game
+        # ignores. Deimos often presses a key once and then waits for its effect (teleport
+        # home, then wait for the loading screen), so one swallowed key strands the wizard.
+        # Clear it now rather than at the watchdog's next look.
+        release_stuck_modifiers(False, background_seconds=0.0)
     result = ctypes.c_size_t(0)
     _user32.SendMessageTimeoutW(window, message, wparam, lparam, _SMTO_ABORTIFHUNG, 2000, ctypes.byref(result))
     return result.value

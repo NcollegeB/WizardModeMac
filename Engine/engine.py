@@ -51,6 +51,7 @@ from wizwalker.client import Client  # noqa: E402
 from wizwalker.extensions.wizsprinter.sprinty_combat import SprintyCombat  # noqa: E402
 
 import src.questing as questing_module  # noqa: E402
+import src.utils as deimos_utils  # noqa: E402
 from src.config_combat import StrCombatConfigProvider, default_config  # noqa: E402
 from src.paths import (  # noqa: E402
     advance_dialog_path, cancel_multiple_quest_menu_path, cancel_spell_vendor, decline_quest_path,
@@ -63,6 +64,7 @@ from src.utils import (  # noqa: E402
     click_window_by_path, exit_menus, get_window_from_path, is_free, is_visible_by_path,
     override_wiz_install_using_handle,
 )
+from src.paths import potion_shop_base_path  # noqa: E402
 
 WORLD = "WizardCity/"
 
@@ -100,7 +102,8 @@ def write_status(**fields):
     if not args.status:
         return
     body = {"phase": state["phase"], "stopReason": state["stop"], "updated": time.time(), "pid": os.getpid(),
-            "recovering": recovery["active"], "autoLogin": bool(state.get("autoLogin"))}
+            "recovering": recovery["active"], "autoLogin": bool(state.get("autoLogin")),
+            "stuck": stuck["text"], "notice": state.get("notice")}
     body.update(flags)
     body.update(fields)
     tmp = args.status + ".tmp"
@@ -262,6 +265,11 @@ async def guarded_auto_quest_solo(self, *args_, **kwargs):
     if await self.client.zone_name() == DORM:
         await leave_dorm(self.client)
         return
+    if state.pop("reset_position", False) and await is_free(self.client):
+        # Second restart on the same objective: go home and come back out, so the
+        # next attempt does not start from the spot that led nowhere.
+        await go_to_dorm(self.client, await self.client.stats.current_hitpoints())
+        return
     if await health_guard(self.client):
         return
     if await deck_update.step(self.client):
@@ -305,6 +313,125 @@ Quester.get_zone_chunks = surface_zone_chunks
 
 
 Quester.auto_collect_rewrite = guarded_auto_collect_rewrite
+
+
+# Deimos's potion refill has four waits with no limit: the teleport home, the vendor's
+# shop opening, the potion count going up (it never does without the gold for one), and
+# the recall afterwards (it never happens without a mark). On 2026-11-22 the wizard stood
+# at the vendor pressing Fill All and Buy until the engine was stopped by hand. The trip
+# now gets a time limit, and after a failed trip potions are left alone for a while.
+POTION_TRIP_SECONDS = 120
+POTION_RETRY_SECONDS = 20 * 60
+HUB = "WizardCity/WC_Hub"
+POTION_GOLD_STEP = 100
+POTION_MEMORY = os.path.join(os.path.dirname(os.path.abspath(args.events)), "potion-backoff.json")
+_refill_potions = deimos_utils.refill_potions
+
+
+async def bounded_refill_potions(client, mark=False, recall=True, original_zone=None):
+    if time.time() < state.get("potions_retry_at", 0):
+        return
+    # A trip that failed for lack of gold is not repeated until there is clearly more gold.
+    # The amount is kept in a file so a restart of the engine does not forget it.
+    with contextlib.suppress(Exception):
+        with open(POTION_MEMORY, encoding="utf-8") as f:
+            short_at = json.load(f).get("gold")
+        if short_at is not None and await client.stats.current_gold() < short_at + POTION_GOLD_STEP:
+            state["potions_retry_at"] = time.time() + 60
+            return
+    before = await client.stats.potion_charge()
+    if await client.zone_name() == HUB:
+        recall = False  # as Deimos's own auto_potions_force_buy does: there is nowhere to recall to
+    emit("potion_trip", potions=before, zone=await client.zone_name(), recall=recall)
+    try:
+        await asyncio.wait_for(_refill_potions(client, mark=mark, recall=recall, original_zone=original_zone),
+                               POTION_TRIP_SECONDS)
+        emit("potion_trip_done", potions=await client.stats.potion_charge())
+        with contextlib.suppress(OSError):
+            os.remove(POTION_MEMORY)
+        return
+    except (asyncio.TimeoutError, KeyboardInterrupt) as exc:
+        # buy_potions turns every failure, a cancellation included, into KeyboardInterrupt.
+        if asyncio.current_task().cancelling():
+            raise asyncio.CancelledError() from None
+        failure = type(exc).__name__
+    state["potions_retry_at"] = time.time() + POTION_RETRY_SECONDS
+    seen = {"failure": failure}
+    with contextlib.suppress(Exception):
+        seen.update(potions=await client.stats.potion_charge(), max=await client.stats.potion_max(),
+                    gold=await client.stats.current_gold(), zone=await client.zone_name(),
+                    shop_open=await is_visible_by_path(client, potion_shop_base_path))
+    with contextlib.suppress(Exception):
+        shop = await get_window_from_path(client.root_window, potion_shop_base_path)
+        if shop:
+            seen["shop_windows"] = [await child.name() for child in await shop.children()][:30]
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(exit_menus(client, [potion_exit_path]), 10)
+    if seen.get("potions", 1) < 1 and "gold" in seen:
+        with contextlib.suppress(OSError):
+            with open(POTION_MEMORY, "w", encoding="utf-8") as f:
+                json.dump({"gold": seen["gold"]}, f)
+    emit("potion_trip_gave_up", retry_in_minutes=POTION_RETRY_SECONDS // 60, needs_gold_above=seen.get("gold", 0) + POTION_GOLD_STEP, **seen)
+
+
+POTION_BUY_SECONDS = 30  # at the vendor; the walk there is covered by the trip limit
+_buy_potions = deimos_utils.buy_potions
+
+
+async def bounded_buy_potions(client, recall=True, original_zone=None):
+    await asyncio.wait_for(_buy_potions(client, recall, original_zone=original_zone), POTION_BUY_SECONDS)
+
+
+deimos_utils.buy_potions = bounded_buy_potions
+deimos_utils.refill_potions = bounded_refill_potions
+questing_module.refill_potions = bounded_refill_potions
+
+
+class UpstreamInterrupt(Exception):
+    """Deimos raised KeyboardInterrupt from inside one of the loops."""
+
+
+async def contained(loop):
+    """Keep a KeyboardInterrupt raised by Deimos inside the task that raised it.
+
+    asyncio lets KeyboardInterrupt straight out of the event loop. When that happened
+    during a stop, the engine died with every hook still in the game client, and the
+    game had to be restarted before anything could attach again.
+    """
+    try:
+        return await loop
+    except KeyboardInterrupt as exc:
+        if asyncio.current_task().cancelling():
+            raise asyncio.CancelledError() from None
+        raise UpstreamInterrupt("Deimos raised KeyboardInterrupt") from exc
+
+
+async def cancel_all(tasks, patience=20.0) -> bool:
+    """Cancel and wait. Deimos has bare `except:` blocks that can swallow one cancellation, so ask again."""
+    pending = {task for task in tasks if not task.done()}
+    deadline = time.time() + patience
+    while pending and time.time() < deadline:
+        for task in pending:
+            task.cancel()
+        _, pending = await asyncio.wait(pending, timeout=2)
+    for task in tasks:
+        if task.done() and not task.cancelled():
+            task.exception()  # looked at, so asyncio does not log it as never retrieved
+    return not pending
+
+
+# "Stuck" is decided by the watchdog and acted on by the session: every loop is started
+# afresh, not questing alone, because the wait that never ends can be in any of them.
+STALL_SECONDS = 180       # nothing at all changed for this long
+CIRCLING_SECONDS = 900    # moving, but the same objective and no fight for this long
+STUCK_SHOWN_SECONDS = 20
+STUCK_RESTARTS_BEFORE_FAILED = 3
+stuck = {"text": None, "failed": False, "at": 0.0, "count": 0, "objective": None}
+
+
+def notify(text):
+    """A line for the front end to show as a macOS notification."""
+    state["notice"] = {"id": time.time(), "text": text}
 
 
 def request_stop(reason):
@@ -376,8 +503,10 @@ async def dialogue_loop(client):
 
 
 QUEST_MENU = ["WorldView", "NPCServicesWin"]
+# This client's spell trainer names its button ExitButton; Deimos's path ends in Exit.
+TRAINER_EXIT = cancel_spell_vendor[:-1] + ["ExitButton"]
 SHOP_EXITS = (exit_recipe_shop_path, exit_equipment_shop_path, cancel_spell_vendor, exit_snack_shop_path,
-              exit_reagent_shop_path, exit_tc_vendor, potion_exit_path)
+              exit_reagent_shop_path, exit_tc_vendor, potion_exit_path, TRAINER_EXIT)
 
 
 async def quest_menu_loop(client):
@@ -429,6 +558,144 @@ async def questing_loop(client):
             logger.debug(f"Client {client.title} - Handling questing.")
             questing = Quester(client, [client], None)
             await questing.auto_quest(False, False)
+
+
+SOCIAL_WORDS = ("friend", "trade", "group", "invite", "join", "spar", "duel", "teleport to")
+DECLINE_WORDS = ("no", "decline", "ignore", "cancel", "reject")
+
+
+async def popup_loop(client):
+    """Decline friend requests and other invitations from players.
+
+    Such a request is a modal message box: while it is up the game ignores hotkeys and the
+    HUD buttons, so the dorm button and the spell book did nothing (2026-11-23). Only boxes
+    whose text reads like an invitation are answered, and only with the declining button.
+    """
+    reported = None
+    while True:
+        await asyncio.sleep(1)
+        try:
+            boxes = [box for box in await client.root_window.get_windows_with_name("MessageBoxModalWindow")
+                     if await box.is_visible()]
+            if not boxes:
+                reported = None
+                continue
+            box = boxes[0]
+            texts, buttons = [], []
+            pending = [box]
+            while pending and len(texts) < 60:
+                window = pending.pop()
+                for child in await window.children():
+                    if not await child.is_visible():
+                        continue
+                    name, text = await child.name(), ""
+                    with contextlib.suppress(Exception):
+                        text = (await child.maybe_text()).replace("<center>", "").replace("</center>", "").strip()
+                    if name in ("leftButton", "rightButton", "centerButton") or name.lower().endswith(("btn", "button")):
+                        buttons.append((child, name, text))
+                    elif text:
+                        texts.append(text)
+                    pending.append(child)
+            message = " ".join(texts)
+            labels = [(name, text) for _, name, text in buttons]
+            social = any(word in message.lower() for word in SOCIAL_WORDS)
+            decline = next((b for b in buttons if b[2].lower() in DECLINE_WORDS), None)
+            if social and decline:
+                await client.mouse_handler.click_window(decline[0])
+                emit("invitation_declined", message=message[:200], button=decline[2], buttons=labels)
+                await asyncio.sleep(1)
+            elif (message, tuple(labels)) != reported:
+                reported = (message, tuple(labels))
+                emit("popup_left_alone", message=message[:200], buttons=labels, social=social)
+        except Exception:
+            continue
+
+
+LOOPS = (in_combat_loop, combat_loop, dialogue_loop, quest_menu_loop, popup_loop, questing_loop)
+
+
+async def deck_idle_loop(client):
+    """Deck updates while questing is switched off; with questing on, the questing loop runs them."""
+    await deck_update.idle_loop(client, lambda: flags["questing"])
+
+
+LOOPS += (deck_idle_loop,)
+
+
+def start_loops(client):
+    return [asyncio.create_task(contained(loop(client)), name=loop.__name__) for loop in LOOPS]
+
+
+async def restart_loops(client, tasks, why):
+    """Stop questing, combat and dialogue wherever each is waiting and start all of them again."""
+    stopped = await cancel_all(tasks)
+    released = mac_adapter.release_stuck_modifiers(False, background_seconds=0.0)
+    recovery.update(active=False, left_the_street=False)
+    closed = None
+    with contextlib.suppress(Exception):
+        # A shop left open keeps the wizard "not free", and every loop then waits on it.
+        closed = [path[-1] for path in SHOP_EXITS if await is_visible_by_path(client, path)]
+        if closed:
+            await asyncio.wait_for(exit_menus(client, SHOP_EXITS), 15)
+    if why.get("attempt") == 2:
+        state["reset_position"] = True  # same objective twice: start from the dorm instead of from here
+    client.questing_status = flags["questing"]
+    client.combat_status = flags["combat"]
+    emit("loops_restarted", every_loop_stopped=stopped, closed_windows=closed,
+         released_keys=[hex(k) for k in released], **why)
+    return start_loops(client)
+
+
+async def watch_for_stall(client, now):
+    """Decide whether the wizard is stuck and ask the session to restart the loops."""
+    if "read_error" in now:
+        return
+    clock = time.time()
+    place = await client.body.position()
+    round_number = None
+    if now.get("battle"):
+        with contextlib.suppress(Exception):
+            round_number = await client.duel.round_num()
+    mark = (now.get("zone"), now.get("objective"), now.get("battle"), now.get("health"), round_number,
+            recovery["active"], round(place.x / 50), round(place.y / 50), tuple(sorted(flags.items())))
+    if mark != state.get("progress_mark"):
+        state["progress_mark"] = mark
+        state["progress_at"] = clock
+        if stuck["text"] and not stuck["failed"] and clock - stuck["at"] > STUCK_SHOWN_SECONDS:
+            stuck["text"] = None
+    objective = now.get("objective") or state.get("quest_objective")  # the tracker reads empty while a zone loads
+    if objective != state.get("quest_objective") or now.get("battle") or recovery["active"] or not flags["questing"]:
+        if objective != state.get("quest_objective") or now.get("battle"):
+            stuck.update(text=None, failed=False, count=0)
+        state["quest_objective"] = objective
+        state["quest_progress_at"] = clock
+    watching = flags["questing"] or (now.get("battle") and flags["combat"])
+    if not watching:
+        state["progress_at"] = state["quest_progress_at"] = clock
+        return
+    idle = clock - state.setdefault("progress_at", clock)
+    circling = clock - state.setdefault("quest_progress_at", clock)
+    if idle > STALL_SECONDS:
+        reason = "nothing changed"
+    elif flags["questing"] and circling > CIRCLING_SECONDS:
+        reason = "same objective and no fight"
+    else:
+        return
+    stuck["count"] = stuck["count"] + 1 if objective == stuck["objective"] else 1
+    failed = stuck["count"] > STUCK_RESTARTS_BEFORE_FAILED
+    was_failed = stuck["failed"]
+    stuck.update(objective=objective, at=clock, failed=failed,
+                 text="Still stuck after several restarts. He may need a hand." if failed
+                 else "Stuck, restarting questing, combat and dialogue")
+    state["progress_at"] = state["quest_progress_at"] = clock
+    state["restart_loops"] = {"reason": reason, "attempt": stuck["count"], "seconds": round(max(idle, circling))}
+    where = (objective or "").split("<")[0].strip() or "his current objective"
+    if stuck["count"] == 1:
+        notify(f"Your wizard stopped making progress on \u201c{where}\u201d. Restarting questing, combat and dialogue.")
+    elif failed and not was_failed:
+        notify(f"Your wizard is still stuck on \u201c{where}\u201d after {STUCK_RESTARTS_BEFORE_FAILED} restarts. He may need a hand.")
+    emit("stalled", zone=now.get("zone"), objective=now.get("objective"), battle=now.get("battle"),
+         failed=failed, **state["restart_loops"])
 
 
 async def read_objective(client):
@@ -484,6 +751,8 @@ async def watchdog(client):
                 flags["questing"] = client.questing_status = False
                 emit("objective_changed", before=first_objective, after=now["objective"])
                 request_stop("objective changed")
+        with contextlib.suppress(Exception):
+            await watch_for_stall(client, now)
         changed = {k: v for k, v in now.items() if last.get(k) != v}
         if changed:
             emit("state", foreground=client.is_foreground, **changed)
@@ -594,6 +863,8 @@ async def session(credentials) -> str:
         # Each switch rewrites running code, so here it goes on once and stays on.
         await client.mouse_handler.__aenter__()
         state["mouse_held"] = True
+        # Parked: the player's own mouse works in the game except during an engine click.
+        await client.hook_handler.write_mouse_position(mac_adapter.PARKED, mac_adapter.PARKED)
         if launched_at is not None:
             # We started this client, so it is showing its own login screen.
             state["phase"] = "starting the game and logging in"
@@ -613,13 +884,9 @@ async def session(credentials) -> str:
         emit("engine_start", zone=await client.zone_name(), objective=await read_objective(client), level=client.character_level,
              health=await client.stats.current_hitpoints(), mana=await client.stats.current_mana(), foreground=client.is_foreground,
              **flags)
-        tasks.append(asyncio.create_task(in_combat_loop(client)))
-        tasks.append(asyncio.create_task(combat_loop(client)))
-        tasks.append(asyncio.create_task(dialogue_loop(client)))
-        tasks.append(asyncio.create_task(quest_menu_loop(client)))
-        tasks.append(asyncio.create_task(questing_loop(client)))
-        tasks.append(asyncio.create_task(deck_update.idle_loop(client, lambda: flags["questing"])))
-        guard = asyncio.create_task(watchdog(client))
+        tasks = start_loops(client)
+        guard = asyncio.create_task(contained(watchdog(client)), name="watchdog")
+        failures = []
         gone_since = None
         while not guard.done():
             if not client_alive(client):
@@ -631,13 +898,22 @@ async def session(credentials) -> str:
                     break
             else:
                 gone_since = None
+            restart = state.pop("restart_loops", None)
             for task in tasks:
                 if task.done() and not task.cancelled() and task.exception() is not None:
                     exc = task.exception()
                     if not client_alive(client):
-                        continue  # the loss check above reports it
-                    emit("task_error", error=repr(exc)[:300], trace="".join(traceback.format_exception(exc))[-1800:])
-                    request_stop("engine task failed")
+                        break  # the loss check above reports it
+                    emit("task_error", task=task.get_name(), error=repr(exc)[:300],
+                         trace="".join(traceback.format_exception(exc))[-1800:])
+                    failures = [t for t in failures if time.time() - t < 600] + [time.time()]
+                    if len(failures) > MAX_LOOP_FAILURES:
+                        request_stop("the engine's loops keep failing")
+                    else:
+                        restart = restart or {"reason": f"{task.get_name()} failed: {type(exc).__name__}"}
+                    break
+            if restart and state["stop"] is None and client_alive(client):
+                tasks = await restart_loops(client, tasks, restart)
             await asyncio.sleep(0.25)
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await guard
@@ -670,23 +946,33 @@ async def session(credentials) -> str:
             state["stop"] = f"engine error: {type(exc).__name__}"
         return "stopped"
     finally:
-        for task in tasks:
-            task.cancel()
-        with contextlib.suppress(Exception):
-            await asyncio.gather(*tasks, return_exceptions=True)
-        if not lost and client_alive(client):
-            if state.get("mouse_held"):
+        # Whatever happened above, the hooks come out of the client. BaseException on
+        # purpose: a cancellation arriving here must not skip the detach.
+        try:
+            await cancel_all(tasks)
+        except BaseException as exc:  # noqa: BLE001
+            emit("shutdown_interrupted", error=repr(exc)[:200])
+        try:
+            if not lost and client_alive(client):
+                if state.get("mouse_held"):
+                    with contextlib.suppress(Exception):
+                        await client.mouse_handler.__aexit__(None, None, None)
                 with contextlib.suppress(Exception):
-                    await client.mouse_handler.__aexit__(None, None, None)
-            with contextlib.suppress(Exception):
-                emit("engine_stop", reason=state["stop"], zone=await client.zone_name(), objective=await read_objective(client),
-                     health=await client.stats.current_hitpoints())
-            with contextlib.suppress(Exception):
-                await client.close()
-        emit("closed", game_running=client_alive(client))
+                    emit("engine_stop", reason=state["stop"], zone=await client.zone_name(),
+                         objective=await read_objective(client), health=await client.stats.current_hitpoints())
+        finally:
+            detached = False
+            if not lost and client_alive(client):
+                try:
+                    await client.close()
+                    detached = True
+                except BaseException as exc:  # noqa: BLE001
+                    emit("detach_failed", error=repr(exc)[:300])
+            emit("closed", game_running=client_alive(client), detached=detached)
 
 
 MAX_RELAUNCHES_PER_HOUR = 3
+MAX_LOOP_FAILURES = 5  # in ten minutes
 
 
 async def main():
