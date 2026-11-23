@@ -280,7 +280,7 @@ public enum WindowVision {
         return allowedExecutables.dropFirst().contains { executable == runtime.appendingPathComponent($0) }
     }
 
-    private static func verifiedOwner(_ pid: pid_t) -> Bool {
+    static func verifiedOwner(_ pid: pid_t) -> Bool {
         var bytes = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         guard proc_pidpath(pid, &bytes, UInt32(bytes.count)) > 0 else { return false }
         let executable = URL(fileURLWithPath: String(cString: bytes)).resolvingSymlinksInPath()

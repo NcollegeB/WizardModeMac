@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 import ScreenCaptureKit
@@ -28,21 +29,49 @@ public struct ScreenReport: Codable, Equatable, Sendable {
     public var popup: ScreenPopup?
     /// Title of a Wine crash box for the game, while one is up.
     public var crashDialog: String?
+    /// A game window whose Windows client has died while the Mac window stayed on screen.
+    public var ghost: GhostWindow?
 
     public init(updated: Double, windowSeen: Bool, permission: Bool = true, frozenSeconds: Double = 0,
-                popup: ScreenPopup? = nil, crashDialog: String? = nil) {
+                popup: ScreenPopup? = nil, crashDialog: String? = nil, ghost: GhostWindow? = nil) {
         self.updated = updated; self.windowSeen = windowSeen; self.permission = permission
-        self.frozenSeconds = frozenSeconds; self.popup = popup; self.crashDialog = crashDialog
+        self.frozenSeconds = frozenSeconds; self.popup = popup; self.crashDialog = crashDialog; self.ghost = ghost
     }
 
     /// One line for the app window.
     public var summary: String {
         if !permission { return "Screen watch needs Screen Recording permission for WizardModeMac." }
         if let crashDialog { return "Screen watch: the game shows a crash box (\(crashDialog))." }
+        if ghost != nil { return "Screen watch: a dead game window is still on screen." }
         guard windowSeen else { return "Screen watch: no game window on screen." }
         if let popup { return "Screen watch: \(popup.kind == "modal" ? "a pop-up" : popup.kind + " pop-up") is up." }
         if frozenSeconds >= 20 { return "Screen watch: picture unchanged for \(Int(frozenSeconds)) s." }
         return "Screen watch: game screen looks normal."
+    }
+}
+
+/// A game window left behind by a client that died: its Windows process is gone, but the
+/// Mac process still shows its last picture (seen on 2026-11-23 behind the "freezes").
+public struct GhostWindow: Codable, Equatable, Sendable {
+    public var windowID: UInt32
+    public var pid: Int32
+    public var frozenSeconds: Double
+
+    public init(windowID: UInt32, pid: Int32, frozenSeconds: Double) {
+        self.windowID = windowID; self.pid = pid; self.frozenSeconds = frozenSeconds
+    }
+
+    /// A window counts as dead after this long without a single changed pixel, when either
+    /// another game window is drawing or the engine sees no Windows client at all.
+    public static let stillSeconds: TimeInterval = 60
+
+    /// `windows`: each game window and how long its picture has been still.
+    public static func pick(_ windows: [(id: UInt32, pid: Int32, still: TimeInterval)], engineHasClient: Bool) -> GhostWindow? {
+        let dead = windows.filter { $0.still >= stillSeconds }
+        guard let candidate = dead.max(by: { $0.still < $1.still }) else { return nil }
+        let anotherDrawing = windows.contains { $0.id != candidate.id && $0.still < 10 }
+        guard anotherDrawing || (windows.count == 1 && !engineHasClient) else { return nil }
+        return GhostWindow(windowID: candidate.id, pid: candidate.pid, frozenSeconds: candidate.still)
     }
 }
 
@@ -152,7 +181,7 @@ public final class ScreenWatchdog: @unchecked Sendable {
     public let snapshotFolder: URL
     /// Text recognition is the costly part, so it runs less often than the freeze check.
     public var readEvery: TimeInterval = 6
-    private var freeze = FreezeTracker()
+    private var trackers: [CGWindowID: FreezeTracker] = [:]
     private var lastRead = Date.distantPast
     private var popup: ScreenPopup?
     private var snapped = Set<String>()
@@ -165,7 +194,7 @@ public final class ScreenWatchdog: @unchecked Sendable {
 
     /// One look. Writes and returns the report.
     @discardableResult
-    public func tick(now: Date = Date()) async -> ScreenReport {
+    public func tick(now: Date = Date(), engineHasClient: Bool = true) async -> ScreenReport {
         var report = ScreenReport(updated: now.timeIntervalSince1970, windowSeen: false)
         defer { write(report) }
         guard CGPreflightScreenCaptureAccess() else {
@@ -175,16 +204,28 @@ public final class ScreenWatchdog: @unchecked Sendable {
         guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false) else { return report }
         report.crashDialog = content.windows.first(where: Self.isCrashBox)?.title
         let games = content.windows.compactMap { source in WindowVision.descriptor(source).map { (source, $0) } }
-        guard games.count == 1, let game = games.first,
-              let image = try? await Self.capture(game.0, window: game.1) else {
-            locked { freeze.reset(); popup = nil }
+        var shots: [(window: WizardWindow, image: CGImage, still: TimeInterval)] = []
+        for (source, window) in games {
+            guard let image = try? await Self.capture(source, window: window) else { continue }
+            let still = FreezeTracker.thumbnail(image).map { thumbnail in locked { trackers[window.id, default: FreezeTracker()].observe(thumbnail, at: now) } } ?? 0
+            shots.append((window, image, still))
+        }
+        let present = Set(shots.map(\.window.id))
+        locked { trackers = trackers.filter { present.contains($0.key) } }
+        report.ghost = GhostWindow.pick(shots.map { (id: $0.window.id, pid: $0.window.pid, still: $0.still) },
+                                        engineHasClient: engineHasClient)
+        if let ghost = report.ghost, let shot = shots.first(where: { $0.window.id == ghost.windowID }) {
+            snapshotOnce("ghost-" + String(ghost.windowID), shot.image)
+        }
+        let live = shots.filter { $0.window.id != report.ghost?.windowID }
+        guard live.count == 1, let main = live.first else {
+            locked { popup = nil }
             if report.crashDialog != nil { snapshotOnce("crash-" + (report.crashDialog ?? ""), nil) }
             return report
         }
+        let image = main.image
         report.windowSeen = true
-        if let thumbnail = FreezeTracker.thumbnail(image) {
-            report.frozenSeconds = locked { freeze.observe(thumbnail, at: now) }
-        }
+        report.frozenSeconds = main.still
         // A picture that has not changed since the last read has nothing new to read.
         let frozen = report.frozenSeconds
         let due = locked { now.timeIntervalSince(lastRead) >= readEvery && frozen < readEvery }
@@ -200,8 +241,22 @@ public final class ScreenWatchdog: @unchecked Sendable {
         return report
     }
 
+    /// Ends the Mac process behind a dead game window. Checks again first that the window is
+    /// still there, still owned by that process, and that the process is the game's own.
+    public static func close(_ ghost: GhostWindow) async -> Bool {
+        guard let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, ghost.windowID) as? [[String: Any]],
+              let row = info.first, (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == ghost.pid,
+              WindowVision.verifiedOwner(ghost.pid) else { return false }
+        guard Darwin.kill(ghost.pid, SIGTERM) == 0 else { return false }
+        for _ in 0..<10 {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            if Darwin.kill(ghost.pid, 0) != 0 { return true }
+        }
+        return Darwin.kill(ghost.pid, SIGKILL) == 0
+    }
+
     public func clear() {
-        locked { freeze.reset(); popup = nil; lastRead = .distantPast }
+        locked { trackers = [:]; popup = nil; lastRead = .distantPast }
         try? FileManager.default.removeItem(at: reportFile)
     }
 

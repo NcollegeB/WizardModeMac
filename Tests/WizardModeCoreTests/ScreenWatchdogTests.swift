@@ -72,4 +72,19 @@ final class ScreenWatchdogTests: XCTestCase {
         XCTAssertEqual((object["popup"] as? [String: Any])?["kind"] as? String, "endorse")
         XCTAssertTrue(report.summary.contains("endorse"))
     }
+
+    func testDeadWindowNextToALiveOneIsAGhost() throws {
+        let ghost = try XCTUnwrap(GhostWindow.pick([(id: 7, pid: 70, still: 95), (id: 8, pid: 80, still: 0)], engineHasClient: true))
+        XCTAssertEqual(ghost, GhostWindow(windowID: 7, pid: 70, frozenSeconds: 95))
+        XCTAssertNil(GhostWindow.pick([(id: 7, pid: 70, still: 30), (id: 8, pid: 80, still: 0)], engineHasClient: true),
+                     "not still for long enough")
+    }
+
+    func testLoneStillWindowIsAGhostOnlyWhenTheEngineSeesNoClient() {
+        XCTAssertNil(GhostWindow.pick([(id: 7, pid: 70, still: 120)], engineHasClient: true),
+                     "a live client that stopped drawing is a freeze, left to the engine")
+        XCTAssertEqual(GhostWindow.pick([(id: 7, pid: 70, still: 120)], engineHasClient: false)?.pid, 70)
+        XCTAssertNil(GhostWindow.pick([(id: 7, pid: 70, still: 120), (id: 8, pid: 80, still: 120)], engineHasClient: false),
+                     "two still windows: nothing says which one is dead")
+    }
 }

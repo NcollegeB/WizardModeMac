@@ -23,6 +23,8 @@ final class EngineSession: ObservableObject {
     private static let screenWatchKey = "screenWatch"
     private let watchdog: ScreenWatchdog?
     private var lastCrashBox: String?
+    private var lastGhost: UInt32?
+    private var ghostWatchUntil = Date.distantPast
     @Published private(set) var savedUsername: String?
     @Published var usernameField = ""
     @Published var passwordField = ""
@@ -105,18 +107,38 @@ final class EngineSession: ObservableObject {
     /// on it for the engine. It only looks; the engine does any clicking.
     func watchScreen() async {
         while !Task.isCancelled {
-            if running, screenWatch, let watchdog {
-                let report = await watchdog.tick()
+            // After the engine stops because the game closed, keep looking for a while: a client
+            // that dies can leave its Mac window on screen with nothing behind it.
+            let afterClose = Date() < ghostWatchUntil
+            if (running || afterClose), screenWatch, let watchdog {
+                let hasClient = running && status?.phase != "waiting for the game"
+                let report = await watchdog.tick(engineHasClient: hasClient)
                 screenLine = report.summary
                 if let box = report.crashDialog, box != lastCrashBox {
                     Self.notify("Wizard101 crashed and shows a \u{201C}\(box)\u{201D} box. The engine will close it" + (autoLogin ? " and start the game again." : "."))
                 }
                 lastCrashBox = report.crashDialog
-            } else if !running, !screenLine.isEmpty {
-                watchdog?.clear(); screenLine = ""; lastCrashBox = nil
+                if let ghost = report.ghost, ghost.windowID != lastGhost {
+                    lastGhost = ghost.windowID
+                    await handleGhost(ghost)
+                }
+            } else if !screenLine.isEmpty {
+                watchdog?.clear(); screenLine = ""; lastCrashBox = nil; lastGhost = nil
             }
             try? await Task.sleep(nanoseconds: 3_000_000_000)
         }
+    }
+
+    /// The game process behind this window is gone; only its Mac window is left.
+    private func handleGhost(_ ghost: GhostWindow) async {
+        guard flags.restartFrozenGame, autoLogin else {
+            Self.notify("Wizard101 has died but left its window on screen. Quit that window (Force Quit if needed)" +
+                        (running ? "; the engine is waiting for a fresh game." : "."))
+            return
+        }
+        let closed = await ScreenWatchdog.close(ghost)
+        Self.notify(closed ? "Closed a dead Wizard101 window. Automatic login starts the game again."
+                           : "Wizard101 has died but left a window this app could not close. Force Quit it.")
     }
 
     private func refresh() {
@@ -141,6 +163,7 @@ final class EngineSession: ObservableObject {
             running = false; stopping = false
             message = latest?.stopReason.map { "Stopped: \($0)" } ?? "Stopped"
             if !asked { Self.notify(latest?.stopReason.map { "The engine stopped: \($0)" } ?? "The engine stopped unexpectedly.") }
+            if latest?.stopReason?.contains("closed") == true { ghostWatchUntil = Date().addingTimeInterval(180) }
         }
         if alive, let notice = latest?.notice, notice.id != lastNoticeID {
             // A notice from before this window opened is old news.
@@ -211,9 +234,9 @@ struct EnginePanel: View {
             Toggle("Use and buy potions", isOn: $session.flags.potions)
             Toggle("Recover health before fights", isOn: $session.flags.healthGuard)
             Toggle("Watch the screen for pop-ups and freezes", isOn: $session.screenWatch)
-            Toggle("Restart the game if it freezes", isOn: $session.flags.restartFrozenGame)
+            Toggle("Restart the game if it freezes or dies", isOn: $session.flags.restartFrozenGame)
                 .disabled(!session.screenWatch || !session.autoLogin).padding(.leading, 20)
-                .help("Needs automatic login. After three minutes of a still screen and no progress, the game is closed and started again.")
+                .help("Needs automatic login. After three minutes of a still screen and no progress, or when the game has died but left its window, the game is closed and started again.")
             DisclosureGroup("Automatic login") {
                 VStack(alignment: .leading, spacing: 8) {
                     Toggle("Start the game, log in and recover after a crash", isOn: $session.autoLogin)
