@@ -541,7 +541,58 @@ async def questing_loop(client):
             await questing.auto_quest(False, False)
 
 
-LOOPS = (in_combat_loop, combat_loop, dialogue_loop, quest_menu_loop, questing_loop)
+SOCIAL_WORDS = ("friend", "trade", "group", "invite", "join", "spar", "duel", "teleport to")
+DECLINE_WORDS = ("no", "decline", "ignore", "cancel", "reject")
+
+
+async def popup_loop(client):
+    """Decline friend requests and other invitations from players.
+
+    Such a request is a modal message box: while it is up the game ignores hotkeys and the
+    HUD buttons, so the dorm button and the spell book did nothing (2026-11-23). Only boxes
+    whose text reads like an invitation are answered, and only with the declining button.
+    """
+    reported = None
+    while True:
+        await asyncio.sleep(1)
+        try:
+            boxes = [box for box in await client.root_window.get_windows_with_name("MessageBoxModalWindow")
+                     if await box.is_visible()]
+            if not boxes:
+                reported = None
+                continue
+            box = boxes[0]
+            texts, buttons = [], []
+            pending = [box]
+            while pending and len(texts) < 60:
+                window = pending.pop()
+                for child in await window.children():
+                    if not await child.is_visible():
+                        continue
+                    name, text = await child.name(), ""
+                    with contextlib.suppress(Exception):
+                        text = (await child.maybe_text()).replace("<center>", "").replace("</center>", "").strip()
+                    if name in ("leftButton", "rightButton", "centerButton") or name.lower().endswith(("btn", "button")):
+                        buttons.append((child, name, text))
+                    elif text:
+                        texts.append(text)
+                    pending.append(child)
+            message = " ".join(texts)
+            labels = [(name, text) for _, name, text in buttons]
+            social = any(word in message.lower() for word in SOCIAL_WORDS)
+            decline = next((b for b in buttons if b[2].lower() in DECLINE_WORDS), None)
+            if social and decline:
+                await client.mouse_handler.click_window(decline[0])
+                emit("invitation_declined", message=message[:200], button=decline[2], buttons=labels)
+                await asyncio.sleep(1)
+            elif (message, tuple(labels)) != reported:
+                reported = (message, tuple(labels))
+                emit("popup_left_alone", message=message[:200], buttons=labels, social=social)
+        except Exception:
+            continue
+
+
+LOOPS = (in_combat_loop, combat_loop, dialogue_loop, quest_menu_loop, popup_loop, questing_loop)
 
 
 def start_loops(client):
