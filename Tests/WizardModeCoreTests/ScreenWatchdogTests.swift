@@ -87,4 +87,10 @@ final class ScreenWatchdogTests: XCTestCase {
         XCTAssertNil(GhostWindow.pick([(id: 7, pid: 70, still: 120), (id: 8, pid: 80, still: 120)], engineHasClient: false),
                      "two still windows: nothing says which one is dead")
     }
+
+    func testLoginBoxIsLeftToAutomaticLogin() {
+        // As read from the live client after a restart.
+        XCTAssertNil(PopupClassifier.classify([line("C*LOGIN", y: 0.4), line("ACCOUNT:", x: 0.4, y: 0.46), line("PASSWORD:", x: 0.4, y: 0.52),
+                                               line("OK", x: 0.42, y: 0.6), line("CANCEL", x: 0.58, y: 0.6)]))
+    }
 }

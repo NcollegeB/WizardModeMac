@@ -97,6 +97,8 @@ public enum PopupClassifier {
         let closeButton = closeLabels.first { closing.contains($0) }
         func has(_ any: [String]) -> Bool { any.contains { words.contains($0) } }
 
+        // The game's own login box belongs to automatic login (live run, 2026-11-23: read as a modal).
+        if words.contains("password"), has(["login", "account"]) { return nil }
         let kind: String
         if has(["disconnected", "lost connection", "connection to the server", "connection has been lost"]) {
             kind = "disconnected"
