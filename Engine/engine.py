@@ -27,6 +27,10 @@ in-game gold) unless --no-potions is given or the control file turns them off.
   wizard stops questing, collects health wisps, and rests where health regenerates
   (using the game's own dorm teleport if nothing else helps) until back at 95%.
   Deimos alone walks a low-level wizard without potions straight back into the fight.
+- Team Up after a loss (not in Deimos, off unless --team-up-after-loss): after the
+  wizard loses a duel, the next time questing enters a sigil on the same objective it
+  presses the sigil's Team Up button instead of X, waits up to five minutes for a
+  team, and enters alone if none forms.
 """
 import argparse
 import asyncio
@@ -76,6 +80,7 @@ parser.add_argument("--dialogue", action="store_true")
 parser.add_argument("--no-side-quests", action="store_true")
 parser.add_argument("--no-potions", action="store_true")
 parser.add_argument("--no-health-guard", action="store_true")
+parser.add_argument("--team-up-after-loss", action="store_true")
 parser.add_argument("--until-objective-changes", action="store_true")
 parser.add_argument("--max-minutes", type=float, default=30)
 parser.add_argument("--control")
@@ -86,7 +91,8 @@ args = parser.parse_args()
 EVENTS = open(args.events, "a", encoding="utf-8")
 state = {"stop": None, "phase": "starting"}
 flags = {"questing": args.questing, "combat": args.combat, "dialogue": args.dialogue, "sideQuests": not args.no_side_quests,
-         "potions": not args.no_potions, "healthGuard": not args.no_health_guard}
+         "potions": not args.no_potions, "healthGuard": not args.no_health_guard,
+         "teamUpAfterLoss": args.team_up_after_loss}
 
 
 def emit(kind, **data):
@@ -102,7 +108,8 @@ def write_status(**fields):
         return
     body = {"phase": state["phase"], "stopReason": state["stop"], "updated": time.time(), "pid": os.getpid(),
             "recovering": recovery["active"], "autoLogin": bool(state.get("autoLogin")),
-            "stuck": stuck["text"], "notice": state.get("notice")}
+            "stuck": stuck["text"], "notice": state.get("notice"),
+            "teamUp": team_up["status"]}
     body.update(flags)
     body.update(fields)
     tmp = args.status + ".tmp"
@@ -466,6 +473,136 @@ async def init_client_attrs(client):
     client.buy_potions = flags["potions"]
     client.client_to_follow = None
     client.in_combat = False
+    install_team_up(client)
+
+
+# Team Up after a loss. Not in Deimos: its questing always presses X at a sigil, and
+# its use_team_up setting is read only by Auto Sigil farming (src/sigil.py). The
+# user's rule is solo play, with this one opt-in exception: once the wizard has lost
+# a duel, the next sigil on the same objective is entered through the game's Team Up
+# button. If no team forms within TEAM_UP_WAIT the queue is left and he goes in alone.
+# Deimos's own team_up waits for a team forever.
+TEAM_UP_BUTTON = ["WorldView", "NPCRangeWin", "imgBackground", "TeamUpButton"]  # Deimos src/paths.py
+TEAM_UP_CONFIRM = ["WorldView", "TeamUpConfirmationWindow", "TeamUpConfirmationBackground", "TeamUpButton"]
+TEAM_UP_WAIT = 300
+TEAM_UP_ARMED_FOR = 45 * 60
+team_up = {"armed": None, "waiting": False, "status": None}
+
+
+async def note_duel_outcome(client, before):
+    """Called after every duel. A loss sends the wizard out of the instance with almost no health."""
+    for _ in range(30):  # a loss is followed by a loading screen out of the dungeon
+        if not await client.is_loading():
+            break
+        await asyncio.sleep(0.5)
+    await asyncio.sleep(1)
+    health = await client.stats.current_hitpoints()
+    maximum = await client.stats.max_hitpoints()
+    zone = await client.zone_name()
+    lost = health <= max(1, maximum * 0.05) or (zone not in (before["zone"], None) and health < maximum * 0.5)
+    if not lost:
+        return
+    team_up["armed"] = {"objective": before["objective"], "at": time.time(), "zone": zone}
+    emit("duel_lost", objective=before["objective"], zone_before=before["zone"], zone_after=zone,
+         health=health, team_up_armed=flags["teamUpAfterLoss"])
+
+
+def team_up_armed_for(objective):
+    armed = team_up["armed"]
+    if not armed or time.time() - armed["at"] > TEAM_UP_ARMED_FOR:
+        return False
+    same = (armed["objective"] or "").split("<")[0].strip() == (objective or "").split("<")[0].strip()
+    return same and bool(objective)
+
+
+async def team_up_windows(client):
+    """Names of visible windows that mention Team Up, for the log: the cancel path is unverified."""
+    names = []
+    with contextlib.suppress(Exception):
+        pending = [client.root_window]
+        while pending and len(names) < 40:
+            window = pending.pop()
+            for child in await window.children():
+                if not await child.is_visible():
+                    continue
+                name = await child.name()
+                if "team" in name.lower():
+                    names.append(name)
+                pending.append(child)
+    return names
+
+
+async def leave_team_up_queue(client):
+    """Best effort: click a visible cancel or leave button inside a Team Up window."""
+    with contextlib.suppress(Exception):
+        pending = [w for w in await client.root_window.children() if "team" in (await w.name()).lower()]
+        while pending:
+            window = pending.pop()
+            for child in await window.children():
+                if not await child.is_visible():
+                    continue
+                name, text = (await child.name()).lower(), ""
+                with contextlib.suppress(Exception):
+                    text = (await child.maybe_text()).lower()
+                if any(word in name or word in text for word in ("cancel", "leave", "quit")):
+                    await client.mouse_handler.click_window(child)
+                    return name
+                pending.append(child)
+    return None
+
+
+async def try_team_up(client) -> bool:
+    """Queue through the sigil's Team Up button. True once the team has loaded into the instance."""
+    zone = await client.zone_name()
+    objective = team_up["armed"]["objective"]
+    team_up["armed"] = None  # one try per loss: if it fails he enters alone, and a second loss arms it again
+    team_up.update(waiting=True, status="Waiting for a Team Up")
+    notify("Your wizard lost to this boss, so he joined Team Up for the rematch. He goes in alone if no team forms in 5 minutes.")
+    emit("team_up_queue", zone=zone, objective=objective)
+    try:
+        await click_window_by_path(client, TEAM_UP_BUTTON, True)
+        await asyncio.sleep(0.5)
+        if await is_visible_by_path(client, TEAM_UP_CONFIRM):
+            await click_window_by_path(client, TEAM_UP_CONFIRM, True)
+        emit("team_up_windows", names=await team_up_windows(client))
+        started = time.time()
+        while time.time() - started < TEAM_UP_WAIT:
+            if state["stop"] is not None or not flags["questing"] or not flags["teamUpAfterLoss"]:
+                break
+            if await client.is_loading() or await client.zone_name() not in (zone, None):
+                while await client.is_loading():
+                    await asyncio.sleep(0.2)
+                emit("team_up_joined", zone=await client.zone_name(), waited=round(time.time() - started))
+                return True
+            await asyncio.sleep(0.5)
+        left = await leave_team_up_queue(client)
+        emit("team_up_gave_up", waited=round(time.time() - started), left_with=left,
+             windows=await team_up_windows(client))
+        notify("No Team Up formed, so your wizard is going in alone.")
+        await asyncio.sleep(1)
+        return False
+    finally:
+        team_up.update(waiting=False, status=None)
+
+
+def install_team_up(client):
+    """Questing presses X at a sigil; when a Team Up is due, the Team Up button is used instead."""
+    if getattr(client, "_team_up_installed", False):
+        return
+    original = client.send_key
+
+    async def send_key(*a, **kw):
+        key = kw.get("key", a[0] if a else None)
+        if key == Keycode.X and flags["teamUpAfterLoss"] and flags["questing"] and not team_up["waiting"]:
+            with contextlib.suppress(Exception):
+                if (team_up_armed_for(await read_objective(client))
+                        and await is_visible_by_path(client, TEAM_UP_BUTTON) and await is_free(client)):
+                    if await try_team_up(client):
+                        return None
+        return await original(*a, **kw)
+
+    client.send_key = send_key
+    client._team_up_installed = True
 
 
 async def in_combat_loop(client):
@@ -481,10 +618,13 @@ async def combat_loop(client):
             await asyncio.sleep(1)
         if await client.in_battle():
             logger.debug(f"Client {client.title} in combat, handling combat.")
+            before = {"zone": await client.zone_name(), "objective": state.get("quest_objective")}
             emit("combat_start", health=await client.stats.current_hitpoints(), position=str(await client.body.position()))
             battle = SprintyCombat(client, StrCombatConfigProvider(client.combat_config), True)
             await battle.wait_for_combat()
             emit("combat_end", health=await client.stats.current_hitpoints())
+            with contextlib.suppress(Exception):
+                await note_duel_outcome(client, before)
 
 
 async def dialogue_loop(client):
@@ -596,6 +736,8 @@ async def popup_loop(client):
             message = " ".join(texts)
             labels = [(name, text) for _, name, text in buttons]
             social = any(word in message.lower() for word in SOCIAL_WORDS)
+            if "team" in message.lower() and (team_up["waiting"] or flags["teamUpAfterLoss"]):
+                social = False  # a Team Up prompt is the game's, not a player's invitation
             decline = next((b for b in buttons if b[2].lower() in DECLINE_WORDS), None)
             if social and decline:
                 await client.mouse_handler.click_window(decline[0])
@@ -640,6 +782,9 @@ async def watch_for_stall(client, now):
     if "read_error" in now:
         return
     clock = time.time()
+    if team_up["waiting"]:  # standing still at the sigil for up to five minutes is expected
+        state["progress_at"] = state["quest_progress_at"] = clock
+        return
     place = await client.body.position()
     round_number = None
     if now.get("battle"):

@@ -22,6 +22,7 @@ final class DeimosEngineTests: XCTestCase {
         XCTAssertEqual(EngineFlags().launchArguments, ["--questing", "--combat", "--dialogue"])
         XCTAssertEqual(EngineFlags(questing: false, combat: true, dialogue: false, sideQuests: false, potions: false, healthGuard: false).launchArguments,
                        ["--combat", "--no-side-quests", "--no-potions", "--no-health-guard"])
+        XCTAssertEqual(EngineFlags(teamUpAfterLoss: true).launchArguments, ["--questing", "--combat", "--dialogue", "--team-up-after-loss"])
     }
 
     func testControlFileUsesTheKeysTheEngineReads() throws {
@@ -29,7 +30,7 @@ final class DeimosEngineTests: XCTestCase {
         let engine = DeimosEngine(layout: .checkout(root), runDirectory: root.appendingPathComponent("run"))
         try engine.setFlags(EngineFlags(questing: true, combat: false, dialogue: true, sideQuests: false))
         let object = try JSONSerialization.jsonObject(with: Data(contentsOf: engine.controlFile)) as? [String: Bool]
-        XCTAssertEqual(object, ["questing": true, "combat": false, "dialogue": true, "sideQuests": false, "potions": true, "healthGuard": true])
+        XCTAssertEqual(object, ["questing": true, "combat": false, "dialogue": true, "sideQuests": false, "potions": true, "healthGuard": true, "teamUpAfterLoss": false])
         let older = try JSONDecoder().decode(EngineFlags.self, from: Data(#"{"questing": false, "combat": true, "dialogue": true, "sideQuests": true}"#.utf8))
         XCTAssertEqual(older, EngineFlags(questing: false), "settings saved before the potion toggle existed still load")
     }

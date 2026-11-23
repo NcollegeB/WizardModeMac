@@ -98,7 +98,8 @@ final class EngineSession: ObservableObject {
                 adopting = true
                 flags = EngineFlags(questing: latest.questing ?? flags.questing, combat: latest.combat ?? flags.combat,
                                     dialogue: latest.dialogue ?? flags.dialogue, sideQuests: latest.sideQuests ?? flags.sideQuests,
-                                    potions: latest.potions ?? flags.potions, healthGuard: latest.healthGuard ?? flags.healthGuard)
+                                    potions: latest.potions ?? flags.potions, healthGuard: latest.healthGuard ?? flags.healthGuard,
+                                    teamUpAfterLoss: latest.teamUpAfterLoss ?? flags.teamUpAfterLoss)
                 adopting = false
             }
         }
@@ -117,7 +118,8 @@ final class EngineSession: ObservableObject {
             // Toggles changed somewhere else (a terminal, another window): show what the engine has.
             let current = EngineFlags(questing: latest.questing ?? flags.questing, combat: latest.combat ?? flags.combat,
                                       dialogue: latest.dialogue ?? flags.dialogue, sideQuests: latest.sideQuests ?? flags.sideQuests,
-                                      potions: latest.potions ?? flags.potions, healthGuard: latest.healthGuard ?? flags.healthGuard)
+                                      potions: latest.potions ?? flags.potions, healthGuard: latest.healthGuard ?? flags.healthGuard,
+                                    teamUpAfterLoss: latest.teamUpAfterLoss ?? flags.teamUpAfterLoss)
             if current != flags { adopting = true; flags = current; adopting = false }
         }
         guard alive, !stopping, let latest else { return }
@@ -175,6 +177,8 @@ struct EnginePanel: View {
             Toggle("Accept side quests", isOn: $session.flags.sideQuests).disabled(!session.flags.dialogue).padding(.leading, 20)
             Toggle("Use and buy potions", isOn: $session.flags.potions)
             Toggle("Recover health before fights", isOn: $session.flags.healthGuard)
+            Toggle("Team Up for a rematch after losing to a boss", isOn: $session.flags.teamUpAfterLoss)
+                .help("Off by default. After a lost duel, the next sigil on that quest is entered through Team Up. If no team forms in 5 minutes, he goes in alone.")
             DisclosureGroup("Automatic login") {
                 VStack(alignment: .leading, spacing: 8) {
                     Toggle("Start the game, log in and recover after a crash", isOn: $session.autoLogin)

@@ -10,11 +10,13 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     public var potions: Bool
     /// Not in Deimos: below 70% health, stop questing, collect wisps and rest until back at 95%.
     public var healthGuard: Bool
+    /// Not in Deimos, off by default: after a lost duel, enter the next sigil on that objective through Team Up.
+    public var teamUpAfterLoss: Bool
 
     public init(questing: Bool = true, combat: Bool = true, dialogue: Bool = true, sideQuests: Bool = true,
-                potions: Bool = true, healthGuard: Bool = true) {
+                potions: Bool = true, healthGuard: Bool = true, teamUpAfterLoss: Bool = false) {
         self.questing = questing; self.combat = combat; self.dialogue = dialogue; self.sideQuests = sideQuests
-        self.potions = potions; self.healthGuard = healthGuard
+        self.potions = potions; self.healthGuard = healthGuard; self.teamUpAfterLoss = teamUpAfterLoss
     }
 
     public init(from decoder: Decoder) throws {
@@ -25,13 +27,14 @@ public struct EngineFlags: Codable, Equatable, Sendable {
         sideQuests = try values.decodeIfPresent(Bool.self, forKey: .sideQuests) ?? true
         potions = try values.decodeIfPresent(Bool.self, forKey: .potions) ?? true
         healthGuard = try values.decodeIfPresent(Bool.self, forKey: .healthGuard) ?? true
+        teamUpAfterLoss = try values.decodeIfPresent(Bool.self, forKey: .teamUpAfterLoss) ?? false
     }
 
     /// Starting values for `Engine/engine.py`. The control file carries later changes.
     public var launchArguments: [String] {
         (questing ? ["--questing"] : []) + (combat ? ["--combat"] : []) + (dialogue ? ["--dialogue"] : [])
             + (sideQuests ? [] : ["--no-side-quests"]) + (potions ? [] : ["--no-potions"])
-            + (healthGuard ? [] : ["--no-health-guard"])
+            + (healthGuard ? [] : ["--no-health-guard"]) + (teamUpAfterLoss ? ["--team-up-after-loss"] : [])
     }
 }
 
@@ -60,6 +63,9 @@ public struct EngineStatus: Codable, Equatable, Sendable {
     public var sideQuests: Bool?
     public var potions: Bool?
     public var healthGuard: Bool?
+    public var teamUpAfterLoss: Bool?
+    /// Set while the wizard is waiting in a Team Up queue.
+    public var teamUp: String?
     /// True while the health guard is holding questing.
     public var recovering: Bool?
     /// True when this engine was given a login and will restart the game by itself.
