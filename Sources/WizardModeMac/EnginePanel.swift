@@ -130,6 +130,7 @@ final class EngineSession: ObservableObject {
         case "waiting for a wizard to enter the world": message = "Waiting for you to pick a wizard and enter the world."
         case "running":
             message = latest.stuck != nil ? latest.stuck!
+                : latest.teamUp != nil ? latest.teamUp!
                 : latest.battle == true ? "In a duel"
                 : latest.recovering == true ? "Recovering health before the next fight" : "Running in the background"
         case "stopping": message = "Detaching from the game…"
@@ -168,6 +169,9 @@ struct EnginePanel: View {
                     Text("Health \(health)/\(maximum)" + (session.status?.mana.map { " · Mana \($0)" } ?? "")
                          + (session.status?.level.map { " · Level \($0)" } ?? ""))
                         .font(.caption).foregroundStyle(.secondary)
+                }
+                if let teamUp = session.status?.teamUp {
+                    Label(teamUp, systemImage: "person.3.fill").font(.callout)
                 }
             }
             Divider()

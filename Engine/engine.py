@@ -38,6 +38,7 @@ import contextlib
 import ctypes
 import json
 import os
+import re
 import sys
 import time
 import traceback
@@ -581,6 +582,39 @@ async def team_up_windows(client):
     return names
 
 
+TEAM_COUNT = re.compile(r"\b([1-4])\s*/\s*([2-4])\b")
+
+
+async def team_up_texts(client):
+    """Text of every visible window inside a window whose name mentions Team Up."""
+    texts = []
+    with contextlib.suppress(Exception):
+        pending, inside = [(w, False) for w in await client.root_window.children()], []
+        seen = 0
+        while pending and seen < 600:
+            window, teamed = pending.pop()
+            seen += 1
+            if not await window.is_visible():
+                continue
+            teamed = teamed or "team" in (await window.name()).lower()
+            if teamed:
+                with contextlib.suppress(Exception):
+                    text = (await window.maybe_text()).strip()
+                    if text:
+                        texts.append(text)
+            pending.extend((c, teamed) for c in await window.children())
+    return texts
+
+
+async def team_up_count(client):
+    """(joined, size) from the game's Team Up window, such as 1/4, or None if it shows none."""
+    for text in await team_up_texts(client):
+        match = TEAM_COUNT.search(text.replace("<center>", "").replace("</center>", ""))
+        if match:
+            return int(match.group(1)), int(match.group(2))
+    return None
+
+
 async def leave_team_up_queue(client):
     """Best effort: click a visible cancel or leave button inside a Team Up window."""
     with contextlib.suppress(Exception):
@@ -626,8 +660,20 @@ async def start_team_up(client, original_send_key) -> bool:
 async def team_up_wait(client, zone, original_send_key):
     """Wait for the team to load in, then make sure he reaches the fight; or give up and enter alone."""
     started = time.time()
+    last_count, texts_logged = None, False
     try:
         while time.time() - started < TEAM_UP_WAIT:
+            # The tracker in the app shows how full the team is (user, 2026-11-23: "1/4").
+            count = await team_up_count(client)
+            if count != last_count:
+                last_count = count
+                emit("team_up_count", joined=count[0] if count else None, size=count[1] if count else None)
+            if count is None and not texts_logged and time.time() - started > 3:
+                texts_logged = True  # the count's window is not known yet: log what Team Up shows
+                emit("team_up_texts", texts=(await team_up_texts(client))[:20])
+            left_s = int(TEAM_UP_WAIT - (time.time() - started))
+            team_up["status"] = (f"Team Up: {count[0]}/{count[1]} wizards" if count else "Waiting for a Team Up") + \
+                f" · going in alone in {left_s // 60}:{left_s % 60:02d}"
             if state["stop"] is not None or not flags["questing"] or not flags["teamUpAfterLoss"]:
                 left = await leave_team_up_queue(client)
                 emit("team_up_cancelled", waited=round(time.time() - started), left_with=left)
