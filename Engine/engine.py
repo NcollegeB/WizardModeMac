@@ -772,8 +772,52 @@ async def questing_loop(client):
             await questing.auto_quest(False, False)
 
 
-SOCIAL_WORDS = ("friend", "trade", "group", "invite", "join", "spar", "duel", "teleport to")
-DECLINE_WORDS = ("no", "decline", "ignore", "cancel", "reject")
+SOCIAL_WORDS = ("friend", "trade", "group", "invite", "join", "spar", "duel", "teleport to", "endorse")
+DECLINE_WORDS = ("no", "decline", "ignore", "cancel", "reject", "not now", "close", "skip", "later", "dismiss", "x")
+# Windows that are not message boxes but still cover the screen after playing with others:
+# the post-Team Up "endorse a wizard" panel and friend request panels (user, 2026-11-23:
+# get them off the screen whenever they appear). Names are matched loosely because the
+# exact window names are not known yet; every one found is logged.
+PANEL_WORDS = ("endorse", "friendrequest", "friendinvite")
+CLOSE_WORDS = ("close", "cancel", "decline", "no", "not now", "skip", "later", "dismiss", "exit", "x", "done")
+
+
+async def close_social_panels(client):
+    """Close visible endorsement and friend request panels. Returns what was clicked."""
+    closed = []
+    pending = [(w, 0) for w in await client.root_window.children()]
+    while pending:
+        window, depth = pending.pop()
+        if not await window.is_visible():
+            continue
+        name = (await window.name()).lower()
+        if any(word in name for word in PANEL_WORDS):
+            buttons, stack = [], [window]
+            while stack and len(buttons) < 40:
+                for child in await stack.pop().children():
+                    if not await child.is_visible():
+                        continue
+                    cname, text = (await child.name()).lower(), ""
+                    with contextlib.suppress(Exception):
+                        text = (await child.maybe_text()).strip().lower()
+                    if "button" in cname or cname.endswith("btn"):
+                        buttons.append((child, cname, text))
+                    stack.append(child)
+            pick = next((b for b in buttons if b[2] in CLOSE_WORDS), None) or next(
+                (b for b in buttons if any(w in b[1] for w in ("close", "cancel", "decline", "exit", "no"))), None)
+            if pick:
+                await client.mouse_handler.click_window(pick[0])
+                closed.append((name, pick[1], pick[2]))
+            elif name not in seen_panels:
+                seen_panels.add(name)
+                emit("social_panel_left_open", window=name, buttons=[(b[1], b[2]) for b in buttons])
+            continue
+        if depth < 3:
+            pending.extend((c, depth + 1) for c in await window.children())
+    return closed
+
+
+seen_panels = set()
 
 
 async def popup_loop(client):
@@ -786,6 +830,9 @@ async def popup_loop(client):
     reported = None
     while True:
         await asyncio.sleep(1)
+        with contextlib.suppress(Exception):
+            for name, button, text in await close_social_panels(client):
+                emit("social_panel_closed", window=name, button=button, text=text)
         try:
             boxes = [box for box in await client.root_window.get_windows_with_name("MessageBoxModalWindow")
                      if await box.is_visible()]
@@ -811,7 +858,7 @@ async def popup_loop(client):
             message = " ".join(texts)
             labels = [(name, text) for _, name, text in buttons]
             social = any(word in message.lower() for word in SOCIAL_WORDS)
-            if "team" in message.lower() and (team_up["waiting"] or flags["teamUpAfterLoss"]):
+            if "team" in message.lower() and "endorse" not in message.lower() and (team_up["waiting"] or flags["teamUpAfterLoss"]):
                 social = False  # a Team Up prompt is the game's, not a player's invitation
             decline = next((b for b in buttons if b[2].lower() in DECLINE_WORDS), None)
             if social and decline:
