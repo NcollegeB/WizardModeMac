@@ -112,22 +112,69 @@ async def wait_book(game, shown, seconds):
     return None
 
 
+async def dump(window, budget, depth=6, indent=1):
+    """Print the windows inside `window`: visible ones in full, hidden ones by name only."""
+    for child in await window.children():
+        if budget[0] <= 0:
+            return
+        with contextlib.suppress(Exception):
+            name, kind, visible = await child.name(), await child.maybe_read_type_name(), await child.is_visible()
+            text = ""
+            with contextlib.suppress(Exception):
+                text = (await child.maybe_text() or "").replace("\n", " ")[:50]
+            budget[0] -= 1
+            print("  " * indent + ("" if visible else "(hidden) ") + f"{name} [{kind}]" + (f" {text!r}" if text else ""))
+            if visible and depth > 1:
+                await dump(child, budget, depth - 1, indent + 1)
+
+
+async def print_list_controls(c, book):
+    """The deck page's lists, found by what they are instead of by name."""
+    from wizwalker.memory.memory_objects.window import DynamicDeckListControl, DynamicSpellListControl
+    for kind, wrapper in (("SpellListControl", DynamicSpellListControl), ("DeckListControl", DynamicDeckListControl)):
+        for window in await book.get_windows_with_type(kind):
+            parents = "/".join([await parent.name() for parent in await window.get_parents()])
+            print(f"{kind}: name {await window.name()!r} visible {await window.is_visible()} under {parents}")
+            with contextlib.suppress(Exception):
+                entries = await wrapper(c.hook_handler, await window.read_base_address()).spell_entries()
+                print(f"  {len(entries)} entries")
+                if kind == "SpellListControl":
+                    for entry in entries[:40]:
+                        with contextlib.suppress(Exception):
+                            card = await deck_update.read_card(entry)
+                            if card:
+                                print("   ", json.dumps(card.to_json(await deck_update.Game(c).school()), sort_keys=True))
+                else:
+                    print("  flags:", [await e.valid_graphical_spell() for e in entries[:64]])
+
+
 async def read_deck_page(c, game):
     from wizwalker.extensions.scripting.deck_builder import DeckBuilder
+    book = await game.book()
+    print("spellbook as it opens:")
+    await dump(book, [250])
     game.builder = DeckBuilder(c)
-    await game.builder.open_deck_page()  # the Deck tab and "all schools"; the book is already open
-    await asyncio.sleep(0.5)
-    cards = await game.read_cards()
+    try:
+        await game.builder.open_deck_page()  # the Deck tab and "all schools"; the book is already open
+    except Exception as exc:
+        print("DeckBuilder could not select the deck page:", repr(exc)[:200])
+    await asyncio.sleep(1.0)
+    book = await game.book()
+    if book is None:
+        print("the spellbook is no longer open after selecting the deck page")
+        return
+    print("spellbook after selecting the Deck tab and all schools:")
+    await dump(book, [400])
+    await print_list_controls(c, book)
+    try:
+        cards = await game.read_cards()
+    except Exception as exc:
+        print("DeckBuilder could not read the spell list:", repr(exc)[:200])
+        return
     school = await game.school() or chooser.guess_school(cards)
     print(f"{len(cards)} spells on the deck page, read as a {school or 'unknown school'} wizard:")
     for card in cards:
         print(" ", json.dumps(card.to_json(school), sort_keys=True))
-    with contextlib.suppress(Exception):
-        from wizwalker.extensions.scripting.utils import _maybe_get_named_window
-        from wizwalker.memory.memory_objects.window import DynamicDeckListControl
-        window = await _maybe_get_named_window(c.root_window, "CardsInDeck")
-        entries = await DynamicDeckListControl(c.hook_handler, await window.read_base_address()).spell_entries()
-        print("deck grid entries:", len(entries), "flags:", [await e.valid_graphical_spell() for e in entries[:64]])
     if school in chooser.SCHOOLS:
         plan = chooser.plan_deck(cards, school, sum(card.current_copies for card in cards))
         print(chooser.describe(plan))
