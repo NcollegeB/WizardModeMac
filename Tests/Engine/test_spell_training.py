@@ -51,6 +51,7 @@ class FakeGame:
     async def training_points(self): return self.points if self.window else None
 
     async def loading(self): return False
+    async def prepare(self): return []
 
     async def press_dorm_button(self):
         self.calls.append(("dorm button",))

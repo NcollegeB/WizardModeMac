@@ -232,6 +232,9 @@ def _settle(records, key, record, plan, level, dry_run, outcome):
 
 async def _visit(game, plan, level, record, dry_run) -> dict:
     outcome = {"opened": False, "why": None, "results": [], "known": []}
+    released = await game.prepare()
+    if released:
+        _emit("spell_training_released_keys", keys=released)
     if not await _travel(game, plan["zone"]):
         outcome["why"] = "could not get to Ravenwood"
         return outcome
@@ -479,6 +482,15 @@ class Game:
 
     async def loading(self) -> bool:
         return await self.client.is_loading()
+
+    async def prepare(self) -> list:
+        """A modifier key stuck down inside the runtime makes the game ignore every key sent to
+        it. The engine's watchdog only clears one while the game is in the background, so the
+        visit clears it once itself before it presses anything."""
+        with contextlib.suppress(Exception):
+            import mac_adapter
+            return [hex(key) for key in mac_adapter.release_stuck_modifiers(False, background_seconds=0.0)]
+        return []
 
     async def press_dorm_button(self) -> str:
         from src.utils import get_window_from_path
