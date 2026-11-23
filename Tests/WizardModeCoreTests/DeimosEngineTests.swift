@@ -55,15 +55,17 @@ final class DeimosEngineTests: XCTestCase {
         let root = try temporaryDirectory()
         let checkout = root.appendingPathComponent("checkout"), resources = root.appendingPathComponent("App.app/Contents/Resources")
         let executable = checkout.appendingPathComponent(".build/arm64-apple-macosx/debug/WizardModeMac")
-        XCTAssertNil(EngineLayout.locate(resources: resources, executable: executable, environment: [:]))
+        XCTAssertNil(EngineLayout.locate(resources: resources, executable: executable, environment: [:], pinnedRootFile: nil))
         try install(.checkout(checkout))
-        XCTAssertEqual(EngineLayout.locate(resources: resources, executable: executable, environment: [:]), .checkout(checkout))
+        XCTAssertEqual(EngineLayout.locate(resources: resources, executable: executable, environment: [:], pinnedRootFile: nil), .checkout(checkout))
         try install(.bundled(resources.appendingPathComponent("DeimosEngine")))
-        XCTAssertEqual(EngineLayout.locate(resources: resources, executable: executable, environment: [:]),
+        XCTAssertEqual(EngineLayout.locate(resources: resources, executable: executable, environment: [:], pinnedRootFile: nil),
                        .bundled(resources.appendingPathComponent("DeimosEngine")))
         let other = root.appendingPathComponent("other"); try install(.checkout(other))
         XCTAssertEqual(EngineLayout.locate(resources: resources, executable: executable, environment: ["WIZARDMODE_ENGINE_ROOT": other.path]),
                        .checkout(other))
+        let pin = root.appendingPathComponent("engine-root"); try (other.path + "\n").write(to: pin, atomically: true, encoding: .utf8)
+        XCTAssertEqual(EngineLayout.locate(resources: resources, executable: executable, environment: [:], pinnedRootFile: pin), .checkout(other))
     }
 
     func testProcessArgumentsAndEnvironment() throws {
