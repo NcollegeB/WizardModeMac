@@ -689,3 +689,98 @@ def _send_message_with_timeout(window, message, wparam, lparam):
 
 
 _user32.SendMessageW = _send_message_with_timeout
+
+
+# --- 10. flight recorder ---------------------------------------------------------------
+#
+# The client freezes or dies some seconds after something the engine did, and the engine's
+# ordinary log does not say what that was. Every action that touches the client (keys,
+# clicks, teleports, code writes, lifts) is kept in a short ring and appended to a file,
+# so the last actions before a loss can be compared across losses.
+import collections as _collections
+
+_TRAIL = _collections.deque(maxlen=60)
+_trail_file = {"handle": None}
+
+
+def set_trail_file(path):
+    with contextlib.suppress(OSError):
+        _trail_file["handle"] = open(path, "a", encoding="utf-8")
+
+
+def trail(kind, **data):
+    stamp = time.time()
+    line = time.strftime("%H:%M:%S", time.gmtime(stamp)) + f".{int(stamp * 1000) % 1000:03d} {kind} " + \
+        " ".join(f"{k}={v}" for k, v in data.items())
+    _TRAIL.append(line)
+    handle = _trail_file["handle"]
+    if handle:
+        with contextlib.suppress(Exception):
+            handle.write(line + "\n")
+            handle.flush()
+
+
+def last_actions(count=25):
+    return list(_TRAIL)[-count:]
+
+
+def _short(xyz):
+    return f"({xyz.x:.0f},{xyz.y:.0f},{xyz.z:.0f})"
+
+
+_plain_send_key = Client.send_key
+
+
+async def _send_key_recorded(self, key, seconds: float = 0):
+    trail("key", key=getattr(key, "name", key), seconds=seconds)
+    return await _plain_send_key(self, key, seconds)
+
+
+Client.send_key = _send_key_recorded
+
+_hop_teleport = Client.teleport
+
+
+async def _teleport_recorded(self, xyz, *args, **kwargs):
+    with contextlib.suppress(Exception):
+        here = await self.body.position()
+        trail("teleport", zone=await self.zone_name(), start=_short(here), to=_short(xyz), distance=round(here.distance(xyz)))
+    result = await _hop_teleport(self, xyz, *args, **kwargs)
+    with contextlib.suppress(Exception):
+        trail("teleport_done", at=_short(await self.body.position()))
+    return result
+
+
+Client.teleport = _teleport_recorded
+
+from wizwalker.mouse_handler import MouseHandler as _MouseHandler
+
+_plain_click = _MouseHandler.click
+
+
+async def _click_recorded(self, x, y, *args, **kwargs):
+    trail("click", x=x, y=y)
+    return await _plain_click(self, x, y, *args, **kwargs)
+
+
+_MouseHandler.click = _click_recorded
+
+_plain_inside = _write_from_inside
+
+
+def _write_from_inside_recorded(reader, address, value):
+    ok = _plain_inside(reader, address, value)
+    trail("code_write", address=hex(address), size=len(value), ok=ok)
+    return ok
+
+
+_write_from_inside = _write_from_inside_recorded
+
+_plain_rescue = rescue_if_underground
+
+
+async def rescue_if_underground(client, depth: float = 300.0):
+    lifted = await _plain_rescue(client, depth)
+    if lifted is not None:
+        trail("lifted", to=_short(lifted))
+    return lifted
