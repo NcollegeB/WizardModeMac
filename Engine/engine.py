@@ -336,12 +336,22 @@ Quester.auto_collect_rewrite = guarded_auto_collect_rewrite
 POTION_TRIP_SECONDS = 120
 POTION_RETRY_SECONDS = 20 * 60
 HUB = "WizardCity/WC_Hub"
+POTION_GOLD_STEP = 100
+POTION_MEMORY = os.path.join(os.path.dirname(os.path.abspath(args.events)), "potion-backoff.json")
 _refill_potions = deimos_utils.refill_potions
 
 
 async def bounded_refill_potions(client, mark=False, recall=True, original_zone=None):
     if time.time() < state.get("potions_retry_at", 0):
         return
+    # A trip that failed for lack of gold is not repeated until there is clearly more gold.
+    # The amount is kept in a file so a restart of the engine does not forget it.
+    with contextlib.suppress(Exception):
+        with open(POTION_MEMORY, encoding="utf-8") as f:
+            short_at = json.load(f).get("gold")
+        if short_at is not None and await client.stats.current_gold() < short_at + POTION_GOLD_STEP:
+            state["potions_retry_at"] = time.time() + 60
+            return
     before = await client.stats.potion_charge()
     if await client.zone_name() == HUB:
         recall = False  # as Deimos's own auto_potions_force_buy does: there is nowhere to recall to
@@ -350,6 +360,8 @@ async def bounded_refill_potions(client, mark=False, recall=True, original_zone=
         await asyncio.wait_for(_refill_potions(client, mark=mark, recall=recall, original_zone=original_zone),
                                POTION_TRIP_SECONDS)
         emit("potion_trip_done", potions=await client.stats.potion_charge())
+        with contextlib.suppress(OSError):
+            os.remove(POTION_MEMORY)
         return
     except (asyncio.TimeoutError, KeyboardInterrupt) as exc:
         # buy_potions turns every failure, a cancellation included, into KeyboardInterrupt.
@@ -368,7 +380,11 @@ async def bounded_refill_potions(client, mark=False, recall=True, original_zone=
             seen["shop_windows"] = [await child.name() for child in await shop.children()][:30]
     with contextlib.suppress(Exception):
         await asyncio.wait_for(exit_menus(client, [potion_exit_path]), 10)
-    emit("potion_trip_gave_up", retry_in_minutes=POTION_RETRY_SECONDS // 60, **seen)
+    if seen.get("potions", 1) < 1 and "gold" in seen:
+        with contextlib.suppress(OSError):
+            with open(POTION_MEMORY, "w", encoding="utf-8") as f:
+                json.dump({"gold": seen["gold"]}, f)
+    emit("potion_trip_gave_up", retry_in_minutes=POTION_RETRY_SECONDS // 60, needs_gold_above=seen.get("gold", 0) + POTION_GOLD_STEP, **seen)
 
 
 POTION_BUY_SECONDS = 30  # at the vendor; the walk there is covered by the trip limit
@@ -557,7 +573,58 @@ async def questing_loop(client):
             await questing.auto_quest(False, False)
 
 
-LOOPS = (in_combat_loop, combat_loop, dialogue_loop, quest_menu_loop, questing_loop)
+SOCIAL_WORDS = ("friend", "trade", "group", "invite", "join", "spar", "duel", "teleport to")
+DECLINE_WORDS = ("no", "decline", "ignore", "cancel", "reject")
+
+
+async def popup_loop(client):
+    """Decline friend requests and other invitations from players.
+
+    Such a request is a modal message box: while it is up the game ignores hotkeys and the
+    HUD buttons, so the dorm button and the spell book did nothing (2026-11-23). Only boxes
+    whose text reads like an invitation are answered, and only with the declining button.
+    """
+    reported = None
+    while True:
+        await asyncio.sleep(1)
+        try:
+            boxes = [box for box in await client.root_window.get_windows_with_name("MessageBoxModalWindow")
+                     if await box.is_visible()]
+            if not boxes:
+                reported = None
+                continue
+            box = boxes[0]
+            texts, buttons = [], []
+            pending = [box]
+            while pending and len(texts) < 60:
+                window = pending.pop()
+                for child in await window.children():
+                    if not await child.is_visible():
+                        continue
+                    name, text = await child.name(), ""
+                    with contextlib.suppress(Exception):
+                        text = (await child.maybe_text()).replace("<center>", "").replace("</center>", "").strip()
+                    if name in ("leftButton", "rightButton", "centerButton") or name.lower().endswith(("btn", "button")):
+                        buttons.append((child, name, text))
+                    elif text:
+                        texts.append(text)
+                    pending.append(child)
+            message = " ".join(texts)
+            labels = [(name, text) for _, name, text in buttons]
+            social = any(word in message.lower() for word in SOCIAL_WORDS)
+            decline = next((b for b in buttons if b[2].lower() in DECLINE_WORDS), None)
+            if social and decline:
+                await client.mouse_handler.click_window(decline[0])
+                emit("invitation_declined", message=message[:200], button=decline[2], buttons=labels)
+                await asyncio.sleep(1)
+            elif (message, tuple(labels)) != reported:
+                reported = (message, tuple(labels))
+                emit("popup_left_alone", message=message[:200], buttons=labels, social=social)
+        except Exception:
+            continue
+
+
+LOOPS = (in_combat_loop, combat_loop, dialogue_loop, quest_menu_loop, popup_loop, questing_loop)
 
 
 def start_loops(client):
