@@ -288,7 +288,7 @@ _auto_collect_rewrite = Quester.auto_collect_rewrite
 # 2026-11-23 22:22Z Triton Avenue, 22:41Z Dark Cave) happened inside this search, a second
 # or two after one of its grid teleports. Until that is understood the wizard does not do
 # it; a quest that truly needs it shows up as a stall instead of a dead client.
-ZONE_SEARCH = os.environ.get("ENGINE_ZONE_SEARCH") == "1"
+ZONE_SEARCH = os.environ.get("ENGINE_ZONE_SEARCH", "ground") != "off"  # the search now visits real ground only
 
 
 async def guarded_auto_collect_rewrite(self, client):
@@ -309,7 +309,33 @@ _get_zone_chunks = Quester.get_zone_chunks
 
 
 async def surface_zone_chunks(self):
-    return [XYZ(point.x, point.y, point.z + 550) for point in await _get_zone_chunks(self)]
+    """Search points that are real walkable ground.
+
+    Deimos lays a grid over the zone's bounding box at height 0 and teleports to every cell,
+    most of which are off the map. Each of the client losses whose last actions are known
+    came a second or two after one of those jumps. Here every cell is replaced by the
+    zone's own navigation point nearest to it, cells with no ground nearby are dropped,
+    and the list is ordered so each jump is to the nearest point not yet visited.
+    """
+    from src.teleport_math import parse_nav_data
+    cells = await _get_zone_chunks(self)
+    wad = await self.load_wad(await self.client.zone_name())
+    vertices, _ = parse_nav_data(await wad.get_file("zone.nav"))
+    points = []
+    for cell in cells:
+        near = min(vertices, key=lambda v: (v.x - cell.x) ** 2 + (v.y - cell.y) ** 2, default=None)
+        if near is None or ((near.x - cell.x) ** 2 + (near.y - cell.y) ** 2) ** 0.5 > 3200:
+            continue
+        if all(near.distance(other) > 800 for other in points):
+            points.append(near)
+    ordered, here = [], await self.client.body.position()
+    while points:
+        nearest = min(points, key=lambda v: v.distance(here))
+        points.remove(nearest)
+        ordered.append(nearest)
+        here = nearest
+    emit("zone_search_points", cells=len(cells), on_ground=len(ordered))
+    return [XYZ(point.x, point.y, point.z + 550) for point in ordered]  # Deimos subtracts 550 again
 
 
 Quester.get_zone_chunks = surface_zone_chunks
