@@ -141,3 +141,61 @@ async def _mouse_unhook(self):
 _Mouse.hook = _mouse_hook
 _Mouse.posthook = _mouse_posthook
 _Mouse.unhook = _mouse_unhook
+
+# --- 5. current client build: CombatParticipant layout ----------------------
+#
+# Not a Mac difference: the live client (V_r814353, 1.620) is newer than the
+# pinned wizwalker. CombatParticipant gained eight bytes before player_health,
+# so every later field sits eight bytes further on. The layout is detected
+# from max_hand_size (a value of 1..8 at the old or the shifted offset) rather
+# than assumed, and applies to every accessor that takes an offset.
+
+import contextvars
+import functools
+
+from wizwalker.constants import Primitive
+from wizwalker.memory.memory_objects.combat_participant import CombatParticipant
+
+_PARTICIPANT_SHIFT_FROM = 244
+_PARTICIPANT_SHIFT = 8
+_OLD_MAX_HAND_SIZE = 256
+_participant_shifted = None
+_remapping = contextvars.ContextVar("participant_remapping", default=False)
+
+
+async def _participant_is_shifted(participant) -> bool:
+    global _participant_shifted
+    if _participant_shifted is None:
+        base = await participant.read_base_address()
+        old = await participant.read_typed(base + _OLD_MAX_HAND_SIZE, Primitive.int32)
+        new = await participant.read_typed(base + _OLD_MAX_HAND_SIZE + _PARTICIPANT_SHIFT, Primitive.int32)
+        if 1 <= new <= 8 and not 1 <= old <= 8:
+            _participant_shifted = True
+        elif 1 <= old <= 8 and not 1 <= new <= 8:
+            _participant_shifted = False
+        else:
+            return False  # undecided for this participant; keep upstream offsets and re-check later
+    return _participant_shifted
+
+
+def _remap_offset(method):
+    @functools.wraps(method)
+    async def wrapper(self, offset, *args, **kwargs):
+        if _remapping.get() or offset < _PARTICIPANT_SHIFT_FROM or not await _participant_is_shifted(self):
+            return await method(self, offset, *args, **kwargs)
+        token = _remapping.set(True)
+        try:
+            return await method(self, offset + _PARTICIPANT_SHIFT, *args, **kwargs)
+        finally:
+            _remapping.reset(token)
+    return wrapper
+
+
+for _name in (
+    "read_value_from_offset", "write_value_to_offset", "read_wide_string_from_offset", "write_wide_string_to_offset",
+    "read_string_from_offset", "write_string_to_offset", "read_vector", "write_vector", "read_color", "write_color",
+    "read_xyz", "write_xyz", "read_orient", "write_orient", "read_enum", "write_enum", "read_shared_vector",
+    "read_dynamic_vector", "read_inlined_vector", "read_shared_linked_list", "read_linked_list", "read_std_map",
+    "read_hashset_basic",
+):
+    setattr(CombatParticipant, _name, _remap_offset(getattr(CombatParticipant, _name)))

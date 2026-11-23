@@ -28,10 +28,10 @@ class LoggedCombat(SprintyCombat):
         members = []
         for m in await self.get_members():
             try:
-                members.append({"name": await m.name(), "health": await m.health(), "max": await m.max_health(),
-                                "client": await m.is_client(), "monster": await m.is_monster()})
+                members.append({"name": await m.name(), "health_text": await (await m.get_health_text_window()).maybe_text(),
+                                "health": await m.health(), "client": await m.is_client(), "monster": await m.is_monster()})
             except Exception as exc:
-                members.append({"error": repr(exc)})
+                members.append({"error": repr(exc)[:120]})
         try:
             phase = str(await self.client.duel.duel_phase())
         except Exception as exc:

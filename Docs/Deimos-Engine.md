@@ -1,0 +1,85 @@
+# Deimos engine on the official Mac client
+
+`Engine/` runs the pinned Deimos v3.14.1 Python code (wizwalker, wizsprinter and `src/`) inside the runtime that ships in the official Wizard101 Mac app. Teleport, quest targeting, combat planning and dialogue handling are the original implementation. The Swift screen-reading prototype is no longer on the path for these features.
+
+**Risk:** like Deimos on Windows, this reads and writes the game client's memory and installs hooks in it. That is against the game's terms of use and can get an account banned.
+
+## How it fits together
+
+| Piece | What it is |
+| --- | --- |
+| `Tools/DeimosRuntime/build.py` | Unpacks the Windows CPython 3.13 runtime and third-party packages from the upstream `Deimos.exe` release bundle into `.build/deimos-runtime`, and builds a 3 KB launcher. Nothing is downloaded. Deimos, wizwalker and wizsprinter bytecode from the bundle is deleted so only the pinned source text runs. |
+| `.build/deimos-src` | `git archive` of the pinned commit `99194d7` (`libs/wizwalker`, `libs/wizsprinter`, `src`, `locale`). |
+| `Tools/DeimosRuntime/run-engine.sh` | Runs a script with that interpreter in the game's own bottle (`wine --bottle wizard101`). No CrossOver install is used. |
+| `Engine/bootstrap.py` | Puts the pinned sources first on the import path. |
+| `Engine/mac_adapter.py` | Every behavioural difference from upstream, applied at import time. |
+| `Engine/engine.py` | Headless single-wizard Deimos: the combat, dialogue and questing loop bodies from `Deimos.py`, plus a watchdog. |
+| `Engine/park.py` | Finishes any duel and teleports to the current quest marker. Use it before leaving the wizard idle. |
+| `Engine/probe_*.py`, `Engine/console.py` | Live checks and a developer console used during bring-up. |
+| `Tools/Evidence/monitor.swift` | Records the frontmost app, pointer position and the game's duel log lines during a trial. |
+
+## Differences from upstream (all in `mac_adapter.py` or `engine.py`)
+
+1. **PlayerStatHook** captures `RCX` before the client calls a CRT rounding helper. Windows happens to preserve `RCX` across that call; this runtime does not.
+2. **Background mouse hook** rewrites `user32!GetCursorPos` in place (19 bytes) instead of using 1200 bytes of `GetClassInfoExA` as a code cave, which is different code in this runtime. `SetCursorPos` is stubbed as upstream does, so the game cannot move the Mac pointer.
+3. **Mouse-leave flag** pattern widened: the current client build uses different registers at that site.
+4. **Writes are split at page borders.** A cross-process write spanning two pages was refused although each page was writable.
+5. **CombatParticipant layout** (current client build, not Mac-specific): fields from `player_health` on moved eight bytes. Detected at runtime from `max_hand_size`.
+6. **Engine policy for this user:** one client, no speedhack, no potion buying, and questing stops instead of using a Spiral door or leaving Wizard City.
+7. **Collision teleport** falls back to upstream's navmap teleport because numpy and shapely are not in the release bundle.
+
+## Run
+
+```sh
+python3 Tools/DeimosRuntime/build.py
+mkdir -p .build/deimos-src && git -C ../../work/Deimos-Wizard101 archive 99194d7d053b011f2db36bcc2d2bf6635acb7d7e libs/wizwalker/wizwalker libs/wizsprinter/wizwalker src locale | tar -x -C .build/deimos-src
+Tools/DeimosRuntime/run-engine.sh Engine/engine.py --events "$PWD/.build/evidence/run.jsonl" --stop "$PWD/.build/evidence/stop" --questing --combat --dialogue --max-minutes 25
+```
+
+Create the stop file to end a run. The engine restores every hook on exit and waits for a duel to finish first. Only one engine script can be attached at a time. Output must go through a pipe (the launcher script does this): the bundled interpreter refuses a regular file as stdout.
+
+## Live evidence, November 22, 2026 (local time)
+
+Wizard101 was never the frontmost app in any sample below; the monitor saw Claude frontmost throughout.
+
+### Milestone 1: background cast on a Lost Soul
+
+Fully automatic (engine run, Deimos default config chose the card):
+
+```
+18:44:03 ClientDuel  Duel 59: Local Player Entering Combat at (-7762.16, 7940.36, 0.07)
+18:44:25 ClientDuel  Local Player Sending Move: Cast Spell
+18:44:25 ClientDuel  Duel 59: MSG_CombatMoveSelection(Local Player, Cast Spell)
+18:44:26 CombatDetails ResolveCombatRound ... Round:1 Caster:4 Spell:Dark Sprite
+18:44:26 CORE_SEER   ModifyHealth called OwnerID:4428794, m_playerHealth:55, a_deltaHealth:-105
+18:44:38 ClientDuel  Duel 59: MSG_CombatRemove(Ghost-Blue-L01)
+18:44:38 ClientDuel  Duel 59: ... HandleCombatPhase(kPhase_Victory, Local Player's Duel)
+```
+
+An earlier solo duel with the card chosen by the test console shows the same chain in round 2 (18:39:15, Dark Sprite, 55 health, delta -85, victory at 18:39:28).
+
+### Milestone 2: quest objective completed unattended
+
+One engine run, 18:44:22 to 18:46:34, started with `--questing --combat --dialogue --until-objective-changes`:
+
+| Time | Event |
+| --- | --- |
+| 18:44:22 | Start. Objective "Defeat Skeletal Pirate in Unicorn Way (0 of 2)", health 476. |
+| 18:44:39 | Lost Soul duel above ends. Quester teleports to the quest marker. |
+| 18:45:24 | Duel 41 with a Skeletal Pirate at (-15999, 11706). |
+| 18:45:28 | Round 1: Frost Beetle (wand), pirate 80 health, delta -65. |
+| 18:45:50 | Round 2: Bloodbat (wand), pirate 15 health, delta -90. |
+| 18:46:03 | `MSG_CombatRemove(Skeleton-Pirate-L01)`, victory. Objective reads "(1 of 2)". |
+| 18:46:19 | Second duel, round 1: Dark Sprite, pirate 80 health, delta -95. |
+| 18:46:31 | `MSG_CombatRemove(Skeleton-Pirate-L01)`, victory. |
+| 18:46:33 | Objective reads "Talk To Ceren Nightchant in Unicorn Way". Engine stops itself. |
+
+Monitor for 18:44:30 to 18:47:21: 679 samples, frontmost app Claude in all of them.
+
+### What went wrong on the way
+
+- The first automatic duel (18:27) was lost: combat-participant reads failed on the current client build, no card was chosen for five rounds, and the wizard was defeated and returned to the Commons. Difference 5 above fixes this.
+- A wizard left standing among mobs with no engine attached gets pulled into duels. Run `Engine/park.py` before stopping work.
+- Other players often share a Unicorn Way duel circle and can land the kill first.
+
+Raw evidence (`.build/evidence/*.jsonl`) stays on the Mac.
