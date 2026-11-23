@@ -305,6 +305,11 @@ async def _rebuild_with_page(game, reason):
         ids, level = await game.spellbook_ids(), await game.level()
     await game.open_page()
     cards = await game.read_cards()
+    for _ in range(3):  # the list can be empty for a moment right after the page opens
+        if cards:
+            break
+        await asyncio.sleep(CLICK_SETTLE_SECONDS)
+        cards = await game.read_cards()
     if not cards:
         raise DeckError("the deck page listed no spells")
     school = settings["school"] or await game.school() or chooser.guess_school(cards)

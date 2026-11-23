@@ -55,6 +55,8 @@ WizardModeMac --engine-stop
 
 The app and the engine talk through three files in `~/Library/Application Support/WizardModeMac/run`: `control.json` (toggles, read by the engine twice a second), `status.json` (written by the engine) and `stop`. `events.jsonl` and `engine.log` in the same folder record each run. A second engine refuses to attach while one is running.
 
+Automatic deck updating has its own settings, files and terminal commands; see [Deck-Update.md](Deck-Update.md).
+
 ## Build and run
 
 ```sh
