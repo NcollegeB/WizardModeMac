@@ -34,7 +34,7 @@ SETTINGS_FILE = "deck.json"
 STATUS_FILE = "deck-status.json"
 STATE_FILE = "deck-state.json"
 DECK_WINDOW = ["WorldView", "DeckConfiguration"]
-CLOSE_BUTTON = ["WorldView", "DeckConfiguration", "Close_Button"]
+CLOSE_BUTTON = "Close_Button"
 # School ids are the game's string hashes of the school names.
 SCHOOL_IDS = {2343174: "Fire", 72777: "Ice", 83375795: "Storm", 2448141: "Myth", 2330892: "Life",
               78318724: "Death", 1027491821: "Balance"}
@@ -445,9 +445,18 @@ class Game:
         from src.utils import is_free
         return await is_free(self.client)
 
+    async def book(self):
+        """The open spellbook window, or None. Looked up at its usual place first and then by
+        name anywhere in the interface, in case a client build keeps it somewhere else."""
+        from src.utils import get_window_from_path
+        usual = await get_window_from_path(self.client.root_window, DECK_WINDOW)
+        for window in [usual] if usual else await self.client.root_window.get_windows_with_name(DECK_WINDOW[-1]):
+            if await window.is_visible():
+                return window
+        return None
+
     async def page_open(self) -> bool:
-        from src.utils import is_visible_by_path
-        return await is_visible_by_path(self.client, DECK_WINDOW)
+        return await self.book() is not None
 
     async def level(self) -> int:
         return await self.client.stats.reference_level()
@@ -502,15 +511,17 @@ class Game:
     async def close_page(self) -> bool:
         """True when the spellbook is closed, or was never opened by this object."""
         from wizwalker import Keycode
-        from src.utils import click_window_by_path
         if not self.ours:
             return True
         for attempt in range(3):
-            if not await self.page_open():
+            book = await self.book()
+            if book is None:
                 break
             with contextlib.suppress(Exception):
-                if attempt == 1:
-                    await click_window_by_path(self.client, CLOSE_BUTTON, True)
+                buttons = await book.get_windows_with_name(CLOSE_BUTTON) if attempt == 1 else []
+                if buttons:
+                    async with self.client.mouse_handler:
+                        await self.client.mouse_handler.click_window(buttons[0])
                 else:
                     await self.client.send_key(Keycode.P)
             await self._wait_page(False, 2.0)
