@@ -543,7 +543,9 @@ async def join_team_fight(client, teammates):
         if target is not None:
             with contextlib.suppress(Exception):
                 if walk:
-                    await asyncio.wait_for(client.goto(target.x, target.y), timeout=25)
+                    # goto holds W for distance/speed; it is not cancelled (that could leave W
+                    # held down). A duel pull mid-walk just ends the walk inside the duel.
+                    await client.goto(target.x, target.y)
                 else:
                     await client.teleport(target)
                 moved = True
