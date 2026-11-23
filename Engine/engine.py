@@ -371,6 +371,15 @@ async def bounded_refill_potions(client, mark=False, recall=True, original_zone=
     emit("potion_trip_gave_up", retry_in_minutes=POTION_RETRY_SECONDS // 60, **seen)
 
 
+POTION_BUY_SECONDS = 30  # at the vendor; the walk there is covered by the trip limit
+_buy_potions = deimos_utils.buy_potions
+
+
+async def bounded_buy_potions(client, recall=True, original_zone=None):
+    await asyncio.wait_for(_buy_potions(client, recall, original_zone=original_zone), POTION_BUY_SECONDS)
+
+
+deimos_utils.buy_potions = bounded_buy_potions
 deimos_utils.refill_potions = bounded_refill_potions
 questing_module.refill_potions = bounded_refill_potions
 
@@ -491,8 +500,10 @@ async def dialogue_loop(client):
 
 
 QUEST_MENU = ["WorldView", "NPCServicesWin"]
+# This client's spell trainer names its button ExitButton; Deimos's path ends in Exit.
+TRAINER_EXIT = cancel_spell_vendor[:-1] + ["ExitButton"]
 SHOP_EXITS = (exit_recipe_shop_path, exit_equipment_shop_path, cancel_spell_vendor, exit_snack_shop_path,
-              exit_reagent_shop_path, exit_tc_vendor, potion_exit_path)
+              exit_reagent_shop_path, exit_tc_vendor, potion_exit_path, TRAINER_EXIT)
 
 
 async def quest_menu_loop(client):
