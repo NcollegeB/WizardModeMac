@@ -91,6 +91,7 @@ parser.add_argument("--restart-frozen-game", action="store_true")
 args = parser.parse_args()
 
 EVENTS = open(args.events, "a", encoding="utf-8")
+mac_adapter.set_trail_file(os.path.join(os.path.dirname(os.path.abspath(args.events)), "actions.log"))
 state = {"stop": None, "phase": "starting"}
 flags = {"questing": args.questing, "combat": args.combat, "dialogue": args.dialogue, "sideQuests": not args.no_side_quests,
          "potions": not args.no_potions, "healthGuard": not args.no_health_guard,
@@ -974,7 +975,7 @@ async def session(credentials) -> str:
                 gone_since = gone_since or time.time()
                 if time.time() - gone_since > 5:
                     lost = True
-                    emit("client_lost")
+                    emit("client_lost", last_actions=mac_adapter.last_actions())
                     guard.cancel()
                     break
             else:
@@ -1019,7 +1020,7 @@ async def session(credentials) -> str:
         return "stopped"
     except Exception as exc:
         if not client_alive(client):
-            emit("client_lost", error=repr(exc)[:200])
+            emit("client_lost", error=repr(exc)[:200], last_actions=mac_adapter.last_actions())
             lost = True
             return "client lost"
         emit("engine_error", error=repr(exc)[:300], trace=traceback.format_exc()[-1800:])
