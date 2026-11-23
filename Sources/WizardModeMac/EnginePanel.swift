@@ -178,6 +178,7 @@ struct EnginePanel: View {
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }.padding(.top, 6)
             }
+            DeckSection(engineRunning: session.running)
             Divider()
             Text(session.message).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             HStack {

@@ -38,6 +38,12 @@ struct WizardModeMain {
             NSApplication.shared.setActivationPolicy(.prohibited)
             exit(await EngineCommand.run(command, arguments: CommandLine.arguments))
         }
+        if let command = CommandLine.arguments.first(where: { $0.hasPrefix("--deck-") }) {
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            let result = DeckCommand.run(command, arguments: CommandLine.arguments)
+            print(result.output)
+            exit(result.code)
+        }
         WizardModeApplication.main()
     }
 }

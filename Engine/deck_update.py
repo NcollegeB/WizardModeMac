@@ -105,7 +105,7 @@ async def step(client) -> bool:
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # the deck must never take questing down with it
-        _engine["emit"]("deck_update_failed", error=repr(exc)[:300], kind=type(exc).__name__)
+        _engine["emit"]("deck_update_failed", error=repr(exc)[:300], errorType=type(exc).__name__)
         _run["not_before"] = time.time() + RETRY_SECONDS
         return False
 
@@ -138,7 +138,7 @@ async def _step(game) -> bool:
         if not _run["paused"]:
             _status("watching" if settings["auto"] else "off")
         return False
-    if now < _run["not_before"]:
+    if time.time() < _run["not_before"]:
         return False
     if not await _safe_now(game):
         _status("waiting")
@@ -285,7 +285,7 @@ async def _rebuild(game, reason):
         raise
     except Exception as exc:
         _run["failures"] += 1
-        emit("deck_update_failed", error=str(exc)[:300], kind=type(exc).__name__, attempt=_run["failures"])
+        emit("deck_update_failed", error=str(exc)[:300], errorType=type(exc).__name__, attempt=_run["failures"])
         _run["not_before"] = time.time() + RETRY_SECONDS * _run["failures"]
         message = f"Deck update failed: {str(exc)[:160]}"
         if _run["failures"] >= MAX_FAILURES:

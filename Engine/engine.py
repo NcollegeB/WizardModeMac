@@ -42,6 +42,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bootstrap  # noqa: E402,F401
 import mac_adapter  # noqa: E402,F401
 import autologin  # noqa: E402
+import deck_update  # noqa: E402
 
 from loguru import logger  # noqa: E402
 from wizwalker import XYZ, Keycode, utils  # noqa: E402
@@ -262,6 +263,8 @@ async def guarded_auto_quest_solo(self, *args_, **kwargs):
         await leave_dorm(self.client)
         return
     if await health_guard(self.client):
+        return
+    if await deck_update.step(self.client):
         return
     return await _auto_quest_solo(self, *args_, **kwargs)
 
@@ -615,6 +618,7 @@ async def session(credentials) -> str:
         tasks.append(asyncio.create_task(dialogue_loop(client)))
         tasks.append(asyncio.create_task(quest_menu_loop(client)))
         tasks.append(asyncio.create_task(questing_loop(client)))
+        tasks.append(asyncio.create_task(deck_update.idle_loop(client, lambda: flags["questing"])))
         guard = asyncio.create_task(watchdog(client))
         gone_since = None
         while not guard.done():
@@ -695,6 +699,8 @@ async def main():
         state["phase"] = "stopped"
         write_status()
         return
+    # Automatic deck updating keeps its own settings and status files next to the events file.
+    deck_update.configure(emit, state, os.path.dirname(os.path.abspath(args.events)))
     credentials = autologin.read_credentials_from_stdin() if args.credentials_stdin else None
     state["autoLogin"] = credentials is not None
     relaunches = []
