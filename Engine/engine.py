@@ -388,6 +388,7 @@ async def wait_for_world(client, credentials):
     needed = ("player_struct", "player_stat_struct", "current_client", "current_root_window", "current_render_context")
     started = time.time()
     pressed_play = 0.0
+    gone_since = None
     while True:
         ready = 0
         for name in needed:
@@ -400,7 +401,12 @@ async def wait_for_world(client, credentials):
             request_stop("stop file")
             return False
         if not client_alive(client):
-            return False
+            gone_since = gone_since or time.time()
+            if time.time() - gone_since > 10:
+                return False
+            await asyncio.sleep(1)
+            continue
+        gone_since = None
         if credentials:
             # With automatic login the character screen's Play button is pressed too.
             with contextlib.suppress(Exception):
@@ -409,6 +415,7 @@ async def wait_for_world(client, credentials):
                     pressed_play = time.time()
                     await click_window_by_path(client, play_button_path, True)
             if pressed_play == 0.0 and time.time() - started > 120:
+                state["no_relaunch"] = True
                 request_stop("automatic login did not reach the character screen; check the saved login")
                 return False
         state["phase"] = "waiting for a wizard to enter the world"
@@ -424,25 +431,29 @@ def client_alive(client) -> bool:
 async def session(credentials) -> str:
     """One attach-run-detach cycle. Returns "stopped" or "client lost"."""
     state["phase"] = "waiting for the game"
-    launched = False
-    while not utils.get_all_wizard_handles():
+    launched_at = None
+    while True:
+        handles = utils.get_all_wizard_handles()
+        if handles:
+            break
         write_status()
         if os.path.exists(args.stop):
             request_stop("stop file")
             return "stopped"
-        if credentials and not launched:
+        if credentials and launched_at is None:
             removed = autologin.remove_dead_clients()
             emit("starting_client", removed_dead_clients=removed)
             state["phase"] = "starting the game and logging in"
-            write_status()
-            launched = True
-            if await autologin.launch_and_login(credentials, lambda: os.path.exists(args.stop)) is None:
-                request_stop("the game client did not start")
-                return "stopped"
-            break
+            utils.start_instance()
+            launched_at = time.time()
+        if launched_at is not None and time.time() - launched_at > 120:
+            state["no_relaunch"] = True
+            request_stop("the game client did not start")
+            return "stopped"
         await asyncio.sleep(1)
-    override_wiz_install_using_handle()
-    client = Client(utils.get_all_wizard_handles()[0])
+    with contextlib.suppress(Exception):
+        override_wiz_install_using_handle()
+    client = Client(handles[0])
     state["clients"] = [client]
     state["mouse_held"] = False
     tasks = []
@@ -451,15 +462,23 @@ async def session(credentials) -> str:
         state["phase"] = "attaching"
         write_status()
         await client.activate_hooks(wait_for_ready=False)
+        # Deimos switches the background mouse hook on and off around every click.
+        # Each switch rewrites running code, so here it goes on once and stays on.
+        await client.mouse_handler.__aenter__()
+        state["mouse_held"] = True
+        if launched_at is not None:
+            # We started this client, so it is showing its own login screen.
+            state["phase"] = "starting the game and logging in"
+            write_status()
+            if not await autologin.fill_login(client, credentials, emit, lambda: os.path.exists(args.stop)):
+                state["no_relaunch"] = True
+                request_stop("automatic login could not fill the login screen; log in by hand, then press Start again")
+                return "stopped"
         if not await wait_for_world(client, credentials):
             lost = not client_alive(client)
             return "client lost" if lost and state["stop"] is None else "stopped"
         await asyncio.sleep(2)
         await init_client_attrs(client)
-        # Deimos switches the background mouse hook on and off around every round.
-        # Each switch rewrites running code, so here it stays on for the whole session.
-        await client.mouse_handler.__aenter__()
-        state["mouse_held"] = True
         state["phase"] = "running"
         emit("engine_start", zone=await client.zone_name(), objective=await read_objective(client), level=client.character_level,
              health=await client.stats.current_hitpoints(), mana=await client.stats.current_mana(), foreground=client.is_foreground,
@@ -557,6 +576,9 @@ async def main():
             break
         if not credentials:
             state["stop"] = "the game closed"
+            break
+        if state.get("no_relaunch"):
+            state["stop"] = "the game closed during login; not starting it again"
             break
         now = time.time()
         relaunches = [t for t in relaunches if now - t < 3600]
