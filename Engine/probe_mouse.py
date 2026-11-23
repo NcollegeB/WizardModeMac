@@ -32,7 +32,7 @@ async def main():
             if not alive: print("CLIENT DIED at", second); return
         await c.hook_handler.write_mouse_position(300, 300); await asyncio.sleep(2)
         await c.hook_handler.write_mouse_position(mac_adapter.PARKED, mac_adapter.PARKED); await asyncio.sleep(3)
-        print("alive after 25 s with both modes used", flush=True)
+        print("alive after 25 s with both modes used", mac_adapter.inside_write_counts(), flush=True)
         await c.mouse_handler.deactivate_mouseless()
     finally:
         await c.close(); print("detached", flush=True)
