@@ -19,6 +19,19 @@ import deck_chooser as chooser
 import deck_update
 
 BOOK = deck_update.DECK_WINDOW[-1]
+GAME_LOG = r"C:\ProgramData\KingsIsle Entertainment\Wizard101\Bin\WizardClient.log"
+
+
+def client_is_crashing() -> bool:
+    """True if the game's own log ends in its crash report. A client that has hit an access
+    violation stays listed as a process for half a minute while it writes its dump; on
+    2026-11-23 this probe attached to one in that state."""
+    with contextlib.suppress(OSError):
+        with open(GAME_LOG, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 6000))
+            return b"EXCEPT:" in f.read()
+    return False
 
 
 async def visible_children(window):
@@ -125,6 +138,10 @@ async def main():
     mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "WizardModeMacEngine")
     if not mutex or ctypes.windll.kernel32.GetLastError() == 183:
         print("an engine is attached to the game; stop it first")
+        return
+    await asyncio.sleep(3)  # an engine that has just detached may have left the client dying
+    if client_is_crashing():
+        print("the game's log ends in a crash report; not attaching")
         return
     override_wiz_install_using_handle()
     c = Client(utils.get_all_wizard_handles()[0])
