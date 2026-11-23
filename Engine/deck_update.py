@@ -35,12 +35,15 @@ STATUS_FILE = "deck-status.json"
 STATE_FILE = "deck-state.json"
 DECK_WINDOW = ["WorldView", "DeckConfiguration"]
 CLOSE_BUTTON = "Close_Button"
+BOOK_BUTTON = "btnSpellbook"
+MESSAGE_BOX = "MessageBoxModalWindow"
 # School ids are the game's string hashes of the school names.
 SCHOOL_IDS = {2343174: "Fire", 72777: "Ice", 83375795: "Storm", 2448141: "Myth", 2330892: "Life",
               78318724: "Death", 1027491821: "Balance"}
 WATCH_SECONDS = 10.0
 SETTLE_SECONDS = 4.0     # after a trigger, let reward boxes and dialogue finish first
-POSTPONE_SECONDS = 15.0
+POSTPONE_SECONDS = 15.0  # doubles with every postponement in a row, up to POSTPONE_MOST
+POSTPONE_MOST = 300.0
 RETRY_SECONDS = 120.0
 MAX_FAILURES = 3
 MOB_DISTANCE = 1500.0
@@ -57,7 +60,7 @@ def _reset():
     settings.update(auto=False, dryRun=True, keep=[], school="", deckSize=0)
     _run.clear()
     _run.update(pending=None, manual=False, not_before=0.0, busy=False, settings_stamp=None, update_now=None,
-                baseline=False, watched=0.0, candidate=None, failures=0, false_alarms=0, saved={}, status={},
+                baseline=False, watched=0.0, candidate=None, failures=0, postponed=0, false_alarms=0, saved={}, status={},
                 paused=None, memory_watch=True)
 
 
@@ -205,7 +208,7 @@ def _read_settings():
         _run.update(failures=0, paused=None)
         _engine["emit"]("deck_settings", **settings)
     if asked:
-        _run.update(manual=True, pending="asked for in the app", failures=0, paused=None, not_before=0.0)
+        _run.update(manual=True, pending="asked for in the app", failures=0, postponed=0, paused=None, not_before=0.0)
     _status("watching" if settings["auto"] else "off")
 
 
@@ -278,8 +281,12 @@ async def _rebuild(game, reason):
                 emit("deck_page_stuck")
                 _status("failed", "The spellbook would not close. Deck updates are paused; close it, then press Update deck now.")
     except Interrupted as exc:
-        emit("deck_update_postponed", why=str(exc))
-        _run["not_before"] = time.time() + POSTPONE_SECONDS
+        # Not a failure: a duel, a dialogue or a message box got in the way. Try again later,
+        # waiting longer each time so a box that stays up for an hour is not poked every few seconds.
+        _run["postponed"] += 1
+        wait = min(POSTPONE_SECONDS * 2 ** (_run["postponed"] - 1), POSTPONE_MOST)
+        emit("deck_update_postponed", why=str(exc), retryIn=wait)
+        _run["not_before"] = time.time() + wait
         _status("waiting", f"Postponed: {exc}")
     except asyncio.CancelledError:
         raise
@@ -333,7 +340,7 @@ async def _rebuild_with_page(game, reason):
         result.update(applied=True, matches=outcome["matches"], deck=outcome["deck"], summary=outcome["summary"])
     _run["saved"] = {"spellIds": ids, "level": level, "settings": _settings_key(), "names": names, "time": time.time()}
     _store(STATE_FILE, _run["saved"])
-    _run.update(pending=None, manual=False, failures=0)
+    _run.update(pending=None, manual=False, failures=0, postponed=0)
     if false_alarm:
         _run["false_alarms"] += 1
         if _run["false_alarms"] >= 2 and _run["memory_watch"]:
@@ -494,16 +501,42 @@ class Game:
             await asyncio.sleep(0.2)
         return False
 
+    async def _shown(self, name) -> bool:
+        with contextlib.suppress(Exception):
+            for window in await self.client.root_window.get_windows_with_name(name):
+                if await window.is_visible():
+                    return True
+        return False
+
     async def open_page(self):
-        """P opens the spellbook; the pinned DeckBuilder then picks the Deck tab and "all schools"."""
+        """P opens the spellbook; the pinned DeckBuilder then picks the Deck tab and "all schools".
+
+        Seen live on 2026-11-23: while a message box is on screen (a friend request was) the
+        game ignores P and the interface does not change. That is not an error, so it is
+        reported as an interruption and tried again later.
+        """
         from wizwalker import Keycode
         from wizwalker.extensions.scripting.deck_builder import DeckBuilder
         if await self.page_open():
             raise Interrupted("the spellbook is already open")
+        with contextlib.suppress(Exception):
+            # A modifier key stuck down in the runtime turns P into a shortcut the game ignores.
+            # The engine's watchdog clears one only slowly while the game is the front window.
+            import mac_adapter
+            mac_adapter.release_stuck_modifiers(False, background_seconds=0.0)
         self.ours = True
         await self.client.send_key(Keycode.P)
-        if not await self._wait_page(True):
-            raise DeckError("the spellbook did not open")
+        if not await self._wait_page(True, 2.5):
+            # The same thing by mouse: the spellbook button in the corner of the screen.
+            with contextlib.suppress(Exception):
+                for button in await self.client.root_window.get_windows_with_name(BOOK_BUTTON):
+                    if await button.is_visible():
+                        async with self.client.mouse_handler:
+                            await self.client.mouse_handler.click_window(button)
+                        break
+            if not await self._wait_page(True, 2.5):
+                box = " while a message box is on screen" if await self._shown(MESSAGE_BOX) else ""
+                raise Interrupted(f"the spellbook did not open{box}")
         self.builder = DeckBuilder(self.client)
         await self.builder.open_deck_page()
         await asyncio.sleep(0.5)

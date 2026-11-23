@@ -30,6 +30,7 @@ class World:
         self.opens = 0
         self.clicks = 0
         self.open_fails = False
+        self.message_box = False   # a box on screen: the game ignores the key that opens the spellbook
         self.stuck = False
         self.duel_after_clicks = None
         self.stale_lists = False   # the page keeps showing old counts until it is reopened
@@ -74,8 +75,10 @@ class FakeGame:
         if self.world.page:
             raise deck_update.Interrupted("the spellbook is already open")
         self.ours = True
+        if self.world.message_box:
+            raise deck_update.Interrupted("the spellbook did not open while a message box is on screen")
         if self.world.open_fails:
-            raise deck_update.DeckError("the spellbook did not open")
+            raise deck_update.DeckError("the deck page could not be read")
         self.world.page = True
         self.world.opens += 1
         self.world.shown = copy.deepcopy(self.world.cards)
@@ -412,7 +415,34 @@ class Failures(DeckUpdateCase):
         self.assertEqual(seen, ["deck update"])
         self.assertIsNone(self.state["side_task"])
 
-    async def test_a_spellbook_that_does_not_open_is_retried_then_paused(self):
+    async def test_a_message_box_in_the_way_is_waited_out_and_never_counts_as_a_failure(self):
+        self.start(auto=True)
+        world = World()
+        world.message_box = True
+        await self.settle(world, steps=12)
+        self.assertEqual(self.kinds().count("deck_update_postponed"), 12)
+        self.assertNotIn("deck_update_failed", self.kinds())
+        status = self.read(deck_update.STATUS_FILE)
+        self.assertEqual(status["state"], "waiting")
+        self.assertIn("message box", status["message"])
+        self.assertFalse(world.page)
+        world.message_box = False
+        self.assertTrue(await deck_update.step(world))
+        self.assertIn("deck_plan", self.kinds())
+        self.assertEqual(deck_update._run["postponed"], 0)
+
+    async def test_each_postponement_in_a_row_waits_longer_up_to_a_limit(self):
+        self.start(auto=True)
+        world = World()
+        world.message_box = True
+        deck_update.POSTPONE_SECONDS, waits = 15.0, []
+        for _ in range(7):
+            deck_update._run["not_before"] = 0.0
+            await deck_update.step(world)
+            waits.append(self.last("deck_update_postponed")["retryIn"])
+        self.assertEqual(waits, [15.0, 30.0, 60.0, 120.0, 240.0, 300.0, 300.0])
+
+    async def test_a_page_that_cannot_be_read_is_retried_then_paused(self):
         self.start(auto=True)
         world = World()
         world.open_fails = True
