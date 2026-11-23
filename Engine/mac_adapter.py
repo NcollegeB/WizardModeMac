@@ -336,7 +336,6 @@ from wizwalker.utils import maybe_wait_for_value_with_timeout
 _GROUND_STEP_ORIGINAL = bytes.fromhex("7424 f30f10442454 f30f11442468")
 _upstream_teleport_prehook = MovementTeleportHook.prehook
 _upstream_teleport_unhook = MovementTeleportHook.unhook
-TELEPORT_SETTLE_SECONDS = 0.1
 
 
 def ground_step_patch(site: int, cave: int, remembered: int):
@@ -404,14 +403,62 @@ async def seed_ground_height(client) -> bool:
     return True
 
 
-# Upstream's teleport races the game: it sets "apply this position", then patches the
-# two movement-state jumps so the step runs. If the hook fires before the patch lands,
-# the jumps stay patched afterwards; if after, the step is not forced again and a wizard
-# placed under the ground stays there. This version ends the same way every time: once
-# the position has been applied, the step is forced for a few frames (which also takes
-# the wizard to ground height and reports the position), then the jumps are restored.
+# Upstream forces the movement step for a teleport by patching two conditional jumps in
+# the client's movement function before every teleport, and its hook writes the original
+# bytes back from inside the game each time. Rewriting code that is running is what this
+# runtime tolerates least: besides the junk-height deaths above, the client died during
+# runs of back-to-back teleports on ordinary ground (19:48 and 20:47 on 2026-11-22).
+# Here nothing in the client's code changes after the hooks are in. The hook only places
+# the position, and the movement step is run the way a player runs it: a tap of the
+# walk key. A second tap at the new place takes the wizard to ground height and makes
+# the client report where he is.
 
-async def _teleport_object_then_settle(self, object_address, xyz, wait_on_inuse=True, wait_on_inuse_timeout=1.0,
+from wizwalker import Keycode
+from wizwalker import utils as _wizwalker_utils
+
+TELEPORT_TAP_SECONDS = 0.05
+TELEPORT_TAP_ATTEMPTS = 8
+
+
+async def _teleport_bytecode_without_restore(self, packed_exports):
+    packed_should_update = bytearray(packed_exports[0][1])
+    packed_should_update[0] += 12
+    packed_z = bytearray(packed_exports[0][1])
+    packed_z[0] += 8
+    packed_target_addr = bytearray(packed_exports[0][1])
+    packed_target_addr[0] += 13
+
+    # Kept so upstream's unhook writes back exactly what was there.
+    jumps = await self.hook_handler.client._get_je_instruction_forward_backwards()
+    self._old_jes_bytes = (await self.hook_handler.read_bytes(jumps[0], 8), await self.hook_handler.read_bytes(jumps[1], 8))
+
+    return (
+        b"\x50"  # push rax
+        b"\x48\xa1" + packed_target_addr +  # mov rax,[target_object_addr]
+        b"\x48\x39\xC1"  # cmp rcx,rax
+        b"\x58"  # pop rax
+        b"\x0F\x84\x05\x00\x00\x00"  # je +5 (this is the wizard)
+        b"\xE9\x46\x00\x00\x00"  # jmp to the original bytes
+        b"\x50"  # push rax
+        b"\xA0" + packed_should_update +  # mov al,[should_update]
+        b"\x84\xC0"  # test al,al
+        b"\x58"  # pop rax
+        b"\x0F\x85\x05\x00\x00\x00"  # jne +5 (a teleport is waiting)
+        b"\xE9\x2E\x00\x00\x00"  # jmp to the original bytes
+        b"\x50"  # push rax
+        b"\x48\xA1" + packed_exports[0][1] +  # mov rax,[new_pos]
+        b"\x48\x89\x02"  # mov [rdx],rax
+        b"\xA1" + packed_z +  # mov eax,[new_pos.z]
+        b"\x89\x42\x08"  # mov [rdx+8],eax
+        b"\x48\xB8\x00\x00\x00\x00\x00\x00\x00\x00"  # mov rax,0
+        b"\xA2" + packed_should_update +  # mov [should_update],al
+        b"\x58"  # pop rax
+        b"\x57"  # push rdi (original)
+        b"\x48\x83\xEC\x20"  # sub rsp,20h (original)
+    )
+
+
+async def _teleport_object_by_stepping(self, object_address, xyz, wait_on_inuse=True, wait_on_inuse_timeout=1.0,
                                        purge_on_after_unuser_fixer=True, purge_on_after_unuser_fixer_timeout=0.6):
     if not self.hook_handler._check_if_hook_active(MovementTeleportHook):
         raise RuntimeError("Movement teleport not active")
@@ -419,29 +466,25 @@ async def _teleport_object_then_settle(self, object_address, xyz, wait_on_inuse=
         if not wait_on_inuse:
             raise ValueError("Tried to teleport while should update bool is set")
         await maybe_wait_for_value_with_timeout(self._teleport_helper.should_update, value=False, timeout=wait_on_inuse_timeout)
-    hook = self.hook_handler._get_hook_by_type(MovementTeleportHook)
-    jumps = await self._get_je_instruction_forward_backwards()
     await self._teleport_helper.write_target_object_address(object_address)
     await self._teleport_helper.write_position(xyz)
     await self._teleport_helper.write_should_update(True)
-    for jump in jumps:
-        await self.hook_handler.write_bytes(jump, b"\x90" * 6)
-    applied = True
-    try:
-        await maybe_wait_for_value_with_timeout(self._teleport_helper.should_update, value=False,
-                                                timeout=purge_on_after_unuser_fixer_timeout)
-    except ExceptionalTimeout:
-        applied = False
+    applied = False
+    for _ in range(TELEPORT_TAP_ATTEMPTS):
+        await _wizwalker_utils.timed_send_key(self.window_handle, Keycode.W, TELEPORT_TAP_SECONDS)
+        await asyncio.sleep(0.03)
+        if not await self._teleport_helper.should_update():
+            applied = True
+            break
+    if not applied:
         await self._teleport_helper.write_should_update(False)
-    if applied:
-        for jump in jumps:
-            await self.hook_handler.write_bytes(jump, b"\x90" * 6)
-        await asyncio.sleep(TELEPORT_SETTLE_SECONDS)
-    for jump, original in zip(jumps, hook._old_jes_bytes):
-        await self.hook_handler.write_bytes(jump, original[:6])
+        return
+    await asyncio.sleep(0.05)
+    await _wizwalker_utils.timed_send_key(self.window_handle, Keycode.W, TELEPORT_TAP_SECONDS)
 
 
-Client._teleport_object = _teleport_object_then_settle
+MovementTeleportHook.bytecode_generator = _teleport_bytecode_without_restore
+Client._teleport_object = _teleport_object_by_stepping
 
 
 # The height to fall back on is better taken from the zone's own navigation points than
@@ -484,3 +527,28 @@ async def rescue_if_underground(client, depth: float = 300.0):
         return None
     await client.teleport(XYZ(position.x, position.y, level.z))
     return level
+
+
+# --- 9. messages to a client that has died ------------------------------------------
+#
+# wizwalker sends keys and clicks with SendMessageW, which waits for the game's window
+# to answer. A client whose window is gone but whose process lingers never answers, and
+# the whole engine stopped with it (seen twice). With a timeout the engine notices the
+# loss and can start the game again.
+
+from ctypes import wintypes as _wintypes
+
+_user32 = ctypes.windll.user32
+_SMTO_ABORTIFHUNG = 0x0002
+_user32.SendMessageTimeoutW.argtypes = [_wintypes.HWND, _wintypes.UINT, _wintypes.WPARAM, _wintypes.LPARAM,
+                                        _wintypes.UINT, _wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
+_user32.SendMessageTimeoutW.restype = ctypes.c_size_t
+
+
+def _send_message_with_timeout(window, message, wparam, lparam):
+    result = ctypes.c_size_t(0)
+    _user32.SendMessageTimeoutW(window, message, wparam, lparam, _SMTO_ABORTIFHUNG, 2000, ctypes.byref(result))
+    return result.value
+
+
+_user32.SendMessageW = _send_message_with_timeout
