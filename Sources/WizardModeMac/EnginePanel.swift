@@ -10,6 +10,7 @@ final class EngineSession: ObservableObject {
     @Published private(set) var message = ""
     private let engine: DeimosEngine?
     private var stopping = false
+    private var adopting = false
     private static let defaultsKey = "engineFlags"
 
     init() {
@@ -49,7 +50,17 @@ final class EngineSession: ObservableObject {
         let latest = engine.status()
         let alive = engine.isRunning
         if alive { status = latest }
-        if alive, !running { running = true }  // an engine started earlier is still attached
+        if alive, !running {
+            // An engine started earlier (or from a terminal) is still attached: show its toggles, not ours.
+            running = true
+            if let latest, latest.phase == "running" {
+                adopting = true
+                flags = EngineFlags(questing: latest.questing ?? flags.questing, combat: latest.combat ?? flags.combat,
+                                    dialogue: latest.dialogue ?? flags.dialogue, sideQuests: latest.sideQuests ?? flags.sideQuests,
+                                    potions: latest.potions ?? flags.potions, healthGuard: latest.healthGuard ?? flags.healthGuard)
+                adopting = false
+            }
+        }
         if !alive, running {
             running = false; stopping = false
             message = latest?.stopReason.map { "Stopped: \($0)" } ?? "Stopped"
@@ -58,6 +69,7 @@ final class EngineSession: ObservableObject {
         switch latest.phase {
         case "waiting for the game": message = "Waiting for Wizard101. Open the game and enter the world."
         case "attaching": message = "Attaching to the game…"
+        case "waiting for a wizard to enter the world": message = "Waiting for you to pick a wizard and enter the world."
         case "running":
             message = latest.battle == true ? "In a duel"
                 : latest.recovering == true ? "Recovering health before the next fight" : "Running in the background"
@@ -68,7 +80,7 @@ final class EngineSession: ObservableObject {
 
     private func flagsChanged() {
         if let data = try? JSONEncoder().encode(flags) { UserDefaults.standard.set(data, forKey: Self.defaultsKey) }
-        guard running, let engine else { return }
+        guard running, !adopting, let engine else { return }
         do { try engine.setFlags(flags) } catch { message = error.localizedDescription }
     }
 }

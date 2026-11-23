@@ -39,6 +39,7 @@ import mac_adapter  # noqa: E402,F401
 
 from loguru import logger  # noqa: E402
 from wizwalker import Keycode, utils  # noqa: E402
+from wizwalker.constants import Primitive  # noqa: E402
 from wizwalker.client import Client  # noqa: E402
 from wizwalker.extensions.wizsprinter.sprinty_combat import SprintyCombat  # noqa: E402
 
@@ -369,7 +370,25 @@ async def main():
     try:
         state["phase"] = "attaching"
         write_status()
-        await client.activate_hooks(wait_for_ready=True, timeout=20)
+        await client.activate_hooks(wait_for_ready=False)
+        # At the login or character screen the hooks have nothing to report yet.
+        # Like Deimos, wait however long it takes for a wizard to be in the world.
+        handler = client.hook_handler
+        needed = ("player_struct", "player_stat_struct", "current_client", "current_root_window", "current_render_context")
+        while True:
+            ready = 0
+            for name in needed:
+                with contextlib.suppress(Exception):
+                    if await handler.read_typed(handler._base_addrs[name], Primitive.int64) != 0:
+                        ready += 1
+            if ready == len(needed):
+                break
+            if os.path.exists(args.stop) or not client.is_running():
+                raise RuntimeError("stopped before a wizard entered the world")
+            state["phase"] = "waiting for a wizard to enter the world"
+            write_status()
+            await asyncio.sleep(1)
+        await asyncio.sleep(2)
         await init_client_attrs(client)
         state["phase"] = "running"
         emit("engine_start", zone=await client.zone_name(), objective=await read_objective(client), level=client.character_level,

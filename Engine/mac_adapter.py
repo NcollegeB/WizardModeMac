@@ -14,7 +14,8 @@ import time. Everything else in wizwalker/Deimos runs unmodified.
 3. One of the two "mouse left the window" flags moved registers in the current
    client build; the pattern is widened to match both encodings.
 4. A cross-process write that spans two memory pages can be refused by the
-   runtime although each page is writable. Writes are split at page borders.
+   runtime although each page is writable. Writes are split at page borders, and
+   writes into code happen with the client's threads suspended.
 """
 import struct
 
@@ -25,18 +26,50 @@ from wizwalker.memory.memory_reader import MemoryReader
 
 GAME = "WizardGraphicalClient.exe"
 
-# --- 4. page-sized writes ----------------------------------------------------
+# --- 4. writes: page-sized, and code only while the client is paused ---------------
+#
+# A cross-process write into code makes the runtime flip that page to writable and
+# back. If a game thread enters the page in that instant the client dies with an
+# access violation at the function's first instruction (seen once, in the movement
+# function that every teleport patches). Writes that land inside a loaded module
+# therefore happen with the client's threads suspended for the few milliseconds
+# they take. Data writes (positions, flags, the mouse position) are left alone.
+
+import ctypes as _ctypes
+
+import pymem.process as _pymem_process
 
 _PAGE = 0x1000
 _write_bytes = MemoryReader.write_bytes
+_code_ranges = {}
+
+
+def _is_code(reader, address: int) -> bool:
+    handle = reader.process.process_handle
+    ranges = _code_ranges.get(handle)
+    if ranges is None:
+        ranges = []
+        for name in (GAME, "user32.dll"):
+            module = _pymem_process.module_from_name(handle, name)
+            if module is not None:
+                ranges.append((module.lpBaseOfDll, module.lpBaseOfDll + module.SizeOfImage))
+        _code_ranges[handle] = ranges
+    return any(low <= address < high for low, high in ranges)
 
 
 async def _write_bytes_by_page(self, address: int, value: bytes):
-    offset = 0
-    while offset < len(value):
-        step = min(len(value) - offset, _PAGE - ((address + offset) % _PAGE))
-        await _write_bytes(self, address + offset, value[offset:offset + step])
-        offset += step
+    paused = False
+    if _is_code(self, address):
+        paused = _ctypes.windll.ntdll.NtSuspendProcess(_ctypes.c_void_p(self.process.process_handle)) == 0
+    try:
+        offset = 0
+        while offset < len(value):
+            step = min(len(value) - offset, _PAGE - ((address + offset) % _PAGE))
+            await _write_bytes(self, address + offset, value[offset:offset + step])
+            offset += step
+    finally:
+        if paused:
+            _ctypes.windll.ntdll.NtResumeProcess(_ctypes.c_void_p(self.process.process_handle))
 
 
 MemoryReader.write_bytes = _write_bytes_by_page
@@ -234,3 +267,63 @@ def release_stuck_modifiers(game_is_foreground: bool, background_seconds: float 
         else:
             _modifier_down_since.pop(key, None)
     return released
+
+# --- 7. long teleports go in hops ------------------------------------------------
+#
+# Measured on the live client: one teleport of up to about 12,000 units is accepted,
+# 16,000 and more is silently undone. Upstream reaches far targets with its collision
+# teleport, which needs numpy and shapely and is not available in this runtime; its
+# navmap fallback then tries the same too-far point forever. Here a far teleport is
+# split into hops over the zone's own navigation vertices (walkable points from
+# zone.nav), each within range and each strictly closer to the target.
+
+import asyncio
+
+from wizwalker.client import Client
+
+MAX_TELEPORT_HOP = 10000.0
+_HOP_SETTLE_SECONDS = 1.0
+_nav_vertices = {}
+_direct_teleport = Client.teleport
+
+
+async def _zone_vertices(client):
+    zone = await client.zone_name()
+    if zone not in _nav_vertices:
+        try:
+            from src.teleport_math import load_wad, parse_nav_data
+            wad = await load_wad(zone)
+            vertices, _edges = parse_nav_data(await wad.get_file("zone.nav"))
+            _nav_vertices[zone] = list(vertices)
+        except Exception:
+            _nav_vertices[zone] = []
+    return zone, _nav_vertices[zone]
+
+
+async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
+    try:
+        current = await self.body.position()
+        if current.distance(xyz) > MAX_TELEPORT_HOP:
+            zone, vertices = await _zone_vertices(self)
+            for _ in range(8):
+                remaining = current.distance(xyz)
+                if remaining <= MAX_TELEPORT_HOP or not vertices:
+                    break
+                closer = [v for v in vertices if current.distance(v) <= MAX_TELEPORT_HOP and v.distance(xyz) < remaining - 500]
+                if not closer:
+                    break
+                hop = min(closer, key=lambda v: v.distance(xyz))
+                await _direct_teleport(self, hop, **kwargs)
+                await asyncio.sleep(_HOP_SETTLE_SECONDS)
+                if await self.in_battle() or await self.is_loading() or await self.zone_name() != zone:
+                    return  # a duel or a door took over; the caller looks again afterwards
+                landed = await self.body.position()
+                if landed.distance(hop) > 300:
+                    break  # this hop was refused; do not keep trying from a stale position
+                current = landed
+    except Exception:
+        pass  # any trouble planning hops falls back to the plain teleport
+    return await _direct_teleport(self, xyz, yaw, **kwargs)
+
+
+Client.teleport = _teleport_in_hops
