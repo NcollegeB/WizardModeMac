@@ -142,7 +142,8 @@ RECOVER_BELOW = 0.70
 RECOVER_UNTIL = 0.95
 DORM_BUTTON = ["WorldView", "windowHUD", "compassAndTeleporterButtons", "GotoDormButton"]
 PASS_THROUGH_ZONES = {"WizardCity/Interiors/WC_Housing_Dorm_Interior", "WizardCity/WC_Ravenwood"}
-recovery = {"active": False, "last_hp": 0, "last_gain": 0.0, "dorm_tried": 0.0}
+REST_ZONES = {"WizardCity/WC_Hub"}
+recovery = {"active": False, "last_hp": 0, "last_gain": 0.0, "dorm_tried": 0.0, "left_the_street": False}
 
 
 async def health_guard(client) -> bool:
@@ -158,7 +159,7 @@ async def health_guard(client) -> bool:
     if not recovery["active"]:
         if health / maximum >= RECOVER_BELOW:
             return False
-        recovery.update(active=True, last_hp=health, last_gain=now)
+        recovery.update(active=True, last_hp=health, last_gain=now, left_the_street=False)
         emit("health_recovery_start", health=health, max=maximum, zone=await client.zone_name())
     if health / maximum >= RECOVER_UNTIL:
         recovery["active"] = False
@@ -172,6 +173,26 @@ async def health_guard(client) -> bool:
         # Commons, where it comes back about three times faster and the guard holds.
         recovery.update(last_hp=health, last_gain=now)
         return False
+    if zone not in REST_ZONES and not recovery["left_the_street"]:
+        # Where there are mobs, standing still to recover gets the wizard pulled into the
+        # next duel (it happened: 361 health, pulled in, down to 46). Take the safe wisps at
+        # once, and if that is not enough leave for the dorm straight away.
+        recovery["left_the_street"] = True
+        sprinter = SprintyClient(client)
+        wisps = await sprinter.find_safe_entities_from(await sprinter.get_health_wisps())
+        emit("health_wisps", count=len(wisps), health=health)
+        for wisp in wisps[:8]:
+            if not await is_free(client):
+                return True
+            await client.teleport(await wisp.location())
+            await asyncio.sleep(0.4)
+        if wisps:
+            await asyncio.sleep(1)
+        health = await client.stats.current_hitpoints()
+        if health / maximum < RECOVER_UNTIL and await is_free(client):
+            await go_to_dorm(client, health)
+        recovery.update(last_hp=health, last_gain=time.time())
+        return True
     if health > recovery["last_hp"]:
         recovery.update(last_hp=health, last_gain=now)  # regenerating here, or a wisp landed
         return True
@@ -191,16 +212,21 @@ async def health_guard(client) -> bool:
         return True
     if now - recovery["last_gain"] > 20 and now - recovery["dorm_tried"] > 180:
         # Nothing heals here. The dorm is a Wizard City zone where health comes back.
-        recovery["dorm_tried"] = now
-        emit("health_go_to_dorm", health=health, zone=await client.zone_name())
-        zone = await client.zone_name()
-        await click_window_by_path(client, DORM_BUTTON, True)
-        for _ in range(40):
-            await asyncio.sleep(0.5)
-            if await client.zone_name() not in (zone, None) and not await client.is_loading():
-                break
+        await go_to_dorm(client, health)
         recovery["last_gain"] = time.time()
     return True
+
+
+async def go_to_dorm(client, health):
+    """The game's own dorm teleport: out of wherever this is, into a zone with no mobs."""
+    recovery["dorm_tried"] = time.time()
+    zone = await client.zone_name()
+    emit("health_go_to_dorm", health=health, zone=zone)
+    await click_window_by_path(client, DORM_BUTTON, True)
+    for _ in range(40):
+        await asyncio.sleep(0.5)
+        if await client.zone_name() not in (zone, None) and not await client.is_loading():
+            break
 
 
 _auto_quest_solo = Quester.auto_quest_solo
