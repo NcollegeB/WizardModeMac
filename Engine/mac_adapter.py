@@ -377,6 +377,7 @@ async def _zone_vertices(client):
 
 
 ZONE_SETTLE_SECONDS = 3.0
+REFUSED_HOLD_SECONDS = 8.0
 TELEPORT_GAP_SECONDS = 0.5
 _settle = {"zone": None, "since": 0.0, "last": 0.0}
 
@@ -394,6 +395,10 @@ async def _wait_until_settled(client):
     zone = await client.zone_name()
     if zone != _settle["zone"]:
         _settle.update(zone=zone, since=time.time())
+    while time.time() - _settle.get("refused", 0.0) < REFUSED_HOLD_SECONDS:
+        if await client.in_battle():
+            break
+        await asyncio.sleep(0.25)
     wait = max(_settle["since"] + ZONE_SETTLE_SECONDS, _settle["last"] + TELEPORT_GAP_SECONDS) - time.time()
     if wait > 0:
         await asyncio.sleep(wait)
@@ -403,6 +408,10 @@ async def _wait_until_settled(client):
 async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
     with contextlib.suppress(Exception):
         await _wait_until_settled(self)
+    with contextlib.suppress(Exception):
+        if await self.in_battle():
+            trail("teleport_skipped", reason="in a duel")
+            return
     try:
         current = await self.body.position()
         if current.distance(xyz) > MAX_TELEPORT_HOP:
@@ -605,7 +614,13 @@ async def _teleport_object_by_stepping(self, object_address, xyz, wait_on_inuse=
             applied = True
             break
     if not applied:
+        # The movement step is not running: the game has hold of the wizard (a mob is
+        # pulling him into a duel, or a scripted move). On 2026-11-23 two refused teleports
+        # in a row during such a pull were followed by a third, and the client died 0.4 s
+        # after it. So a refusal now blocks teleports for a while.
         await self._teleport_helper.write_should_update(False)
+        _settle["refused"] = time.time()
+        trail("teleport_refused", hold_seconds=REFUSED_HOLD_SECONDS)
         return
     await asyncio.sleep(0.05)
     await _wizwalker_utils.timed_send_key(self.window_handle, Keycode.W, TELEPORT_TAP_SECONDS)
