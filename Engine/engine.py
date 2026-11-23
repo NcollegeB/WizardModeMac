@@ -355,6 +355,15 @@ async def bounded_refill_potions(client, mark=False, recall=True, original_zone=
     emit("potion_trip_gave_up", retry_in_minutes=POTION_RETRY_SECONDS // 60, **seen)
 
 
+POTION_BUY_SECONDS = 30  # at the vendor; the walk there is covered by the trip limit
+_buy_potions = deimos_utils.buy_potions
+
+
+async def bounded_buy_potions(client, recall=True, original_zone=None):
+    await asyncio.wait_for(_buy_potions(client, recall, original_zone=original_zone), POTION_BUY_SECONDS)
+
+
+deimos_utils.buy_potions = bounded_buy_potions
 deimos_utils.refill_potions = bounded_refill_potions
 questing_module.refill_potions = bounded_refill_potions
 
