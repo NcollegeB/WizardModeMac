@@ -30,9 +30,8 @@ GAME = "WizardGraphicalClient.exe"
 # A cross-process write that spans two memory pages can be refused by the runtime
 # although each page is writable, so writes are split at page borders.
 #
-# Suspending the client around code writes was tried on 2026-11-22 and removed: the
-# client still died during a burst of teleports. The approach now is to not write
-# to running code at all once the hooks are in (see section 8).
+# Suspending the client around code writes was tried on 2026-11-22 and removed: it
+# did not stop the client dying. The cause found later is in section 8.
 
 _PAGE = 0x1000
 _write_bytes = MemoryReader.write_bytes
@@ -303,83 +302,69 @@ async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
 Client.teleport = _teleport_in_hops
 
 
-# --- 8. teleport without touching running code -------------------------------------
+# --- 8. keep the wizard's height when there is no ground --------------------------
 #
-# Upstream forces the client to report a teleported position by patching two
-# conditional jumps in its movement function before every teleport, and the hook
-# writes the original bytes back from inside the game each time. Under this runtime
-# every change to code that is executing risks the client: it died twice on
-# 2026-11-22, both times during rapid teleports, once with an access violation at
-# the first instruction of that movement function. Here the hook only places the
-# new position, and the report is triggered the way a player would: a short turn
-# left and right (what Deimos's own teleport_move_adjust calls "jitter").
+# The teleport hook disables two checks in the client's movement step so that a
+# teleport is always applied: "nothing in the way" and "ground found". Upstream
+# replaces both conditional jumps with nops. With the ground check gone, the step
+# copies the ground height from a variable the failed query never wrote, so a wizard
+# who moves where there is no ground (under the map, behind walls, inside a door
+# frame) gets a junk height. On 2026-11-22 the client died four times, every time
+# with the wizard in such a place and moving.
+#
+# The 14 bytes at the second jump are
+#     74 24                 je   skip_step
+#     F3 0F 10 44 24 54     movss xmm0, [rsp+54h]      ; queried ground height
+#     F3 0F 11 44 24 68     movss [rsp+68h], xmm0
+# They are replaced by a jump to a few instructions in the hook code cave that use the
+# queried height when the query succeeded and the wizard's current height ([rbp-58h])
+# when it did not, then continue at the same place. The step still reaches the call
+# the teleport hook lives in, so teleports work exactly as upstream intends.
 
-from wizwalker import Keycode
-from wizwalker.errors import ExceptionalTimeout
 from wizwalker.memory.hooks import MovementTeleportHook
-from wizwalker.utils import maybe_wait_for_value_with_timeout
 
-TELEPORT_NUDGE_SECONDS = 0.05
+_GROUND_STEP_ORIGINAL = bytes.fromhex("7424 f30f10442454 f30f11442468")
+_upstream_teleport_prehook = MovementTeleportHook.prehook
+_upstream_teleport_unhook = MovementTeleportHook.unhook
 
 
-async def _teleport_bytecode_without_patching(self, packed_exports):
-    packed_should_update = bytearray(packed_exports[0][1])
-    packed_should_update[0] += 12
-    packed_z = bytearray(packed_exports[0][1])
-    packed_z[0] += 8
-    packed_target_addr = bytearray(packed_exports[0][1])
-    packed_target_addr[0] += 13
-
-    # Kept so upstream's unhook restores exactly what was there.
-    jes = await self.hook_handler.client._get_je_instruction_forward_backwards()
-    self._old_jes_bytes = (await self.hook_handler.read_bytes(jes[0], 8), await self.hook_handler.read_bytes(jes[1], 8))
-
-    return (
-        b"\x50"  # push rax
-        b"\x48\xa1" + packed_target_addr +  # mov rax,[target_object_addr]
-        b"\x48\x39\xC1"  # cmp rcx,rax
-        b"\x58"  # pop rax
-        b"\x0F\x84\x05\x00\x00\x00"  # je +5 (local client object)
-        b"\xE9\x46\x00\x00\x00"  # jmp to the original bytes
-        b"\x50"  # push rax
-        b"\xA0" + packed_should_update +  # mov al,[should_update]
-        b"\x84\xC0"  # test al,al
-        b"\x58"  # pop rax
-        b"\x0F\x85\x05\x00\x00\x00"  # jne +5 (should_update is set)
-        b"\xE9\x2E\x00\x00\x00"  # jmp to the original bytes
-        b"\x50"  # push rax
-        b"\x48\xA1" + packed_exports[0][1] +  # mov rax,[new_pos]
-        b"\x48\x89\x02"  # mov [rdx],rax
-        b"\xA1" + packed_z +  # mov eax,[new_pos.z]
-        b"\x89\x42\x08"  # mov [rdx+8],eax
-        b"\x48\xB8\x00\x00\x00\x00\x00\x00\x00\x00"  # mov rax,0
-        b"\xA2" + packed_should_update +  # mov [should_update],al
-        b"\x58"  # pop rax
-        b"\x57"  # push rdi (original)
-        b"\x48\x83\xEC\x20"  # sub rsp,20h (original)
+def ground_step_patch(site: int, cave: int):
+    """Returns (bytes for the cave, bytes for the site)."""
+    body = (
+        b"\x84\xC0"                  # test al, al          ; did the ground query succeed?
+        b"\x74\x08"                  # je   no_ground
+        b"\xF3\x0F\x10\x44\x24\x54"  # movss xmm0, [rsp+54h] ; queried ground height
+        b"\xEB\x05"                  # jmp  store
+        b"\xF3\x0F\x10\x45\xA8"      # no_ground: movss xmm0, [rbp-58h] ; current height
+        b"\xF3\x0F\x11\x44\x24\x68"  # store: movss [rsp+68h], xmm0
     )
+    resume = site + len(_GROUND_STEP_ORIGINAL)
+    body += b"\xE9" + struct.pack("<i", resume - (cave + len(body) + 5))
+    jump = b"\xE9" + struct.pack("<i", cave - (site + 5))
+    return body, jump + b"\x90" * (len(_GROUND_STEP_ORIGINAL) - len(jump))
 
 
-async def _teleport_object_without_patching(self, object_address, xyz, wait_on_inuse=True, wait_on_inuse_timeout=1.0,
-                                            purge_on_after_unuser_fixer=True, purge_on_after_unuser_fixer_timeout=0.6):
-    if not self.hook_handler._check_if_hook_active(MovementTeleportHook):
-        raise RuntimeError("Movement teleport not active")
-    if await self._teleport_helper.should_update():
-        if not wait_on_inuse:
-            raise ValueError("Tried to teleport while should update bool is set")
-        await maybe_wait_for_value_with_timeout(self._teleport_helper.should_update, value=False, timeout=wait_on_inuse_timeout)
-    await self._teleport_helper.write_target_object_address(object_address)
-    await self._teleport_helper.write_position(xyz)
-    await self._teleport_helper.write_should_update(True)
-    try:
-        await maybe_wait_for_value_with_timeout(self._teleport_helper.should_update, value=False,
-                                                timeout=purge_on_after_unuser_fixer_timeout)
-    except ExceptionalTimeout:
-        await self._teleport_helper.write_should_update(False)
-        return
-    await self.send_key(Keycode.A, TELEPORT_NUDGE_SECONDS)
-    await self.send_key(Keycode.D, TELEPORT_NUDGE_SECONDS)
+async def _teleport_prehook_keeping_height(self):
+    await _upstream_teleport_prehook(self)
+    self._ground_step = None
+    site = self._collision_je_addrs[1]
+    original = self._old_collision_jes_bytes[1] + await self.read_bytes(site + 2, len(_GROUND_STEP_ORIGINAL) - 2)
+    if original != _GROUND_STEP_ORIGINAL:
+        return  # not the code this was written for; leave upstream's behaviour
+    cave = await self.hook_handler._allocate_autobot_bytes(32)
+    body, jump = ground_step_patch(site, cave)
+    await self.write_bytes(cave, body)
+    await self.write_bytes(site, jump)
+    self._ground_step = (site, original)
 
 
-MovementTeleportHook.bytecode_generator = _teleport_bytecode_without_patching
-Client._teleport_object = _teleport_object_without_patching
+async def _teleport_unhook_restoring_ground_step(self):
+    patched = getattr(self, "_ground_step", None)
+    if patched:
+        await self.write_bytes(*patched)
+        self._ground_step = None
+    await _upstream_teleport_unhook(self)
+
+
+MovementTeleportHook.prehook = _teleport_prehook_keeping_height
+MovementTeleportHook.unhook = _teleport_unhook_restoring_ground_step

@@ -44,7 +44,7 @@ import mac_adapter  # noqa: E402,F401
 import autologin  # noqa: E402
 
 from loguru import logger  # noqa: E402
-from wizwalker import Keycode, utils  # noqa: E402
+from wizwalker import XYZ, Keycode, utils  # noqa: E402
 from wizwalker.constants import Primitive  # noqa: E402
 from wizwalker.client import Client  # noqa: E402
 from wizwalker.extensions.wizsprinter.sprinty_combat import SprintyCombat  # noqa: E402
@@ -227,6 +227,19 @@ async def guarded_auto_collect_rewrite(self, client):
         return
     emit("zone_search", objective=objective)
     return await _auto_collect_rewrite(self, client)
+
+
+# The search visits each point 550 units under the ground "to avoid pull / detection".
+# Under this runtime a wizard below the map is exactly where the client is fragile, so
+# the points are raised by the same amount and the search stays on the surface.
+_get_zone_chunks = Quester.get_zone_chunks
+
+
+async def surface_zone_chunks(self):
+    return [XYZ(point.x, point.y, point.z + 550) for point in await _get_zone_chunks(self)]
+
+
+Quester.get_zone_chunks = surface_zone_chunks
 
 
 Quester.auto_collect_rewrite = guarded_auto_collect_rewrite
