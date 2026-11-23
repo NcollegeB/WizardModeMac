@@ -56,7 +56,7 @@ public final class GameLogReader {
     private var offset: UInt64 = 0
     private var pending = Data()
     private var anchor = Data()
-    private let history: UInt64 = 4 * 1024 * 1024
+    private let chunkSize: UInt64 = 256 * 1024
 
     public init(url: URL = GameLogReader.officialLog) { self.url = url }
 
@@ -66,28 +66,28 @@ public final class GameLogReader {
         let attr = try FileManager.default.attributesOfItem(atPath: url.path)
         let identity = (attr[.systemFileNumber] as? NSNumber)?.uint64Value
         let end = try file.seekToEnd()
-        var reset = inode == nil || identity != inode || offset > end || end - min(offset, end) > history
+        var reset = inode == nil || identity != inode || offset > end
         if !reset && !anchor.isEmpty {
             try file.seek(toOffset: offset - UInt64(anchor.count))
             reset = try file.read(upToCount: anchor.count) != anchor
         }
         if reset {
-            state = GameLogState(); pending.removeAll(); anchor.removeAll(); inode = identity
-            offset = end > history ? end - history : 0
+            state = GameLogState()
+            pending.removeAll()
+            anchor.removeAll()
+            inode = identity
+            offset = 0
         }
         try file.seek(toOffset: offset)
-        let byteCount = Int(end - offset)
-        if byteCount == 0 { return state }
-        guard let bytes = try file.read(upToCount: byteCount), !bytes.isEmpty else { return state }
-        let startedMidLine = reset && offset > 0
-        offset += UInt64(bytes.count)
-        anchor = (anchor + bytes).suffix(64)
-        pending.append(bytes)
-        if let last = pending.lastIndex(of: 10) {
-            var data = pending[..<last]
-            if startedMidLine, let first = data.firstIndex(of: 10) { data = data.suffix(from: data.index(after: first)) }
-            for part in data.split(separator: 10) {
-                state.accept(String(decoding: part, as: UTF8.self))
+        while offset < end {
+            let count = Int(min(chunkSize, end - offset))
+            guard let bytes = try file.read(upToCount: count), !bytes.isEmpty else { break }
+            offset += UInt64(bytes.count)
+            anchor = Data((anchor + bytes.suffix(64)).suffix(64))
+            pending.append(bytes)
+            guard let last = pending.lastIndex(of: 10) else { continue }
+            for line in pending[..<last].split(separator: 10) {
+                state.accept(String(decoding: line, as: UTF8.self))
             }
             pending = Data(pending.suffix(from: pending.index(after: last)))
         }
