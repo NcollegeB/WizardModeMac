@@ -28,7 +28,7 @@
 5. **CombatParticipant layout** (current client build, not Mac-specific): fields from `player_health` on moved eight bytes. Detected at runtime from `max_hand_size`.
 6. **Stuck modifier keys.** If the Mac user leaves the game while holding Option, Command, Control or Shift, the runtime never sees the key come up and the game ignores every key the engine sends (mouse still works). The engine releases a modifier that has looked held for two seconds with the game in the background.
 7. **Engine policy for this user:** one client, no speedhack, and questing stops instead of using a Spiral door or leaving Wizard City.
-8. **Health guard (not in Deimos).** Below 70% health the wizard stops questing, collects safe health wisps, and rests where health regenerates until 95%. If nothing heals where it stands, it uses the game's own dorm teleport button and walks on to the Commons, where health returns fastest (measured about 2 per second, against 0.8 in the dorm). Deimos alone sends a low-level wizard with no potions straight back into the fight. Toggle: "Recover health before fights".
+8. **Health guard (not in Deimos).** Below 70% health the wizard stops questing until he is back at 95%. Where mobs roam he does not stand still (that got him pulled into a second duel at two-thirds health): he takes the safe health wisps at once and otherwise uses the game's own dorm teleport button, walks out of the dorm and on through Ravenwood, and rests in the Commons, where health returns fastest (measured about 2 per second, against 0.8 in the dorm). The engine also walks him out of the dorm before any Deimos code runs there, because Deimos's potion refill (active from level 6) starts by teleporting home and then waits forever for a loading screen if he is already home. Deimos alone sends a low-level wizard with no potions straight back into the fight. Toggle: "Recover health before fights".
 9. **Collision teleport** falls back to upstream's navmap teleport: the release bundle has no numpy, shapely or `xml.etree`.
 10. **Far teleports go in hops** of at most 10,000 units over the zone's own navigation points. From the Unicorn Way gate, upstream's navmap fallback kept retrying a target 25,650 units away that the client never accepted.
 11. **The engine waits for the game and for a wizard to enter the world**, so it can be started first.
@@ -127,6 +127,10 @@ The engine had been started first and was waiting. Once the wizard was in the wo
 ### After the ground-height fix, 20:35 onward
 
 Started from the terminal with the saved login: client started 20:35:41, login submitted 20:36:00, Play pressed 20:36:25, attached 20:36:29 with the wizard still saved behind a wall in Unicorn Way. By 20:36:49 he had been teleported out and through the Commons and the Shopping District into Olde Town. He then stood at Sergeant Muldoon because of the quest menu (difference 14); with that handled he took "Trouble on Triton Avenue", went to Triton Avenue and Cyclops Lane, talked to Nolan Stormgate and started "Defeat Lumbering Troll (0 of 3)".
+
+### After the walk-key teleport, 20:50 onward
+
+The engine started the client itself after the 20:47 death, logged in and attached at 20:51 with the wizard at 1 health in the Commons. He rested to 532, went back to Cyclops Lane, finished "Defeat Lumbering Troll (3 of 3)", won a second duel he was pulled into with 46 health left, reached level 6, defeated a Cyclops Legionnaire, was sent to the dorm at 39 health, and went on to the Dark Cave. The client was still up at 21:09 after nineteen minutes and several dozen teleports, none of which wrote to its code. Two stalls on the way, both fixed: recovering in the street (difference 8) and Deimos's potion refill starting inside the dorm (difference 8).
 
 ### What went wrong on the way
 

@@ -141,7 +141,7 @@ def read_control(client):
 RECOVER_BELOW = 0.70
 RECOVER_UNTIL = 0.95
 DORM_BUTTON = ["WorldView", "windowHUD", "compassAndTeleporterButtons", "GotoDormButton"]
-PASS_THROUGH_ZONES = {"WizardCity/Interiors/WC_Housing_Dorm_Interior", "WizardCity/WC_Ravenwood"}
+PASS_THROUGH_ZONES = {"WizardCity/WC_Ravenwood"}
 REST_ZONES = {"WizardCity/WC_Hub"}
 recovery = {"active": False, "last_hp": 0, "last_gain": 0.0, "dorm_tried": 0.0, "left_the_street": False}
 
@@ -232,7 +232,35 @@ async def go_to_dorm(client, health):
 _auto_quest_solo = Quester.auto_quest_solo
 
 
+DORM = "WizardCity/Interiors/WC_Housing_Dorm_Interior"
+
+
+async def leave_dorm(client) -> bool:
+    """Walk out of the dorm room, as Deimos's navigate_to_ravenwood does after teleporting home.
+
+    Deimos's potion refill begins by teleporting home and waiting for the loading screen. A
+    wizard who is already in his dorm never gets one and the refill waits forever (seen at
+    level 6, the level where Deimos starts buying potions). So nothing of Deimos's runs in
+    the dorm: the wizard is walked to the door first.
+    """
+    if not await is_free(client):
+        return False
+    emit("leaving_dorm")
+    await client.goto(70.15016174316406, 9.419374465942383)
+    started = time.time()
+    while not await client.is_loading() and await client.zone_name() == DORM and time.time() - started < 20:
+        await client.send_key(Keycode.S, 0.1)
+    for _ in range(40):
+        if await client.zone_name() not in (DORM, None) and not await client.is_loading():
+            return True
+        await asyncio.sleep(0.5)
+    return False
+
+
 async def guarded_auto_quest_solo(self, *args_, **kwargs):
+    if await self.client.zone_name() == DORM:
+        await leave_dorm(self.client)
+        return
     if await health_guard(self.client):
         return
     return await _auto_quest_solo(self, *args_, **kwargs)
