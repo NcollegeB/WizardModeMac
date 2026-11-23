@@ -34,6 +34,25 @@ struct WizardModeMain {
             } catch { print("Observation unavailable: \(error.localizedDescription)") }
             return
         }
+        if let index = CommandLine.arguments.firstIndex(of: "--watch-screen") {
+            // Read-only: looks at the game window and prints what the watchdog would report.
+            // `--watch-screen <folder> [minutes]`. Sends no input and attaches nothing.
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            let rest = CommandLine.arguments.dropFirst(index + 1)
+            let folder = URL(fileURLWithPath: rest.first ?? NSTemporaryDirectory() + "wizardmode-watch", isDirectory: true)
+            let minutes = rest.dropFirst().first.flatMap(Double.init) ?? 10
+            let watchdog = ScreenWatchdog(runDirectory: folder)
+            let end = Date().addingTimeInterval(minutes * 60)
+            let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+            while Date() < end {
+                let report = await watchdog.tick()
+                let line = (try? encoder.encode(report)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                print(ISO8601DateFormatter().string(from: Date()), report.summary, line)
+                fflush(stdout)
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+            }
+            return
+        }
         if let command = CommandLine.arguments.first(where: { $0.hasPrefix("--engine-") }) {
             NSApplication.shared.setActivationPolicy(.prohibited)
             exit(await EngineCommand.run(command, arguments: CommandLine.arguments))
