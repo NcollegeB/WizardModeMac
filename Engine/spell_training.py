@@ -363,7 +363,8 @@ async def _train_one(game, spell, level, dry_run) -> dict:
     name = spell["name"]
     rows = await _locate(game, spell)
     points = await game.training_points()
-    _emit("spell_trainer_rows", spell=name, trainingPoints=points, rows=[dataclasses.asdict(row) for row in rows])
+    _emit("spell_trainer_rows", spell=name, trainingPoints=points, rows=[dataclasses.asdict(row) for row in rows],
+          controls=getattr(game, "control_notes", None))
     if not rows:
         return {"spell": name, "result": "failed", "why": "no rows could be read in the trainer window"}
     row, why = spell_plan.choose_row(rows, spell, level, 0)
@@ -372,7 +373,8 @@ async def _train_one(game, spell, level, dry_run) -> dict:
     await game.select(row.slot)
     preview, checked = await game.selection()
     confirmed = spell_plan.selection_confirmed(name, preview, checked, row.slot)
-    _emit("spell_trainer_selection", spell=name, slot=row.slot, preview=clean(preview), checked=list(checked), confirmed=confirmed)
+    _emit("spell_trainer_selection", spell=name, slot=row.slot, preview=clean(preview), checked=list(checked), confirmed=confirmed,
+          controls=getattr(game, "control_notes", None))
     if dry_run:
         _emit("spell_training_would_train", spell=name, level=row.level, cost=row.cost, trainingPoints=points, selectionConfirmed=confirmed)
         return {"spell": name, "result": "would train", "cost": row.cost, "selectionConfirmed": confirmed}
@@ -380,6 +382,7 @@ async def _train_one(game, spell, level, dry_run) -> dict:
         return {"spell": name, "result": "failed", "why": f"the selected row could not be confirmed (preview shows {clean(preview)!r})"}
     button = await game.train_button()
     if button != "ready":
+        _emit("spell_trainer_train_button", spell=name, state=button, controls=getattr(game, "control_notes", None))
         return {"spell": name, "result": "failed", "why": f"the Train button is {button}"}
     spells_before = await game.spell_count()
     await game.press_train()
@@ -451,11 +454,30 @@ async def _text(window) -> str:
     return ""
 
 
+async def _control_note(window) -> dict:
+    """How a control looks from several angles. The greyed-out flag is read at the offset the
+    pinned wizwalker knows; this client build is newer, so the neighbours that would tell a
+    wrong offset apart are written to the event log next to it."""
+    note = {}
+    for key, read in (("greyed", window.is_control_grayed), ("alpha", window.alpha), ("targetAlpha", window.target_alpha),
+                      ("disabledAlpha", window.disabled_alpha), ("checked", window.maybe_checked)):
+        with contextlib.suppress(Exception):
+            value = await read()
+            note[key] = round(value, 2) if isinstance(value, float) else value
+    with contextlib.suppress(Exception):
+        note["flags"] = str(await window.flags())
+    with contextlib.suppress(Exception):
+        from wizwalker.constants import Primitive
+        note["bool688"] = await window.read_value_from_offset(688, Primitive.bool)  # where Deimos's own helper looks
+    return note
+
+
 class Game:
     """Everything spell training reads from or does to the client."""
 
     def __init__(self, client):
         self.client = client
+        self.control_notes = {}
         self._menu_buttons = []
         self._polls = 0
         self._found_by_search = False
@@ -648,6 +670,7 @@ class Game:
             greyed = True  # a row whose state cannot be read is treated as not for sale
             with contextlib.suppress(Exception):
                 greyed = bool(await option.is_control_grayed())
+            self.control_notes[f"Option_{slot}"] = await _control_note(option)
             level_text = clean(await _text(await _named(option, "Level")))
             cost_text = clean(await _text(await _named(option, "Cost")))
             rows.append(Row(slot=slot, name=shown, level=spell_plan.parse_number(level_text), cost=spell_plan.parse_cost(cost_text),
@@ -698,6 +721,9 @@ class Game:
             with contextlib.suppress(Exception):
                 if await option.maybe_checked():
                     checked.append(number)
+            self.control_notes[f"Option_{number} after select"] = await _control_note(option)
+        with contextlib.suppress(Exception):
+            self.control_notes["TrainButton after select"] = await _control_note(await self._train_button())
         return await _text(preview), checked
 
     async def _train_button(self):
@@ -708,6 +734,7 @@ class Game:
         button = await self._train_button()
         if button is None or not await button.is_visible():
             return "missing"
+        self.control_notes["TrainButton"] = await _control_note(button)
         with contextlib.suppress(Exception):
             return "greyed out" if await button.is_control_grayed() else "ready"
         return "not readable"
