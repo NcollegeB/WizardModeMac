@@ -129,6 +129,7 @@ def read_control(client):
 RECOVER_BELOW = 0.70
 RECOVER_UNTIL = 0.95
 DORM_BUTTON = ["WorldView", "windowHUD", "compassAndTeleporterButtons", "GotoDormButton"]
+PASS_THROUGH_ZONES = {"WizardCity/Interiors/WC_Housing_Dorm_Interior", "WizardCity/WC_Ravenwood"}
 recovery = {"active": False, "last_hp": 0, "last_gain": 0.0, "dorm_tried": 0.0}
 
 
@@ -153,6 +154,12 @@ async def health_guard(client) -> bool:
         return False
     if not await is_free(client):
         return True
+    zone = await client.zone_name()
+    if zone in PASS_THROUGH_ZONES:
+        # No mobs here and health comes back slowly; the way on leads through the
+        # Commons, where it comes back about three times faster and the guard holds.
+        recovery.update(last_hp=health, last_gain=now)
+        return False
     if health > recovery["last_hp"]:
         recovery.update(last_hp=health, last_gain=now)  # regenerating here, or a wisp landed
         return True

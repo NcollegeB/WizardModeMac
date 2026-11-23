@@ -28,7 +28,7 @@
 5. **CombatParticipant layout** (current client build, not Mac-specific): fields from `player_health` on moved eight bytes. Detected at runtime from `max_hand_size`.
 6. **Stuck modifier keys.** If the Mac user leaves the game while holding Option, Command, Control or Shift, the runtime never sees the key come up and the game ignores every key the engine sends (mouse still works). The engine releases a modifier that has looked held for two seconds with the game in the background.
 7. **Engine policy for this user:** one client, no speedhack, and questing stops instead of using a Spiral door or leaving Wizard City.
-8. **Health guard (not in Deimos).** Below 70% health the wizard stops questing, collects safe health wisps, and rests where health regenerates until 95%. If nothing heals where it stands, it uses the game's own dorm teleport button. Deimos alone sends a low-level wizard with no potions straight back into the fight. Toggle: "Recover health before fights".
+8. **Health guard (not in Deimos).** Below 70% health the wizard stops questing, collects safe health wisps, and rests where health regenerates until 95%. If nothing heals where it stands, it uses the game's own dorm teleport button and walks on to the Commons, where health returns fastest (measured about 2 per second, against 0.8 in the dorm). Deimos alone sends a low-level wizard with no potions straight back into the fight. Toggle: "Recover health before fights".
 9. **Collision teleport** falls back to upstream's navmap teleport: the release bundle has no numpy, shapely or `xml.etree`.
 10. **Far teleports go in hops** of at most 10,000 units over the zone's own navigation points. From the Unicorn Way gate, upstream's navmap fallback kept retrying a target 25,650 units away that the client never accepted.
 11. **The engine waits for the game and for a wizard to enter the world**, so it can be started first.
@@ -112,6 +112,10 @@ That run stopped itself on the objective change while a dialogue box was still o
 ### Longer run, 18:53 to 18:59
 
 One engine run went through "Talk to Lady Oriel" (into the hedge maze and back), "Open Bone Cage", "Defeat Dark Fairy and Collect Fairy Dust (0 of 2)" to done, "Go To Lady Oriel", "Talk To Ceren Nightchant", "Search For Rattlebones" (into the tower) and "Defeat Rattlebones". Wizard entered the boss fight at 330 of 503 health, defeated Rattlebones at 18:59:02 and was then defeated by the remaining minion at 18:59:41. That loss is what the health guard is for.
+
+### After the relaunch, 19:39 onward
+
+The engine had been started first and was waiting. Once the wizard was in the world it attached by itself, went from the Unicorn Way gate into the tower (the far teleport now goes in hops) and fought Rattlebones from 530 health: round 3 Dark Sprite for 75, round 4 Dark Sprite for 105, `MSG_CombatRemove(Skeleton-Silver-WCBoss-L01)`, `MSG_CombatRemove(WC-UW-Sprite-Dark-L01)`, `MSG_CombatMatchResult(0)`, victory with 321 health left. The objective became "Leave The Archives". The health guard then used the dorm teleport, walked through Ravenwood and rested in the Commons.
 
 ### What went wrong on the way
 
