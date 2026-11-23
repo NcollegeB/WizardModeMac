@@ -51,11 +51,16 @@ from wizwalker.extensions.wizsprinter.sprinty_combat import SprintyCombat  # noq
 
 import src.questing as questing_module  # noqa: E402
 from src.config_combat import StrCombatConfigProvider, default_config  # noqa: E402
-from src.paths import advance_dialog_path, decline_quest_path, play_button_path, quest_name_path  # noqa: E402
+from src.paths import (  # noqa: E402
+    advance_dialog_path, cancel_multiple_quest_menu_path, cancel_spell_vendor, decline_quest_path,
+    exit_equipment_shop_path, exit_recipe_shop_path, exit_reagent_shop_path, exit_snack_shop_path, exit_tc_vendor,
+    play_button_path, potion_exit_path, quest_name_path,
+)
 from src.questing import Quester  # noqa: E402
 from src.sprinty_client import SprintyClient  # noqa: E402
 from src.utils import (  # noqa: E402
-    click_window_by_path, get_window_from_path, is_free, is_visible_by_path, override_wiz_install_using_handle,
+    click_window_by_path, exit_menus, get_window_from_path, is_free, is_visible_by_path,
+    override_wiz_install_using_handle,
 )
 
 WORLD = "WizardCity/"
@@ -313,6 +318,52 @@ async def dialogue_loop(client):
         await asyncio.sleep(0.1)
 
 
+QUEST_MENU = ["WorldView", "NPCServicesWin"]
+SHOP_EXITS = (exit_recipe_shop_path, exit_equipment_shop_path, cancel_spell_vendor, exit_snack_shop_path,
+              exit_reagent_shop_path, exit_tc_vendor, potion_exit_path)
+
+
+async def quest_menu_loop(client):
+    """Some NPCs open a menu of several quests (Sergeant Muldoon offers three streets).
+
+    Deimos only closes that menu, and only in its multi-client path; solo it waits there
+    forever. Here the first option is chosen. If an option opens a shop instead of a
+    conversation, the shop is closed with Deimos's own exit paths and that option is not
+    chosen again.
+    """
+    not_quests = set()
+    while True:
+        await asyncio.sleep(0.5)
+        if not flags["dialogue"]:
+            continue
+        try:
+            if not await is_visible_by_path(client, QUEST_MENU):
+                continue
+            menu = await get_window_from_path(client.root_window, QUEST_MENU)
+            options = []
+            for button in await menu.get_windows_with_name("OptionButton"):
+                if await button.is_visible():
+                    options.append((button, (await button.maybe_text()).strip()))
+            choice = next(((b, t) for b, t in options if t and t not in not_quests), None)
+            if choice is None:
+                await click_window_by_path(client, cancel_multiple_quest_menu_path, True)
+                emit("quest_menu_closed", options=[t for _, t in options])
+                await asyncio.sleep(2)
+                continue
+            emit("quest_menu_choice", chosen=choice[1], options=[t for _, t in options])
+            await client.mouse_handler.click_window(choice[0])
+            await asyncio.sleep(2)
+            if not await is_visible_by_path(client, advance_dialog_path):
+                for path in SHOP_EXITS:
+                    if await is_visible_by_path(client, path):
+                        not_quests.add(choice[1])
+                        await exit_menus(client, SHOP_EXITS)
+                        emit("quest_menu_option_was_a_shop", option=choice[1])
+                        break
+        except Exception:
+            continue
+
+
 async def questing_loop(client):
     client.character_level = await client.stats.reference_level()
     while True:
@@ -343,6 +394,13 @@ async def watchdog(client):
         released = mac_adapter.release_stuck_modifiers(client.is_foreground)
         if released:
             emit("released_stuck_modifiers", keys=[hex(k) for k in released])
+        if time.time() - state.get("underground_checked", 0) > 3:
+            state["underground_checked"] = time.time()
+            with contextlib.suppress(Exception):
+                if await is_free(client):
+                    lifted = await mac_adapter.rescue_if_underground(client)
+                    if lifted is not None:
+                        emit("lifted_from_under_the_map", to_height=round(lifted.z, 1))
         if time.time() > deadline:
             request_stop("time limit")
             break
@@ -492,6 +550,8 @@ async def session(credentials) -> str:
             return "client lost" if lost and state["stop"] is None else "stopped"
         await asyncio.sleep(2)
         await init_client_attrs(client)
+        with contextlib.suppress(Exception):
+            emit("ground_height_seeded", ok=await mac_adapter.seed_ground_height(client))
         state["phase"] = "running"
         emit("engine_start", zone=await client.zone_name(), objective=await read_objective(client), level=client.character_level,
              health=await client.stats.current_hitpoints(), mana=await client.stats.current_mana(), foreground=client.is_foreground,
@@ -499,6 +559,7 @@ async def session(credentials) -> str:
         tasks.append(asyncio.create_task(in_combat_loop(client)))
         tasks.append(asyncio.create_task(combat_loop(client)))
         tasks.append(asyncio.create_task(dialogue_loop(client)))
+        tasks.append(asyncio.create_task(quest_menu_loop(client)))
         tasks.append(asyncio.create_task(questing_loop(client)))
         guard = asyncio.create_task(watchdog(client))
         gone_since = None

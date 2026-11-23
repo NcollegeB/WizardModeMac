@@ -251,6 +251,7 @@ def release_stuck_modifiers(game_is_foreground: bool, background_seconds: float 
 # zone.nav), each within range and each strictly closer to the target.
 
 import asyncio
+import contextlib
 
 from wizwalker.client import Client
 
@@ -296,46 +297,60 @@ async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
                 current = landed
     except Exception:
         pass  # any trouble planning hops falls back to the plain teleport
+    with contextlib.suppress(Exception):
+        await remember_ground_near(self, xyz)
     return await _direct_teleport(self, xyz, yaw, **kwargs)
 
 
 Client.teleport = _teleport_in_hops
 
 
-# --- 8. keep the wizard's height when there is no ground --------------------------
+# --- 8. a real ground height when the ground query fails ---------------------------
 #
 # The teleport hook disables two checks in the client's movement step so that a
 # teleport is always applied: "nothing in the way" and "ground found". Upstream
 # replaces both conditional jumps with nops. With the ground check gone, the step
-# copies the ground height from a variable the failed query never wrote, so a wizard
-# who moves where there is no ground (under the map, behind walls, inside a door
-# frame) gets a junk height. On 2026-11-22 the client died four times, every time
-# with the wizard in such a place and moving.
+# copies the ground height from a stack slot the failed query never wrote. On
+# Windows that slot evidently still holds the height from the last successful
+# query, so a wizard teleported to a quest marker far below the street pops up at
+# the height he last stood on; Deimos depends on this (quest markers and its zone
+# search sit hundreds of units under the ground). Under this runtime the slot holds
+# junk: on 2026-11-22 the client died four times, every time with the wizard where
+# there was no ground and moving.
 #
 # The 14 bytes at the second jump are
 #     74 24                 je   skip_step
 #     F3 0F 10 44 24 54     movss xmm0, [rsp+54h]      ; queried ground height
 #     F3 0F 11 44 24 68     movss [rsp+68h], xmm0
-# They are replaced by a jump to a few instructions in the hook code cave that use the
-# queried height when the query succeeded and the wizard's current height ([rbp-58h])
-# when it did not, then continue at the same place. The step still reaches the call
-# the teleport hook lives in, so teleports work exactly as upstream intends.
+# They are replaced by a jump to a short routine in the hook code cave that does
+# on purpose what Windows does by accident: remember the height of every successful
+# query, and use the remembered one when a query fails.
 
+import contextlib
+
+from wizwalker import XYZ
+from wizwalker.errors import ExceptionalTimeout
 from wizwalker.memory.hooks import MovementTeleportHook
+from wizwalker.utils import maybe_wait_for_value_with_timeout
 
 _GROUND_STEP_ORIGINAL = bytes.fromhex("7424 f30f10442454 f30f11442468")
 _upstream_teleport_prehook = MovementTeleportHook.prehook
 _upstream_teleport_unhook = MovementTeleportHook.unhook
+TELEPORT_SETTLE_SECONDS = 0.1
 
 
-def ground_step_patch(site: int, cave: int):
-    """Returns (bytes for the cave, bytes for the site)."""
+def ground_step_patch(site: int, cave: int, remembered: int):
+    """Returns (bytes for the cave, bytes for the site). `remembered` is a 4-byte float slot."""
+    slot = struct.pack("<Q", remembered)
     body = (
-        b"\x84\xC0"                  # test al, al          ; did the ground query succeed?
-        b"\x74\x08"                  # je   no_ground
+        b"\x84\xC0"                  # test al, al           ; did the ground query succeed?
+        b"\x74\x15"                  # je   no_ground
         b"\xF3\x0F\x10\x44\x24\x54"  # movss xmm0, [rsp+54h] ; queried ground height
-        b"\xEB\x05"                  # jmp  store
-        b"\xF3\x0F\x10\x45\xA8"      # no_ground: movss xmm0, [rbp-58h] ; current height
+        b"\x66\x0F\x7E\xC0"          # movd eax, xmm0
+        b"\xA3" + slot +             # mov  [remembered], eax
+        b"\xEB\x0D"                  # jmp  store
+        b"\xA1" + slot +             # no_ground: mov eax, [remembered]
+        b"\x66\x0F\x6E\xC0"          # movd xmm0, eax
         b"\xF3\x0F\x11\x44\x24\x68"  # store: movss [rsp+68h], xmm0
     )
     resume = site + len(_GROUND_STEP_ORIGINAL)
@@ -344,18 +359,22 @@ def ground_step_patch(site: int, cave: int):
     return body, jump + b"\x90" * (len(_GROUND_STEP_ORIGINAL) - len(jump))
 
 
-async def _teleport_prehook_keeping_height(self):
+async def _teleport_prehook_with_ground_memory(self):
     await _upstream_teleport_prehook(self)
     self._ground_step = None
+    self.remembered_ground = None
     site = self._collision_je_addrs[1]
     original = self._old_collision_jes_bytes[1] + await self.read_bytes(site + 2, len(_GROUND_STEP_ORIGINAL) - 2)
     if original != _GROUND_STEP_ORIGINAL:
         return  # not the code this was written for; leave upstream's behaviour
-    cave = await self.hook_handler._allocate_autobot_bytes(32)
-    body, jump = ground_step_patch(site, cave)
+    remembered = self.hook_handler.process.allocate(8)
+    await self.write_bytes(remembered, struct.pack("<f", 0.0))
+    cave = await self.hook_handler._allocate_autobot_bytes(64)
+    body, jump = ground_step_patch(site, cave, remembered)
     await self.write_bytes(cave, body)
     await self.write_bytes(site, jump)
     self._ground_step = (site, original)
+    self.remembered_ground = remembered
 
 
 async def _teleport_unhook_restoring_ground_step(self):
@@ -364,7 +383,104 @@ async def _teleport_unhook_restoring_ground_step(self):
         await self.write_bytes(*patched)
         self._ground_step = None
     await _upstream_teleport_unhook(self)
+    remembered = getattr(self, "remembered_ground", None)
+    if remembered:
+        with contextlib.suppress(Exception):
+            await self.free(remembered)
 
 
-MovementTeleportHook.prehook = _teleport_prehook_keeping_height
+MovementTeleportHook.prehook = _teleport_prehook_with_ground_memory
 MovementTeleportHook.unhook = _teleport_unhook_restoring_ground_step
+
+
+async def seed_ground_height(client) -> bool:
+    """Before the first movement, remember the height the wizard is standing at now."""
+    hook = client.hook_handler._active_hooks.get(MovementTeleportHook)
+    remembered = getattr(hook, "remembered_ground", None)
+    if not remembered:
+        return False
+    position = await client.body.position()
+    await client.hook_handler.write_bytes(remembered, struct.pack("<f", position.z))
+    return True
+
+
+# Upstream's teleport races the game: it sets "apply this position", then patches the
+# two movement-state jumps so the step runs. If the hook fires before the patch lands,
+# the jumps stay patched afterwards; if after, the step is not forced again and a wizard
+# placed under the ground stays there. This version ends the same way every time: once
+# the position has been applied, the step is forced for a few frames (which also takes
+# the wizard to ground height and reports the position), then the jumps are restored.
+
+async def _teleport_object_then_settle(self, object_address, xyz, wait_on_inuse=True, wait_on_inuse_timeout=1.0,
+                                       purge_on_after_unuser_fixer=True, purge_on_after_unuser_fixer_timeout=0.6):
+    if not self.hook_handler._check_if_hook_active(MovementTeleportHook):
+        raise RuntimeError("Movement teleport not active")
+    if await self._teleport_helper.should_update():
+        if not wait_on_inuse:
+            raise ValueError("Tried to teleport while should update bool is set")
+        await maybe_wait_for_value_with_timeout(self._teleport_helper.should_update, value=False, timeout=wait_on_inuse_timeout)
+    hook = self.hook_handler._get_hook_by_type(MovementTeleportHook)
+    jumps = await self._get_je_instruction_forward_backwards()
+    await self._teleport_helper.write_target_object_address(object_address)
+    await self._teleport_helper.write_position(xyz)
+    await self._teleport_helper.write_should_update(True)
+    for jump in jumps:
+        await self.hook_handler.write_bytes(jump, b"\x90" * 6)
+    applied = True
+    try:
+        await maybe_wait_for_value_with_timeout(self._teleport_helper.should_update, value=False,
+                                                timeout=purge_on_after_unuser_fixer_timeout)
+    except ExceptionalTimeout:
+        applied = False
+        await self._teleport_helper.write_should_update(False)
+    if applied:
+        for jump in jumps:
+            await self.hook_handler.write_bytes(jump, b"\x90" * 6)
+        await asyncio.sleep(TELEPORT_SETTLE_SECONDS)
+    for jump, original in zip(jumps, hook._old_jes_bytes):
+        await self.hook_handler.write_bytes(jump, original[:6])
+
+
+Client._teleport_object = _teleport_object_then_settle
+
+
+# The height to fall back on is better taken from the zone's own navigation points than
+# from wherever the wizard last stood: they are walkable ground, and they are known for
+# the place he is being sent to.
+
+def _nearby_vertices(vertices, xyz, radius):
+    return [v for v in vertices if (v.x - xyz.x) ** 2 + (v.y - xyz.y) ** 2 <= radius * radius]
+
+
+async def remember_ground_near(client, xyz, radius: float = 2500.0) -> bool:
+    """Set the fallback ground height to that of the navigation point nearest to xyz."""
+    hook = client.hook_handler._active_hooks.get(MovementTeleportHook)
+    remembered = getattr(hook, "remembered_ground", None)
+    if not remembered:
+        return False
+    _zone, vertices = await _zone_vertices(client)
+    near = _nearby_vertices(vertices, xyz, radius)
+    if not near:
+        return False
+    best = min(near, key=lambda v: (v.x - xyz.x) ** 2 + (v.y - xyz.y) ** 2)
+    await client.hook_handler.write_bytes(remembered, struct.pack("<f", best.z))
+    return True
+
+
+async def rescue_if_underground(client, depth: float = 300.0):
+    """If the wizard sits far below every navigation point around him, lift him onto the nearest one.
+
+    Returns the point used, or None. Quest markers can lie hundreds of units under the street;
+    a wizard who was left there (by an earlier run, or by logging in at such a spot) is under
+    the map with nothing to walk on.
+    """
+    position = await client.body.position()
+    _zone, vertices = await _zone_vertices(client)
+    near = _nearby_vertices(vertices, position, 800.0)
+    if not near:
+        return None
+    level = min(near, key=lambda v: abs(v.z - position.z))
+    if position.z >= level.z - depth:
+        return None
+    await client.teleport(XYZ(position.x, position.y, level.z))
+    return level
