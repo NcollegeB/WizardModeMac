@@ -2,13 +2,15 @@
 
 The engine can rebuild the wizard's deck whenever his spellbook changes. It is **off by default**, and when switched on it starts in **dry run**: it logs the deck it would build and changes nothing.
 
-**Status: partly checked against the game.** The card chooser and the engine logic are covered by offline tests with a stand-in for the game (`python3 -m unittest discover -s Tests/EngineTests`, 59 tests). On the live client, two read-only probe runs on November 23, 2026 (00:51 and 00:54 local time) showed:
+**Status: partly checked against the game.** The card chooser and the engine logic are covered by offline tests with a stand-in for the game (`python3 -m unittest discover -s Tests/EngineTests`, 59 tests). Three read-only probe runs on the live client on November 23, 2026 showed:
 
 - Attaching and detaching is clean, and the wizard's level and school (Death, from the school id) read correctly.
-- The trained spell list reads from memory (four spells at level 6) and so do the deck's contents (11 cards in four entries), so the watcher's memory layouts are right on this client build.
-- P did not open the spellbook in either run and the interface did not change. A friend-request message box was on screen during both; the game ignores hotkeys while one is up. The feature now treats "the spellbook did not open" as something in the way and tries again later, with a wait that doubles up to five minutes.
+- The trained spell list reads from memory (four spells) and so do the deck's contents (11 cards in four entries), so the watcher's memory layouts are right on this client build.
+- With a friend-request message box on screen (00:51 and 00:54 local time) P did nothing and the interface did not change. The game ignores hotkeys while a box is up.
+- With no box up and the game in the background (01:33), P opened the spellbook at once and it closed again cleanly. The runtime had Option stuck down at the time; it was released first, as the engine's watchdog does.
+- The pinned DeckBuilder then clicked the Deck tab, and two seconds later the page had no window named `SpellList`. The game's own deck tutorial (`Scripts/Tutorials/Deck/TutorialDeck.lua` in Root.wad) still uses the names `SpellList`, `CardsInDeck` and `Cards_All`, opens straight to the deck page, waits for the page to arrive, and blocks clicks on that tab while it is up. So the feature no longer clicks the tab unless the spell list fails to appear by itself.
 
-Still untried on the live client: the deck page itself (reading the spell list, pips and damage) and every click that changes the deck. Those reuse the pinned DeckBuilder unchanged. Run the read-only probe below with no message box on screen before the first real use.
+Still untried on the live client: reading the spell list from the deck page (pips, damage, copies) and every click that changes the deck. Run the read-only probe below before the first real use.
 
 ## What it builds
 
@@ -46,7 +48,7 @@ A queued rebuild runs between two quest steps, when the wizard is free (no duel,
 
 ## What a rebuild does
 
-1. Releases any modifier key stuck down in the runtime, presses P, and if the spellbook has not appeared after 2.5 seconds clicks the spellbook button instead. The pinned DeckBuilder then selects the Deck tab and "all schools". If the spellbook still is not open (a message box on screen blocks it), the rebuild is postponed.
+1. Releases any modifier key stuck down in the runtime, presses P, and if the spellbook has not appeared after 2.5 seconds clicks the spellbook button instead. If it still is not open (a message box on screen blocks it), the rebuild is postponed. P opens the spellbook on its deck page; the rebuild waits up to five seconds for the spell list to arrive, clicks the Deck tab only if it does not, selects "all schools", and hands the open page to the pinned DeckBuilder.
 2. Reads every known spell with its copies allowed and copies in the deck, and logs the plan as a `deck_plan` event.
 3. Dry run stops here.
 4. Otherwise it changes only cards whose count is wrong. DeckBuilder can only take out every copy of a card, so a card with too many copies comes out completely and the wanted number goes back in. Before every click it checks that the page is still open and no duel or dialogue has started.
@@ -79,7 +81,7 @@ With no engine attached and the wizard standing somewhere safe:
 Tools/DeimosRuntime/run-engine.sh Engine/probe_deck.py
 ```
 
-It opens the deck page, prints every spell as the chooser sees it (school, pips, damage, role, copies), prints the deck it would build, and closes the page. It changes nothing. On the way it prints the modifier keys the runtime thinks are down, what is inside any message box on screen, and which way of opening the spellbook worked (P as the engine sends it, P with a scan code, or a click on the spellbook button). Things to check in its output: that each spell has sensible pips and damage, and that the interface at the end is the same as at the start.
+It opens the deck page with the same code a rebuild uses, prints the spellbook's window tree, every spell as the chooser sees it (school, pips, damage, role, copies) and the deck it would build, and closes the page. It changes nothing. It refuses to attach if the game's own log ends in a crash report. Things to check in its output: that each spell has sensible pips and damage, and that the interface at the end is the same as at the start.
 
 Then switch on "Update deck automatically" with dry run on and read the plan in the app. Only then switch dry run off.
 

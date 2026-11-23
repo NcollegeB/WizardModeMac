@@ -37,6 +37,10 @@ DECK_WINDOW = ["WorldView", "DeckConfiguration"]
 CLOSE_BUTTON = "Close_Button"
 BOOK_BUTTON = "btnSpellbook"
 MESSAGE_BOX = "MessageBoxModalWindow"
+DECK_TAB = "Deck"
+SPELL_LIST = "SpellList"
+ALL_SCHOOLS = "Cards_All"
+PAGE_LOAD_SECONDS = 5.0
 # School ids are the game's string hashes of the school names.
 SCHOOL_IDS = {2343174: "Fire", 72777: "Ice", 83375795: "Storm", 2448141: "Myth", 2330892: "Life",
               78318724: "Death", 1027491821: "Balance"}
@@ -508,12 +512,38 @@ class Game:
                     return True
         return False
 
-    async def open_page(self):
-        """P opens the spellbook; the pinned DeckBuilder then picks the Deck tab and "all schools".
+    async def _click(self, window):
+        async with self.client.mouse_handler:
+            await self.client.mouse_handler.click_window(window)
 
-        Seen live on 2026-11-23: while a message box is on screen (a friend request was) the
-        game ignores P and the interface does not change. That is not an error, so it is
-        reported as an interruption and tried again later.
+    async def _part(self, name):
+        """The visible window called `name` inside the open spellbook, or None."""
+        book = await self.book()
+        for window in await book.get_windows_with_name(name) if book else []:
+            if await window.is_visible():
+                return window
+        return None
+
+    async def _wait_part(self, name, seconds):
+        deadline = time.time() + seconds
+        while True:
+            part = await self._part(name)
+            if part is not None or time.time() >= deadline or await self.book() is None:
+                return part
+            await asyncio.sleep(0.25)
+
+    async def open_page(self):
+        """Open the spellbook on its deck page, showing the spells of all schools.
+
+        Seen live on 2026-11-23:
+        - While a message box is on screen (a friend request was) the game ignores P and the
+          interface does not change. That is reported as an interruption and tried again later.
+        - P opens the spellbook at once. The pinned DeckBuilder then clicks the Deck tab, and
+          two seconds later the page had no spell list. The game's own deck tutorial
+          (Scripts/Tutorials/Deck/TutorialDeck.lua) opens straight to the deck page, waits for
+          the page to arrive, and blocks clicks on that tab while it is up. So here the tab is
+          clicked only if the spell list does not appear by itself, and DeckBuilder is handed
+          the page already open.
         """
         from wizwalker import Keycode
         from wizwalker.extensions.scripting.deck_builder import DeckBuilder
@@ -531,15 +561,27 @@ class Game:
             with contextlib.suppress(Exception):
                 for button in await self.client.root_window.get_windows_with_name(BOOK_BUTTON):
                     if await button.is_visible():
-                        async with self.client.mouse_handler:
-                            await self.client.mouse_handler.click_window(button)
+                        await self._click(button)
                         break
             if not await self._wait_page(True, 2.5):
                 box = " while a message box is on screen" if await self._shown(MESSAGE_BOX) else ""
                 raise Interrupted(f"the spellbook did not open{box}")
+        if await self._wait_part(SPELL_LIST, PAGE_LOAD_SECONDS) is None:
+            tab = await self._part(DECK_TAB)  # another page came up: go to the deck page
+            if tab is not None:
+                await self._click(tab)
+            if await self._wait_part(SPELL_LIST, PAGE_LOAD_SECONDS) is None:
+                if await self.book() is None:
+                    raise Interrupted("the spellbook closed again")
+                raise DeckError("the deck page did not come up in the spellbook")
+        all_schools = await self._part(ALL_SCHOOLS)
+        if all_schools is not None and not await _try(all_schools.maybe_checked, lambda v: isinstance(v, bool), False):
+            await self._click(all_schools)
+            await asyncio.sleep(0.5)
         self.builder = DeckBuilder(self.client)
-        await self.builder.open_deck_page()
-        await asyncio.sleep(0.5)
+        self.builder._deck_config_window = await self.book()
+        self.builder._deck_open = True
+        self.builder._on_deck_page = True
 
     async def close_page(self) -> bool:
         """True when the spellbook is closed, or was never opened by this object."""
