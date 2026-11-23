@@ -2,14 +2,16 @@
 
 WizardModeMac is a Swift macOS companion for one wizard in Wizard City. Open the official Mac edition of Wizard101, pick your character, enter the world and then switch to the companion. Leave the game window open and unminimized. Screen Recording lets the companion read it while another app is in front.
 
-## What works
+## Current capabilities
 
-- Displays the zone and local combat state reported by the game. Reads the visible quest objective, quest-arrow distance when legible, spell cards and enemy health plates.
-- Adapts [Deimos’s combat priorities](NOTICE.md) to the visible hand. The default spell catalog covers seven starter attacks. A proposed move appears in the companion. The game’s own move-selection event confirms a submitted spell.
-- Sends bounded keyboard actions to the game in the background through the runtime KingsIsle includes with the official Mac app. Live tests on Unicorn Way verified that a background key opened and closed the backpack and that another key turned the wizard. macOS Accessibility exposed zero labeled gameplay buttons in the tested client.
-- With **Interact with nearby quest NPCs** enabled and actions started, the companion can send the Talk key after three consistent observations of a matching quest, NPC and interaction prompt. The initial NPC list covers Private Connelly and Ceren Nightchant on Unicorn Way. This interaction still needs an end-to-end NPC dialogue test.
+| Feature | Status |
+| --- | --- |
+| Background observation | Verified on the official game. Reads the local zone, duel phase and move selection. Recognizes visible cards, enemy health plates, quest objectives and legible quest-arrow distances. |
+| Background keyboard | Verified on Unicorn Way. The packaged companion opened and closed the backpack while the game was behind another app. A separate test turned the wizard. The helper uses the runtime supplied in the official Mac game. |
+| Auto Combat | Experimental. Uses the [Deimos rules](NOTICE.md) to plan from the visible cards. Keyboard navigation enlarged cards in a live duel. Focus disappeared in a subsequent observation and the test ended without an accepted spell. The app stops if it cannot verify the move. |
+| Quest approach and NPC dialogue | Experimental. Can propose short steps toward Private Connelly or Ceren Nightchant on Unicorn Way when the matching character, objective, ground and distance are visible. It verifies alignment or distance after each pulse. The Talk key requires a matching nearby NPC and interaction prompt. The Space key can advance a single dialogue choice. An entire quest has yet to be verified in the game. |
 
-Auto-casting, automatic walking between objectives, Team Up and full Wizard City quest completion are under development. Character selection is manual. Background observation starts on launch. **Stop** ends automatic actions.
+Character selection is manual. Automated world traversal, dungeon queues and unattended completion of Wizard City are outside the current implementation. The companion can remain open as a monitor. **Start Actions** enables the selected behaviors. **Stop** releases any key the companion is holding.
 
 ## Build and run
 

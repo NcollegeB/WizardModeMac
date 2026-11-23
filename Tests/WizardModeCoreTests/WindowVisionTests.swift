@@ -113,6 +113,33 @@ final class WindowVisionTests: XCTestCase {
         XCTAssertEqual(WindowVision.battleChange(before: before, after: frame(names, [original], 8), card: "Dark Sprite"), .indeterminate)
     }
 
+    func testKeyboardLensAcceptsTheObservedPairOfIdenticalAttacks() throws {
+        let image = try fixture("WIZARDMODE_FOCUSED_CARDS_FIXTURE")
+        let frame = try WindowVision.analyze(image)
+        let focus = try XCTUnwrap(frame.focusedCard)
+        XCTAssertEqual(focus.name, "Dark Sprite")
+        XCTAssertTrue(focus.isPlayable)
+        XCTAssertEqual(focus.candidateBounds.count, 2)
+        XCTAssertLessThan(focus.candidateBounds[0].midX, focus.candidateBounds[1].midX)
+        XCTAssertTrue(WindowVision.hasInGameHUD(frame.lines, image: image))
+        XCTAssertFalse(frame.lines.contains { $0.text.lowercased() == "draw" })
+        let ordinary = try WindowVision.analyze(fixture("WIZARDMODE_COMBAT_FIXTURE"))
+        XCTAssertNil(ordinary.focusedCard)
+
+        // Cover one title in the same image. A single visible off-center card
+        // cannot authorize a keyboard action for a pair with unknown contents.
+        let bounds = try XCTUnwrap(frame.lines.filter {
+            $0.text.lowercased() == "dark sprite" && $0.bounds.midY < 0.43
+        }.max { $0.bounds.midX < $1.bounds.midX }).bounds
+        let w = CGFloat(image.width), h = CGFloat(image.height)
+        let box = CGRect(x: bounds.minX * w - 4, y: (1 - bounds.maxY) * h - 4,
+                         width: bounds.width * w + 8, height: bounds.height * h + 8)
+        let mask = CIImage(color: .black).cropped(to: box)
+        let altered = mask.composited(over: CIImage(cgImage: image))
+        let oneTitle = try XCTUnwrap(CIContext().createCGImage(altered, from: altered.extent))
+        XCTAssertNil(try WindowVision.analyze(oneTitle).focusedCard)
+    }
+
     func testKnownCombatFixtureRecognizesHandAndEnemy() throws {
         let result = try WindowVision.analyze(fixture("WIZARDMODE_COMBAT_FIXTURE"))
         XCTAssertEqual(result.cards.map(\.name), ["Frost Beetle", "Scarab", "Thunder Snake", "Fire Cat", "Blood Bat", "Imp", "Dark Sprite"])
@@ -130,6 +157,22 @@ final class WindowVisionTests: XCTestCase {
         let result = try WindowVision.analyze(gray)
         XCTAssertFalse(result.cards.isEmpty)
         XCTAssertFalse(result.cards.contains { $0.isPlayable == true })
+    }
+
+    func testRotatedHUDRemainsRecognizableWhenChatObscuresTheQuest() throws {
+        let image = try fixture("WIZARDMODE_ROTATED_FIXTURE")
+        let lines = try WindowVision.analyze(image).lines
+        XCTAssertTrue(WindowVision.hasInGameHUD(lines, image: image))
+        XCTAssertTrue(lines.contains { $0.text.lowercased().contains("defeat skeletal pirate") })
+        let withoutObjective = lines.filter { !($0.bounds.midX > 0.20 && $0.bounds.midX < 0.80 && $0.bounds.midY > 0.70) }
+        XCTAssertTrue(WindowVision.hasInGameHUD(withoutObjective, image: image))
+        let login = WizardTextLine(text: "Password", confidence: 1, bounds: CGRect(x: 0.4, y: 0.4, width: 0.1, height: 0.03))
+        XCTAssertFalse(WindowVision.hasInGameHUD(withoutObjective + [login], image: image))
+        let shop = WizardTextLine(text: "Crown Shop", confidence: 1, bounds: CGRect(x: 0.4, y: 0.12, width: 0.1, height: 0.03))
+        XCTAssertFalse(WindowVision.hasInGameHUD(withoutObjective + [shop], image: image))
+        let gray = CIImage(color: CIColor.gray).cropped(to: CGRect(x: 0, y: 0, width: 640, height: 400))
+        let empty = try XCTUnwrap(CIContext().createCGImage(gray, from: gray.extent))
+        XCTAssertFalse(WindowVision.hasInGameHUD(withoutObjective, image: empty))
     }
 
     func testKnownQuestFixtureRecognizesTrackedObjective() throws {

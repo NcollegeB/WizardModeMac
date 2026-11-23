@@ -7,7 +7,7 @@ import ScreenCaptureKit
 import Security
 import Vision
 
-public struct WizardWindow: Equatable {
+public struct WizardWindow: Equatable, Sendable {
     public let id: CGWindowID
     public let pid: pid_t
     public let bundleID: String
@@ -42,6 +42,19 @@ public struct WizardCardObservation: Equatable {
     }
 }
 
+/// One visually dominant attack or adjacent, equally dominant cards with the same name.
+public struct WizardCardFocus: Equatable {
+    public let name: String
+    public let candidateBounds: [CGRect]
+    public let isPlayable: Bool
+
+    public init(name: String, candidateBounds: [CGRect], isPlayable: Bool) {
+        self.name = name
+        self.candidateBounds = candidateBounds
+        self.isPlayable = isPlayable
+    }
+}
+
 public struct WizardFrame {
     public let window: WizardWindow
     public let capturedAt: Date
@@ -52,9 +65,12 @@ public struct WizardFrame {
     /// Upper-left combat HUD labels paired with their visible remaining/maximum health.
     public let enemyNameplates: [WizardTextLine]
     public let questArrow: QuestArrowObservation?
+    public let focusedCard: WizardCardFocus?
+    public let approachSight: VisibleApproachSight?
 
     public init(window: WizardWindow, capturedAt: Date, pixelWidth: Int, pixelHeight: Int,
-                lines: [WizardTextLine], cards: [WizardCardObservation] = [], questArrow: QuestArrowObservation? = nil) {
+                lines: [WizardTextLine], cards: [WizardCardObservation] = [], questArrow: QuestArrowObservation? = nil,
+                focusedCard: WizardCardFocus? = nil, approachSight: VisibleApproachSight? = nil) {
         self.window = window
         self.capturedAt = capturedAt
         self.pixelWidth = pixelWidth
@@ -63,6 +79,8 @@ public struct WizardFrame {
         self.cards = cards
         self.enemyNameplates = WindowVision.enemyNameplates(in: lines)
         self.questArrow = questArrow
+        self.focusedCard = focusedCard
+        self.approachSight = approachSight
     }
 }
 
@@ -105,7 +123,7 @@ public enum WindowVision {
         for candidate in available {
             guard let target = descriptor(candidate) else { continue }
             let image = try await capture(candidate, target: target)
-            if hasInGameHUD(try gameplayText(image)), isCurrent(target) { games.append(target) }
+            if hasInGameHUD(try gameplayText(image), image: image), isCurrent(target) { games.append(target) }
         }
         return games
     }
@@ -113,13 +131,16 @@ public enum WindowVision {
     public static func observe(_ window: WizardWindow) async throws -> WizardFrame {
         let (capturedAt, image) = try await reobserveImage(window)
         let result = try analyze(image)
-        guard hasInGameHUD(result.lines) else { throw WindowVisionError.unreadable }
+        guard hasInGameHUD(result.lines, image: image) else { throw WindowVisionError.unreadable }
         guard isCurrent(window) else { throw WindowVisionError.staleWindow }
         let arrow = result.cards.isEmpty && rail(result.lines) == nil
             ? QuestArrowVision.observe(image: image, windowID: window.id, capturedAt: capturedAt, lines: result.lines)
             : nil
-        return .init(window: window, capturedAt: capturedAt, pixelWidth: image.width,
-                     pixelHeight: image.height, lines: result.lines, cards: result.cards, questArrow: arrow)
+        let sight = arrow.flatMap { VisibleApproach.sight(image: image, window: window, at: capturedAt,
+                                                         lines: result.lines, arrow: $0) }
+        return .init(window: window, capturedAt: capturedAt, pixelWidth: image.width, pixelHeight: image.height,
+                     lines: result.lines, cards: result.cards, questArrow: arrow, focusedCard: result.focusedCard,
+                     approachSight: sight)
     }
 
     /// Reads a panel in an already verified game window, even when that panel covers the HUD.
@@ -160,10 +181,27 @@ public enum WindowVision {
     }
 
     private static func gameplayText(_ image: CGImage) throws -> [WizardTextLine] {
-        let lines = try recognize(image)
-        guard !lines.contains(where: backpackTitle),
-              let (title, _) = try inventoryTitle(image, lines: lines) else { return lines }
-        return lines + [title]
+        var lines = try recognize(image)
+        if lines.contains(where: backpackTitle) { return lines }
+        if let (title, _) = try inventoryTitle(image, lines: lines) { return lines + [title] }
+        guard !hasOverlay(lines), rail(lines) == nil, !lines.contains(where: trackedObjective) else { return lines }
+        // Chat can overlap the right end of the objective strip. Read only intact
+        // words. Crops touching the text edge cannot supply a complete objective.
+        for rightEdge in [0.76, 0.514] {
+            let size = CGSize(width: image.width, height: image.height)
+            let region = CGRect(x: 0.24 * size.width, y: 0.875 * size.height,
+                                width: (rightEdge - 0.24) * size.width, height: 0.085 * size.height).integral
+            guard let crop = image.cropping(to: region) else { continue }
+            for line in try recognize(crop) where line.confidence >= 0.85 && line.bounds.minX > 0.015 && line.bounds.maxX < 0.985 {
+                let b = line.bounds
+                let candidate = WizardTextLine(text: line.text, confidence: line.confidence,
+                    bounds: CGRect(x: (region.minX + b.minX * region.width) / size.width,
+                                   y: (region.minY + b.minY * region.height) / size.height,
+                                   width: b.width * region.width / size.width, height: b.height * region.height / size.height))
+                if trackedObjective(candidate) { lines.append(candidate); return lines }
+            }
+        }
+        return lines
     }
 
     private static func inventoryTitle(_ image: CGImage, lines: [WizardTextLine]) throws -> (WizardTextLine, CGRect)? {
@@ -418,9 +456,52 @@ public enum WindowVision {
         return .indeterminate
     }
 
+    private static func trackedObjective(_ line: WizardTextLine) -> Bool {
+        guard line.bounds.midY > 0.70, line.bounds.midX > 0.20, line.bounds.midX < 0.80 else { return false }
+        let text = line.text.lowercased()
+        return ["talk to ", "defeat ", "collect ", "go to ", "explore ", "find ", "use "].contains { text.hasPrefix($0) }
+    }
+
+    static func hasInGameHUD(_ lines: [WizardTextLine], image: CGImage) -> Bool {
+        if hasInGameHUD(lines) { return true }
+        guard !hasOverlay(lines), lines.contains(where: {
+            $0.text.lowercased() == "shop" && $0.confidence >= 0.85 && $0.bounds.maxX < 0.12 && $0.bounds.maxY < 0.16
+        }) else { return false }
+        let counters = lines.filter { $0.confidence >= 0.85 && !$0.text.isEmpty && $0.text.allSatisfy(\.isNumber) }
+        let health = counters.filter { (0.017...0.073).contains($0.bounds.midX) && (0.79...0.93).contains($0.bounds.midY) }
+        let mana = counters.filter { (0.065...0.135).contains($0.bounds.midX) && (0.845...0.97).contains($0.bounds.midY) }
+        guard health.count == 1, mana.count == 1, let red = health.first, let blue = mana.first,
+              blue.bounds.midX > red.bounds.midX, blue.bounds.midY > red.bounds.midY else { return false }
+        return coloredOrb(image, around: red.bounds, red: true) && coloredOrb(image, around: blue.bounds, red: false)
+    }
+
+    private static func coloredOrb(_ image: CGImage, around bounds: CGRect, red: Bool) -> Bool {
+        let w = CGFloat(image.width), h = CGFloat(image.height)
+        let region = CGRect(x: (bounds.midX - bounds.width * 0.85) * w, y: (bounds.midY - bounds.height * 0.90) * h,
+                            width: bounds.width * 1.7 * w, height: bounds.height * 1.8 * h).integral
+        guard let crop = image.cropping(to: region) else { return false }
+        let side = 20
+        var samples = [UInt8](repeating: 0, count: side * side * 4)
+        guard samples.withUnsafeMutableBytes({ bytes -> Bool in
+            guard let context = CGContext(data: bytes.baseAddress, width: side, height: side, bitsPerComponent: 8,
+                bytesPerRow: 4 * side, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue |
+                    CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            context.draw(crop, in: CGRect(x: 0, y: 0, width: side, height: side)); return true
+        }) else { return false }
+        var count = 0
+        for i in stride(from: 0, to: samples.count, by: 4) {
+            let r = Int(samples[i]), g = Int(samples[i + 1]), b = Int(samples[i + 2])
+            let primary = red ? r : b, secondary = red ? b : r
+            if primary >= 65 && primary > g + 28 && primary > secondary + 22 { count += 1 }
+        }
+        return count >= side * side / 6
+    }
+
     static func hasInGameHUD(_ lines: [WizardTextLine]) -> Bool {
         guard !hasOverlay(lines) else { return false }
         if rail(lines) != nil { return true }
+        if rail(lines, allowOccludedDraw: true) != nil && !enemyNameplates(in: lines).isEmpty &&
+            lines.contains(where: { knownTitle($0.text) != nil && (0.30...0.47).contains($0.bounds.midY) && $0.bounds.height >= 0.014 }) { return true }
         if lines.filter(targetingPrompt).count == 1 && !enemyNameplates(in: lines).isEmpty { return true }
         let hp = lines.contains { $0.bounds.midX < 0.17 && $0.bounds.midY > 0.82 &&
             $0.text.count >= 2 && $0.text.allSatisfy(\.isNumber) }
@@ -433,14 +514,18 @@ public enum WindowVision {
         return hp && bottomHUD
     }
 
-    private static func rail(_ lines: [WizardTextLine]) -> (pass: CGPoint, draw: CGPoint)? {
+    private static func rail(_ lines: [WizardTextLine], allowOccludedDraw: Bool = false) -> (pass: CGPoint, draw: CGPoint)? {
         func point(_ name: String) -> CGPoint? {
             let matches = lines.filter { $0.confidence >= 0.6 && letters($0.text) == name &&
                 (0.45...0.78).contains($0.bounds.midY) }
             guard matches.count == 1, let b = matches.first?.bounds else { return nil }
             return CGPoint(x: b.midX, y: b.midY)
         }
-        guard let pass = point("pass"), let draw = point("draw"), let flee = point("flee") else { return nil }
+        guard let pass = point("pass"), let flee = point("flee") else { return nil }
+        let draw: CGPoint
+        if let visible = point("draw") { draw = visible }
+        else if allowOccludedDraw { draw = CGPoint(x: (pass.x + flee.x) * 0.5, y: (pass.y + flee.y) * 0.5) }
+        else { return nil }
         let gap = draw.x - pass.x
         guard (0.085...0.26).contains(gap), abs((flee.x - draw.x) / gap - 1) < 0.16,
               abs(pass.y - draw.y) < 0.025, abs(pass.y - flee.y) < 0.025 else { return nil }
@@ -448,9 +533,14 @@ public enum WindowVision {
     }
 
     /// OCR and visual evidence from an isolated window image. No image leaves this process.
-    public static func analyze(_ image: CGImage) throws -> (lines: [WizardTextLine], cards: [WizardCardObservation]) {
+    public static func analyze(_ image: CGImage) throws -> (lines: [WizardTextLine], cards: [WizardCardObservation], focusedCard: WizardCardFocus?) {
         var lines = try gameplayText(image)
-        guard !hasOverlay(lines), let rail = rail(lines), let raster = RGBRaster(image) else { return (lines, []) }
+        guard !hasOverlay(lines), let anchors = rail(lines, allowOccludedDraw: true), let raster = RGBRaster(image) else { return (lines, [], nil) }
+        let focus = enlargedFocus(lines, raster: raster, gap: anchors.draw.x - anchors.pass.x, center: anchors.draw.x)
+        if let focus {
+            return (lines, focus.candidateBounds.map { .init(name: focus.name, bounds: $0, isPlayable: focus.isPlayable) }, focus)
+        }
+        guard let rail = rail(lines) else { return (lines, [], nil) }
         let w = CGFloat(image.width), h = CGFloat(image.height)
         let d = (rail.draw.x - rail.pass.x) * w
         let cardSize = CGSize(width: 0.31 * d, height: 0.476 * d)
@@ -466,7 +556,7 @@ public enum WindowVision {
             }
         }
         let a = slots(offset: 0), b = slots(offset: 0.5)
-        guard a.count != b.count else { return (lines, []) }
+        guard a.count != b.count else { return (lines, [], nil) }
         let candidates = a.count > b.count ? a : b
         var cards: [WizardCardObservation] = []
         for card in candidates {
@@ -499,7 +589,52 @@ public enum WindowVision {
             }
             lines.append(nameLine)
         }
-        return (lines, cards)
+        return (lines, cards, nil)
+    }
+
+    private static func enlargedFocus(_ lines: [WizardTextLine], raster: RGBRaster, gap: CGFloat, center: CGFloat) -> WizardCardFocus? {
+        guard !enemyNameplates(in: lines).isEmpty else { return nil }
+        let w = CGFloat(raster.width), h = CGFloat(raster.height), unit = gap * w
+        // Verify an enlarged card's header, two contrasting sides, and vivid
+        // portrait independently. This also rejects the normal-sized fan.
+        let headers = lines.filter {
+            $0.confidence >= 0.85 && (0.26...0.75).contains($0.bounds.midX) &&
+                (0.28...0.475).contains($0.bounds.midY) && (0.056...0.11).contains($0.bounds.height * h / unit) &&
+                $0.text.filter(\.isLetter).count >= 2
+        }
+        var cards: [(String?, CGRect, Int, Bool)] = []
+        for header in headers {
+            var best: (CGRect, Int)?
+            for scale in [0.52, 0.55, 0.58, 0.61, 0.64, 0.67, 0.70] as [CGFloat] {
+                let width = scale * unit, height = width * 1.53
+                let rect = CGRect(x: header.bounds.midX * w - width / 2,
+                                  y: header.bounds.minY * h - 0.042 * height, width: width, height: height)
+                guard rect.minX >= 0, rect.maxX < w, rect.minY > 0, rect.maxY < h else { continue }
+                let strength = raster.edgeStrength(rect, unit: unit)
+                if strength >= 58, strength > (best?.1 ?? 0) { best = (rect, strength) }
+            }
+            if let (rect, score) = best {
+                cards.append((knownTitle(header.text), rect, score, raster.appearance(rect) == true))
+            }
+        }
+        guard !cards.isEmpty, cards.count <= 2,
+              let name = cards[0].0, cards.allSatisfy({ $0.0 == name && $0.3 }) else { return nil }
+        cards.sort { $0.1.midX < $1.1.midX }
+        if cards.count == 1 {
+            // The keyboard lens is centered above Draw. If a neighbor's title
+            // failed OCR, the surviving half of a two-card lens is off-center.
+            guard abs(cards[0].1.midX - center * w) < cards[0].1.width * 0.30 else { return nil }
+        } else {
+            let left = cards[0].1, right = cards[1].1
+            let ratio = right.width / left.width
+            guard (0.85...1.18).contains(ratio), abs((left.midX + right.midX) / 2 - center * w) < left.width * 0.22,
+                  abs(left.minY - right.minY) < left.height * 0.08,
+                  abs(right.minX - left.maxX) < left.width * 0.24 else { return nil }
+        }
+        let bounds = cards.map { _, rect, _, _ in
+            CGRect(x: rect.minX / w, y: rect.minY / h, width: rect.width / w, height: rect.height / h)
+        }
+        return .init(name: name, candidateBounds: bounds, isPlayable: true)
     }
 
     private static func upscale(_ image: CGImage) -> CGImage? {
@@ -541,7 +676,9 @@ private struct RGBRaster {
         (max(0, min(height - 1, Int(y))) * width + max(0, min(width - 1, Int(x)))) * 4
     }
 
-    func isCard(_ card: CGRect, unit: CGFloat) -> Bool {
+    func isCard(_ card: CGRect, unit: CGFloat) -> Bool { edgeStrength(card, unit: unit) >= 48 }
+
+    func edgeStrength(_ card: CGRect, unit: CGFloat) -> Int {
         let rows: [CGFloat] = [0.69, 0.76, 0.83, 0.90, 0.94]
         func edge(_ x: CGFloat) -> Int {
             (-4...4).map { shift in
@@ -555,7 +692,7 @@ private struct RGBRaster {
                 return sum / rows.count
             }.max() ?? 0
         }
-        return edge(card.minX) >= 48 && edge(card.maxX) >= 48
+        return min(edge(card.minX), edge(card.maxX))
     }
 
     func appearance(_ card: CGRect) -> Bool? {

@@ -14,13 +14,17 @@ final class Session: ObservableObject {
     @Published var quest = true
     @Published private(set) var sawGame = false
     @Published var combat = true
-    @Published var dialogue = false
-    @Published var enemyName = "Lost Soul"
+    @Published var dialogue = true
+    @Published var acceptSideQuests = true
+    @Published var enemyName = ""
     private let log = GameLogReader()
     private var planner = NativePlanner()
     private var guide = QuestGuide()
+    private var approach = VisibleApproach()
+    private let battle = CombatKeyboard()
+    private var inPlanning = false
     private var keyStop: Task<Void, Never>?
-    var canStart: Bool { sawGame && (quest || ((actionableControls ?? 0) > 0 && (combat || dialogue))) }
+    var canStart: Bool { sawGame && (quest || combat || dialogue) }
     private var generation = 0
     private var selectedWindow: WizardWindow?
     private var working = false
@@ -30,6 +34,8 @@ final class Session: ObservableObject {
         guard !running, canStart, keyStop == nil else { return }
         generation += 1
         planner.reset()
+        guide.reset()
+        approach.reset()
         running = true
         status = "Checking for a supported background action"
     }
@@ -38,11 +44,11 @@ final class Session: ObservableObject {
         generation += 1
         running = false
         planner.reset()
-        status = reason
+        status = "Stopping background input…"
         guide.reset()
         guard keyStop == nil else { return }
         keyStop = Task {
-            do { try await OfficialWindowKeys.shared.stop() }
+            do { try await battle.stop(); status = reason }
             catch { status = error.localizedDescription }
             keyStop = nil
         }
@@ -51,7 +57,7 @@ final class Session: ObservableObject {
     func runLoop() async {
         while !Task.isCancelled {
             await tick()
-            try? await Task.sleep(nanoseconds: 900_000_000)
+            try? await Task.sleep(nanoseconds: running && inPlanning ? 140_000_000 : 650_000_000)
         }
     }
 
@@ -63,6 +69,8 @@ final class Session: ObservableObject {
     private func tick() async {
         do {
             let state = try log.poll()
+            inPlanning = state.planning
+            if let zone = state.zone { location = zone }
             lastSelection = state.selection ?? ""
             if running { await cycle(perform: true) }
             else if Date() >= nextPassiveRead {
@@ -101,6 +109,7 @@ final class Session: ObservableObject {
                     return
                 }
                 selectedWindow = current
+                approach.reset()
                 guide.reset()
                 actionableControls = nil
                 planner.reset()
@@ -113,8 +122,11 @@ final class Session: ObservableObject {
             location = state.zone ?? "Waiting for a zone load"
             sawGame = true
             objective = Self.trackedObjective(frame)
+            let movement = approach.observe(frame: frame, logState: state)
             let questDecision = guide.observe(frame: frame, logState: state, arrow: frame.questArrow)
-            let config = Self.configuration(enemyName: enemyName, combat: combat, dialogue: dialogue)
+            let automaticEnemy = frame.enemyNameplates.count == 1 ? (frame.enemyNameplates.first?.text ?? "") : ""
+            var config = Self.configuration(enemyName: enemyName.isEmpty ? automaticEnemy : enemyName, combat: combat, dialogue: dialogue)
+            config.acceptSideQuests = acceptSideQuests
             let decision = planner.plan(frame: frame, configuration: config, logState: state)
             if state.duel == nil && decision.action == nil && quest && !objective.isEmpty {
                 recommendation = questDecision.summary
@@ -131,6 +143,23 @@ final class Session: ObservableObject {
             }
             guard perform, running, generation == token else { return }
             guard state.inWizardCity else { stop("Paused outside Wizard City"); return }
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier != window.pid else {
+                status = "Background actions pause while you are using Wizard101."
+                return
+            }
+            if state.duel != nil, combat {
+                let update = try await battle.advance(frame: frame, logState: state, configuration: config) {
+                    let observed = try await WindowVision.observe(window)
+                    guard self.running, self.generation == token else { throw CancellationError() }
+                    return CombatKeyboardSnapshot(frame: observed, logState: try self.log.poll())
+                }
+                guard running, generation == token else { return }
+                status = update.summary
+                if !update.waitingForObservation && !update.acceptedCast && update.sentKey == nil {
+                    stop(update.summary)
+                }
+                return
+            }
             if quest, let interaction = questDecision.interaction {
                 let fresh = try await WindowVision.observe(window)
                 guard token == generation, running,
@@ -140,12 +169,34 @@ final class Session: ObservableObject {
                 if token == generation { status = "Sent the Talk key to " + interaction.npc + ". Waiting for dialogue." }
                 return
             }
-            guard let action = decision.action, (actionableControls ?? 0) > 0 else { return }
+            if quest, let pulse = movement.pulse {
+                let fresh = try await WindowVision.observe(window)
+                guard running, generation == token, approach.validate(pulse, in: fresh, logState: try log.poll()) else { return }
+                do {
+                    let receipt = try await OfficialWindowKeys.shared.perform(pulse.key, in: window)
+                    approach.record(receipt, for: pulse)
+                } catch {
+                    approach.didFail(pulse)
+                    throw error
+                }
+                if running, generation == token { status = movement.summary }
+                return
+            }
+            guard let action = decision.action else { return }
+            let keyboardDialogue = action.kind == .advanceDialogue && dialogue &&
+                !Self.hasDialogueChoice(in: frame)
+            guard keyboardDialogue || (actionableControls ?? 0) > 0 else { return }
             let fresh = try await WindowVision.observe(window)
             guard generation == token, running, !Task.isCancelled,
                   planner.validate(action: action, in: fresh, logState: try log.poll(), now: Date()) else { return }
             do {
-                try BackgroundInput.press(action.label, bounds: action.normalizedBounds, in: window)
+                if keyboardDialogue {
+                    guard !Self.hasDialogueChoice(in: fresh) else { return }
+                    let evidence = OfficialKeyEvidence(frame: fresh, context: .dialogueAdvance, label: action.label)
+                    _ = try await OfficialWindowKeys.shared.perform(.selectFocused, in: window, evidence: evidence)
+                } else {
+                    try BackgroundInput.press(action.label, bounds: action.normalizedBounds, in: window)
+                }
             } catch {
                 planner.didFail(action)
                 throw error
@@ -154,12 +205,25 @@ final class Session: ObservableObject {
             status = "Sent " + action.label + ". Waiting for the game."
         } catch {
             guard generation == token else { return }
+            if let error = error as? WindowVisionError, case .unreadable = error {
+                objective = ""
+                recommendation = ""
+                status = "Waiting for the game HUD to return."
+                return
+            }
             actionableControls = nil
             objective = ""
             recommendation = ""
             selectedWindow = nil
             sawGame = false
             if perform { stop(error.localizedDescription) } else { status = error.localizedDescription }
+        }
+    }
+
+    private static func hasDialogueChoice(in frame: WizardFrame) -> Bool {
+        let choices = ["accept", "decline", "cancel", "buy", "yes", "no"]
+        return frame.lines.contains { line in
+            line.bounds.midY > 0.40 && choices.contains(line.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
         }
     }
 

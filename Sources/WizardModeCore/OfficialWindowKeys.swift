@@ -7,9 +7,43 @@ public enum OfficialKeyAction: String, CaseIterable, Codable, Sendable {
     case turnLeft = "left"
     case turnRight = "right"
     case interact
+    case focusNext = "focus-next"
+    case focusPrevious = "focus-previous"
+    case focusAbove = "focus-above"
+    case selectFocused = "select-focused"
 
     public var maximumPulseMilliseconds: Int {
-        switch self { case .forward: return 120; case .turnLeft, .turnRight: return 100; default: return 30 }
+        switch self {
+        case .forward: return 120
+        case .turnLeft, .turnRight: return 100
+        case .focusNext, .focusPrevious, .focusAbove: return 50
+        default: return 30
+        }
+    }
+    var usesModifier: Bool { [.focusNext, .focusPrevious, .focusAbove].contains(self) }
+    var requiresFocusEvidence: Bool { usesModifier || self == .selectFocused }
+}
+
+/// Supplied by the visual/log coordinator. The input layer checks window and
+/// freshness; it does not infer a focused target from an ordinary nameplate.
+public struct OfficialKeyEvidence: Sendable {
+    public enum Context: Sendable { case combatPlanning, focusedSpell, focusedEnemy, dialogueAdvance }
+    public let window: WizardWindow
+    public let capturedAt: Date
+    public let context: Context
+    public let label: String
+    public init(frame: WizardFrame, context: Context, label: String) {
+        window = frame.window; capturedAt = frame.capturedAt; self.context = context; self.label = label
+    }
+    func permits(_ action: OfficialKeyAction, window: WizardWindow, now: Date) -> Bool {
+        guard self.window == window, (0...2).contains(now.timeIntervalSince(capturedAt)) else { return false }
+        if action == .selectFocused {
+            let text = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if context == .dialogueAdvance { return ["more", "next", "continue"].contains(text) }
+            return context != .combatPlanning && !text.isEmpty
+        }
+        if context == .dialogueAdvance { return false }
+        return true
     }
 }
 
@@ -24,6 +58,20 @@ public struct OfficialKeyReceipt: Decodable, Equatable, Sendable {
     public let gameEffectConfirmed: Bool
     public let pointerUnchanged: Bool
     public let foregroundUnchanged: Bool
+    public let modifierDownQueued: Bool
+    public let modifierUpQueued: Bool
+    public let primaryDownFailed: Bool
+
+    init(action: OfficialKeyAction, keyDownQueued: Bool, keyUpQueued: Bool, cancelled: Bool,
+         targetChanged: Bool, heldMilliseconds: Int, gameEffectConfirmed: Bool, pointerUnchanged: Bool,
+         foregroundUnchanged: Bool, modifierDownQueued: Bool = false, modifierUpQueued: Bool = false,
+         primaryDownFailed: Bool = false) {
+        self.action = action; self.keyDownQueued = keyDownQueued; self.keyUpQueued = keyUpQueued
+        self.cancelled = cancelled; self.targetChanged = targetChanged; self.heldMilliseconds = heldMilliseconds
+        self.gameEffectConfirmed = gameEffectConfirmed; self.pointerUnchanged = pointerUnchanged
+        self.foregroundUnchanged = foregroundUnchanged; self.modifierDownQueued = modifierDownQueued
+        self.modifierUpQueued = modifierUpQueued; self.primaryDownFailed = primaryDownFailed
+    }
 }
 
 public enum OfficialKeyError: Error, LocalizedError, Equatable {
@@ -68,12 +116,15 @@ public actor OfficialWindowKeys {
         self.transport = transport; self.validate = validate; self.background = background
     }
 
-    public func perform(_ action: OfficialKeyAction, in window: WizardWindow) async throws -> OfficialKeyReceipt {
+    public func perform(_ action: OfficialKeyAction, in window: WizardWindow, evidence: OfficialKeyEvidence? = nil) async throws -> OfficialKeyReceipt {
         if let reason = releaseFailure { throw OfficialKeyError.releaseUnconfirmed(reason) }
         guard !busy else { throw OfficialKeyError.busy }
         try Task.checkCancellation()
         guard validate(window) else { throw OfficialKeyError.staleWindow }
         guard background(window) else { throw OfficialKeyError.refused("The game must remain in the background.") }
+        guard !action.requiresFocusEvidence || evidence?.permits(action, window: window, now: Date()) == true else {
+            throw OfficialKeyError.refused("Fresh visual evidence of combat focus is required for this action.")
+        }
         busy = true
         let token = generation
         defer { busy = false; active = nil }
@@ -81,9 +132,14 @@ public actor OfficialWindowKeys {
         let candidates = try await transport.inspect()
         try Task.checkCancellation()
         guard token == generation, validate(window), background(window) else { throw OfficialKeyError.staleWindow }
+        guard !action.requiresFocusEvidence || evidence?.permits(action, window: window, now: Date()) == true else {
+            throw OfficialKeyError.refused("The keyboard focus observation expired before input.")
+        }
         let target = try Self.match(window, candidates: candidates)
         let background = self.background
-        let signal = KeyCancellation(checkContext: { background(window) })
+        let signal = KeyCancellation(checkContext: {
+            background(window) && (!action.requiresFocusEvidence || evidence?.permits(action, window: window, now: Date()) == true)
+        })
         let transport = self.transport
         let task = Task.detached { try await transport.pulse(action, target: target, cancellation: signal) }
         active = (action, signal, task)
@@ -122,11 +178,17 @@ public actor OfficialWindowKeys {
     private func accept(_ receipt: OfficialKeyReceipt, for action: OfficialKeyAction) throws {
         lastReceipt = receipt
         guard receipt.action == action, !receipt.gameEffectConfirmed,
-              !receipt.keyDownQueued || receipt.keyUpQueued else {
+              !receipt.keyDownQueued || receipt.keyUpQueued,
+              !receipt.keyUpQueued || receipt.keyDownQueued,
+              !receipt.modifierDownQueued || receipt.modifierUpQueued,
+              !receipt.modifierUpQueued || receipt.modifierDownQueued,
+              !receipt.modifierDownQueued || action.usesModifier,
+              !action.usesModifier || !receipt.keyDownQueued || receipt.modifierDownQueued else {
             releaseFailure = "The helper did not return a matching key-up receipt."
             throw OfficialKeyError.releaseUnconfirmed(releaseFailure!)
         }
-        guard receipt.keyDownQueued || receipt.cancelled else {
+        guard !receipt.primaryDownFailed else { throw OfficialKeyError.refused("The requested key was refused; any owned modifier was released.") }
+        guard receipt.keyDownQueued || receipt.cancelled || receipt.targetChanged else {
             throw OfficialKeyError.refused("No key was queued.")
         }
     }
@@ -252,7 +314,7 @@ private struct BundledKeyTransport: OfficialKeyTransport {
         }
         if action == nil { safeToClean = true }
         else if let receipt = try? JSONDecoder().decode(OfficialKeyReceipt.self, from: data) {
-            safeToClean = !receipt.keyDownQueued || receipt.keyUpQueued
+            safeToClean = (!receipt.keyDownQueued || receipt.keyUpQueued) && (!receipt.modifierDownQueued || receipt.modifierUpQueued)
         }
         // Keep the stop token and log when release is unconfirmed; a delayed
         // helper must still see cancellation rather than starting a late pulse.

@@ -41,7 +41,7 @@ public struct QuestGuide {
     // names occur in WizardCity-WC_Streets-WC_Unicorn.wad:gamedata.bin.
     // Root.wad Locale/en-US/GUI.lang NPCInteractNoClick says
     // "Press &InputBindings_NPCInteract& to Talk"; NPCInteractText adds a mouse icon.
-    private static let unicornNPCs = ["Private Connelly", "Ceren Nightchant"]
+    static let unicornNPCs = ["Private Connelly", "Ceren Nightchant"]
     // Skeletal Pirate: Root.wad WizardMobs.lang key 00000330, referenced by
     // ObjectData/WC/Skeleton-Pirate-L01.xml. WizQst1625C9.lang key 00000000
     // explicitly locates the quest's Skeletal Pirates in Unicorn Way.

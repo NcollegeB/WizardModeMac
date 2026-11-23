@@ -29,7 +29,8 @@ struct WizardModeMain {
                     catch { print("Background controls: \(error.localizedDescription)") }
                     if !frame.cards.isEmpty { print("Visible cards: " + frame.cards.map(\.name).joined(separator: ", ")) }
                     var planner = NativePlanner()
-                    print(planner.plan(frame: frame, configuration: Session.configuration(enemyName:"Lost Soul", combat:true, dialogue:true), logState:state).summary)
+                    let enemy = frame.enemyNameplates.count == 1 ? (frame.enemyNameplates.first?.text ?? "") : ""
+                    print(planner.plan(frame: frame, configuration: Session.configuration(enemyName:enemy, combat:true, dialogue:true), logState:try log.poll()).summary)
                 }
             } catch { print("Observation unavailable: \(error.localizedDescription)") }
             return
@@ -57,10 +58,11 @@ struct ControlPanel: View {
             Text(session.location).font(.callout.monospaced()).textSelection(.enabled)
             if !session.objective.isEmpty { Text(session.objective).font(.callout) }
             Divider()
-            Toggle("Interact with nearby quest NPCs", isOn: $session.quest).disabled(session.running)
-            Toggle("Combat planning", isOn: $session.combat).disabled(session.running)
-            TextField("Enemy", text: $session.enemyName).disabled(session.running || !session.combat)
-            Toggle("Advance accessible dialogue", isOn: $session.dialogue).disabled(session.running)
+            Toggle("Approach and talk to nearby quest NPCs", isOn: $session.quest).disabled(session.running)
+            Toggle("Auto Combat (experimental)", isOn: $session.combat).disabled(session.running)
+            TextField("Enemy (automatic for one opponent)", text: $session.enemyName).disabled(session.running || !session.combat)
+            Toggle("Advance NPC dialogue", isOn: $session.dialogue).disabled(session.running)
+            if session.dialogue { Toggle("Accept side quests", isOn: $session.acceptSideQuests).disabled(session.running) }
             Divider()
             if !session.recommendation.isEmpty {
                 Text(session.recommendation).font(.callout).fixedSize(horizontal:false, vertical:true).textSelection(.enabled)
@@ -72,6 +74,9 @@ struct ControlPanel: View {
                 Spacer()
                 if session.running { Button("Stop") { session.stop() }.keyboardShortcut(.cancelAction) }
                 else { Button("Start Actions") { session.start() }.keyboardShortcut(.defaultAction).disabled(!session.canStart) }
+            }
+            if !CGPreflightScreenCaptureAccess() {
+                Button("Allow Screen Recording") { _ = CGRequestScreenCaptureAccess() }
             }
             DisclosureGroup("Mac permissions") {
                 VStack(alignment:.leading, spacing: 6) {
