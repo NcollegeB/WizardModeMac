@@ -220,11 +220,19 @@ async def main():
                     request_stop("engine task failed")
             await asyncio.sleep(0.25)
         await guard
-        # Never leave the wizard mid-duel with nobody choosing cards.
+        # Never leave the wizard mid-duel with nobody choosing cards, or with a
+        # dialogue box half read. The combat and dialogue loops are still running here.
         if args.combat:
             waited = time.time()
             while await client.in_battle() and time.time() - waited < 600:
                 await asyncio.sleep(1)
+        if args.dialogue:
+            waited = quiet = time.time()
+            while time.time() - quiet < 3 and time.time() - waited < 90:
+                if await is_visible_by_path(client, advance_dialog_path):
+                    quiet = time.time()
+                await asyncio.sleep(0.2)
+            emit("dialogue_settled", seconds=round(time.time() - waited, 1))
     finally:
         for task in tasks:
             task.cancel()

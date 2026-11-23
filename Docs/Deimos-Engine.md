@@ -76,6 +76,19 @@ One engine run, 18:44:22 to 18:46:34, started with `--questing --combat --dialog
 
 Monitor for 18:44:30 to 18:47:21: 679 samples, frontmost app Claude in all of them.
 
+### Auto Dialogue: NPC talk objective completed unattended
+
+Engine run 18:50:34 to 18:50:39, started from the parked position with the same flags:
+
+| Time | Event |
+| --- | --- |
+| 18:50:34 | Start. Objective "Talk To Ceren Nightchant in Unicorn Way". |
+| 18:50:37 | Quester pressed X at the NPC; game log plays `CerenNightchant_001_08.mp3`. Quester logs "Detected dialogue". |
+| 18:50:38 | `InteractionManager::NewNPCInteraction`. Objective reads "Talk To Olivia Dawnwillow in Unicorn Way". |
+| 18:50:39 | `CerenNightchant_001_12.mp3`, dialogue loop keeps advancing with Space. |
+
+That run stopped itself on the objective change while a dialogue box was still open. A 6-second dialogue-only run at 18:50:54 finished it, and the tracked objective became "Talk to Lady Oriel in Unicorn Way". The engine now waits for dialogue to settle before it detaches. Monitor: Claude frontmost in all 165 samples.
+
 ### What went wrong on the way
 
 - The first automatic duel (18:27) was lost: combat-participant reads failed on the current client build, no card was chosen for five rounds, and the wizard was defeated and returned to the Commons. Difference 5 above fixes this.
