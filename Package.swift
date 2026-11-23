@@ -9,7 +9,7 @@ let package = Package(
         .executable(name: "WizardModeMac", targets: ["WizardModeMac"])
     ],
     targets: [
-        .target(name: "WizardModeCore"),
+        .target(name: "WizardModeCore", resources: [.copy("Resources/OfficialWindowKeys.exe")]),
         .executableTarget(name: "WizardModeMac", dependencies: ["WizardModeCore"]),
         .testTarget(name: "WizardModeCoreTests", dependencies: ["WizardModeCore"])
     ]

@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import CoreImage
 import Darwin
 import Foundation
 import ScreenCaptureKit
@@ -50,9 +51,10 @@ public struct WizardFrame {
     public let cards: [WizardCardObservation]
     /// Upper-left combat HUD labels paired with their visible remaining/maximum health.
     public let enemyNameplates: [WizardTextLine]
+    public let questArrow: QuestArrowObservation?
 
     public init(window: WizardWindow, capturedAt: Date, pixelWidth: Int, pixelHeight: Int,
-                lines: [WizardTextLine], cards: [WizardCardObservation] = []) {
+                lines: [WizardTextLine], cards: [WizardCardObservation] = [], questArrow: QuestArrowObservation? = nil) {
         self.window = window
         self.capturedAt = capturedAt
         self.pixelWidth = pixelWidth
@@ -60,7 +62,23 @@ public struct WizardFrame {
         self.lines = lines
         self.cards = cards
         self.enemyNameplates = WindowVision.enemyNameplates(in: lines)
+        self.questArrow = questArrow
     }
+}
+
+public enum WizardPanel: String { case backpack }
+
+public struct WizardPanelEvidence {
+    public let panel: WizardPanel
+    public let windowID: CGWindowID
+    public let capturedAt: Date
+    public let title: WizardTextLine
+    public let supportingBounds: CGRect
+}
+
+/// A change in the visible planning UI; only the game log can confirm submission.
+public enum WizardBattleChange: Equatable {
+    case targetPrompt, enlargedCard, changedHand, unchanged, indeterminate
 }
 
 public enum WindowVisionError: LocalizedError {
@@ -87,23 +105,100 @@ public enum WindowVision {
         for candidate in available {
             guard let target = descriptor(candidate) else { continue }
             let image = try await capture(candidate, target: target)
-            if hasInGameHUD(try recognize(image)), isCurrent(target) { games.append(target) }
+            if hasInGameHUD(try gameplayText(image)), isCurrent(target) { games.append(target) }
         }
         return games
     }
 
     public static func observe(_ window: WizardWindow) async throws -> WizardFrame {
+        let (capturedAt, image) = try await reobserveImage(window)
+        let result = try analyze(image)
+        guard hasInGameHUD(result.lines) else { throw WindowVisionError.unreadable }
+        guard isCurrent(window) else { throw WindowVisionError.staleWindow }
+        let arrow = result.cards.isEmpty && rail(result.lines) == nil
+            ? QuestArrowVision.observe(image: image, windowID: window.id, capturedAt: capturedAt, lines: result.lines)
+            : nil
+        return .init(window: window, capturedAt: capturedAt, pixelWidth: image.width,
+                     pixelHeight: image.height, lines: result.lines, cards: result.cards, questArrow: arrow)
+    }
+
+    /// Reads a panel in an already verified game window, even when that panel covers the HUD.
+    public static func observePanel(_ panel: WizardPanel, in window: WizardWindow) async throws -> WizardPanelEvidence? {
+        let (capturedAt, image) = try await reobserveImage(window)
+        let evidence = try panelEvidence(panel, image: image, windowID: window.id, capturedAt: capturedAt)
+        guard isCurrent(window) else { throw WindowVisionError.staleWindow }
+        return evidence
+    }
+
+    private static func reobserveImage(_ window: WizardWindow) async throws -> (Date, CGImage) {
         guard isCurrent(window) else { throw WindowVisionError.staleWindow }
         let windows = try await shareableWindows()
         guard let source = windows.first(where: { $0.windowID == window.id }),
               descriptor(source) == window else { throw WindowVisionError.staleWindow }
         let capturedAt = Date()
-        let image = try await capture(source, target: window)
-        let result = try analyze(image)
-        guard hasInGameHUD(result.lines) else { throw WindowVisionError.unreadable }
-        guard isCurrent(window) else { throw WindowVisionError.staleWindow }
-        return .init(window: window, capturedAt: capturedAt, pixelWidth: image.width,
-                     pixelHeight: image.height, lines: result.lines, cards: result.cards)
+        return (capturedAt, try await capture(source, target: window))
+    }
+
+    // Mappings are restricted to the eight uppercase glyphs of the BACKPACK title.
+    // They are never applied to user text, spell titles, or member names.
+    static func isBackpackTitle(_ string: String) -> Bool {
+        let lookalikes: [Character: Character] = ["В":"B", "А":"A", "С":"C", "К":"K", "Р":"P",
+                                                  "Β":"B", "Α":"A", "Κ":"K", "Ρ":"P"]
+        return String(string.uppercased().filter { !$0.isWhitespace }.map { lookalikes[$0] ?? $0 }) == "BACKPACK"
+    }
+
+    static func backpackTitle(_ line: WizardTextLine) -> Bool {
+        line.confidence >= 0.85 && (0.41...0.59).contains(line.bounds.midX) &&
+            (0.06...0.25).contains(line.bounds.midY) && isBackpackTitle(line.text)
+    }
+
+    public static func panelEvidence(_ panel: WizardPanel, image: CGImage,
+                                     windowID: CGWindowID, capturedAt: Date) throws -> WizardPanelEvidence? {
+        let lines = try recognize(image)
+        guard let (title, count) = try inventoryTitle(image, lines: lines) else { return nil }
+        return WizardPanelEvidence(panel: panel, windowID: windowID, capturedAt: capturedAt, title: title, supportingBounds: count)
+    }
+
+    private static func gameplayText(_ image: CGImage) throws -> [WizardTextLine] {
+        let lines = try recognize(image)
+        guard !lines.contains(where: backpackTitle),
+              let (title, _) = try inventoryTitle(image, lines: lines) else { return lines }
+        return lines + [title]
+    }
+
+    private static func inventoryTitle(_ image: CGImage, lines: [WizardTextLine]) throws -> (WizardTextLine, CGRect)? {
+        // A field label on a login screen can never establish an inventory panel.
+        guard !lines.contains(where: { ["password", "username", "log in"].contains($0.text.lowercased()) }) else { return nil }
+        let counts = lines.filter { line in
+            guard line.confidence >= 0.85, (0.27...0.45).contains(line.bounds.midX),
+                  (0.70...0.90).contains(line.bounds.midY) else { return false }
+            let pieces = line.text.split(separator: "/", omittingEmptySubsequences: false)
+            guard pieces.count == 2, let used = Int(pieces[0].trimmingCharacters(in: .whitespaces)),
+                  let total = Int(pieces[1].trimmingCharacters(in: .whitespaces)) else { return false }
+            return used >= 0 && total > 0 && total <= 9999 && used <= total
+        }
+        guard counts.count == 1, let count = counts.first else { return nil }
+        var titles = lines.filter(backpackTitle)
+        if titles.isEmpty {
+            // Isolate and enlarge the parchment title; increase local contrast
+            // independently of the original OCR pass for decorative fonts.
+            let box = CGRect(x: CGFloat(image.width) * 0.39, y: CGFloat(image.height) * 0.065,
+                             width: CGFloat(image.width) * 0.22, height: CGFloat(image.height) * 0.16).integral
+            if let crop = image.cropping(to: box), let large = upscale(crop) {
+                let contrast = CIImage(cgImage: large).applyingFilter("CIColorControls",
+                    parameters: [kCIInputContrastKey: 1.45, kCIInputSaturationKey: 0])
+                if let enhanced = CIContext().createCGImage(contrast, from: contrast.extent) {
+                    titles = try recognize(enhanced).map { local in
+                        let b = local.bounds, w = CGFloat(image.width), h = CGFloat(image.height)
+                        return WizardTextLine(text: local.text, confidence: local.confidence,
+                            bounds: CGRect(x: (box.minX + b.minX * box.width) / w, y: (box.minY + b.minY * box.height) / h,
+                                           width: b.width * box.width / w, height: b.height * box.height / h))
+                    }.filter(backpackTitle)
+                }
+            }
+        }
+        guard titles.count == 1, let title = titles.first else { return nil }
+        return (.init(text: "Backpack", confidence: title.confidence, bounds: title.bounds), count.bounds)
     }
 
     /// Recheck the actual owner executable, signed outer bundle, and current window metadata.
@@ -271,14 +366,62 @@ public enum WindowVision {
                      "buy crowns", "purchase", "crown shop", "crownshop", "quit game", "game options",
                      "backpack", "spell deck", "redeem code", "shopping cart"]
         return lines.contains { line in
+            if backpackTitle(line) { return true }
             let label = line.text.lowercased()
             return line.bounds.midX > 0.10 && line.bounds.midX < 0.9 && terms.contains { label.contains($0) }
         }
     }
 
+    private static func targetingPrompt(_ line: WizardTextLine) -> Bool {
+        guard line.confidence >= 0.85, (0.13...0.87).contains(line.bounds.midX),
+              (0.20...0.90).contains(line.bounds.midY) else { return false }
+        let text = line.text.lowercased().split(whereSeparator: { !$0.isLetter }).joined(separator: " ")
+        return ["select a target", "choose a target", "select target", "choose target",
+                "select an enemy", "choose an enemy"].contains(text)
+    }
+
+    /// Compares two observations of one planning turn. The caller must independently
+    /// confirm the same local duel and round in the ordinary game log.
+    public static func battleChange(before: WizardFrame, after: WizardFrame, card name: String) -> WizardBattleChange {
+        let elapsed = after.capturedAt.timeIntervalSince(before.capturedAt)
+        guard before.window == after.window, before.pixelWidth == after.pixelWidth,
+              before.pixelHeight == after.pixelHeight, (0...5).contains(elapsed),
+              !hasOverlay(before.lines), !hasOverlay(after.lines),
+              !before.enemyNameplates.isEmpty, !after.enemyNameplates.isEmpty,
+              let name = knownTitle(name) else { return .indeterminate }
+        let matches = before.cards.filter { $0.name == name && $0.isPlayable == true }
+        guard matches.count == 1, let card = matches.first else { return .indeterminate }
+        if !before.lines.contains(where: targetingPrompt), after.lines.filter(targetingPrompt).count == 1 {
+            return .targetPrompt
+        }
+        let names = before.cards.map(\.name), newNames = after.cards.map(\.name)
+        if names.count >= 3 && newNames.count == names.count && !newNames.contains(name) {
+            let changed = zip(names, newNames).filter { $0 != $1 }
+            if changed.count == 1, changed[0].0 == name, !names.contains(changed[0].1) { return .changedHand }
+        }
+        // The enlarged title can extend outside the normal slot so full-window
+        // OCR, independent of fixed-slot card recognition, supplies this evidence.
+        let oldHeaders = before.lines.filter {
+            knownTitle($0.text) == name && $0.confidence >= 0.85 && card.bounds.contains(CGPoint(x: $0.bounds.midX, y: $0.bounds.midY))
+        }
+        if oldHeaders.count == 1, let old = oldHeaders.first {
+            let large = after.lines.filter { line in
+                let b = line.bounds
+                return knownTitle(line.text) == name && line.confidence >= 0.85 &&
+                    abs(b.midX - card.bounds.midX) < card.bounds.width * 0.65 &&
+                    b.midY < old.bounds.midY - old.bounds.height && b.midY > card.bounds.minY - card.bounds.height &&
+                    b.height >= old.bounds.height * 1.35 && b.width >= old.bounds.width * 1.30
+            }
+            if large.count == 1 { return .enlargedCard }
+        }
+        if names == newNames && rail(after.lines) != nil { return .unchanged }
+        return .indeterminate
+    }
+
     static func hasInGameHUD(_ lines: [WizardTextLine]) -> Bool {
         guard !hasOverlay(lines) else { return false }
         if rail(lines) != nil { return true }
+        if lines.filter(targetingPrompt).count == 1 && !enemyNameplates(in: lines).isEmpty { return true }
         let hp = lines.contains { $0.bounds.midX < 0.17 && $0.bounds.midY > 0.82 &&
             $0.text.count >= 2 && $0.text.allSatisfy(\.isNumber) }
         let bottomHUD = lines.contains { line in
@@ -306,7 +449,7 @@ public enum WindowVision {
 
     /// OCR and visual evidence from an isolated window image. No image leaves this process.
     public static func analyze(_ image: CGImage) throws -> (lines: [WizardTextLine], cards: [WizardCardObservation]) {
-        var lines = try recognize(image)
+        var lines = try gameplayText(image)
         guard !hasOverlay(lines), let rail = rail(lines), let raster = RGBRaster(image) else { return (lines, []) }
         let w = CGFloat(image.width), h = CGFloat(image.height)
         let d = (rail.draw.x - rail.pass.x) * w

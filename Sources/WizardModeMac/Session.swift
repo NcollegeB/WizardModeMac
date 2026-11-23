@@ -11,18 +11,23 @@ final class Session: ObservableObject {
     @Published private(set) var lastSelection = ""
     @Published private(set) var running = false
     @Published private(set) var actionableControls: Int?
+    @Published var quest = true
+    @Published private(set) var sawGame = false
     @Published var combat = true
     @Published var dialogue = false
     @Published var enemyName = "Lost Soul"
     private let log = GameLogReader()
     private var planner = NativePlanner()
+    private var guide = QuestGuide()
+    private var keyStop: Task<Void, Never>?
+    var canStart: Bool { sawGame && (quest || ((actionableControls ?? 0) > 0 && (combat || dialogue))) }
     private var generation = 0
     private var selectedWindow: WizardWindow?
     private var working = false
     private var nextPassiveRead = Date.distantPast
 
     func start() {
-        guard !running, combat || dialogue, let actionableControls, actionableControls > 0 else { return }
+        guard !running, canStart, keyStop == nil else { return }
         generation += 1
         planner.reset()
         running = true
@@ -34,6 +39,13 @@ final class Session: ObservableObject {
         running = false
         planner.reset()
         status = reason
+        guide.reset()
+        guard keyStop == nil else { return }
+        keyStop = Task {
+            do { try await OfficialWindowKeys.shared.stop() }
+            catch { status = error.localizedDescription }
+            keyStop = nil
+        }
     }
 
     func runLoop() async {
@@ -79,6 +91,7 @@ final class Session: ObservableObject {
                 guard token == generation else { return }
                 guard windows.count == 1, let current = windows.first else {
                     selectedWindow = nil
+                    sawGame = false
                     actionableControls = nil
                     objective = ""
                     recommendation = ""
@@ -88,6 +101,7 @@ final class Session: ObservableObject {
                     return
                 }
                 selectedWindow = current
+                guide.reset()
                 actionableControls = nil
                 planner.reset()
                 window = current
@@ -97,15 +111,19 @@ final class Session: ObservableObject {
             guard generation == token, !Task.isCancelled else { return }
             let state = try log.poll()
             location = state.zone ?? "Waiting for a zone load"
+            sawGame = true
             objective = Self.trackedObjective(frame)
+            let questDecision = guide.observe(frame: frame, logState: state, arrow: frame.questArrow)
             let config = Self.configuration(enemyName: enemyName, combat: combat, dialogue: dialogue)
             let decision = planner.plan(frame: frame, configuration: config, logState: state)
-            recommendation = decision.summary
+            if state.duel == nil && decision.action == nil && quest && !objective.isEmpty {
+                recommendation = questDecision.summary
+            } else { recommendation = decision.summary }
             if actionableControls == nil {
                 do {
                     let input = try BackgroundInput.inspect(window)
                     actionableControls = input.actionableElements
-                    status = input.message
+                    status = input.actionableElements > 0 ? input.message : "Background keyboard available. This game window exposes no Accessibility buttons."
                 } catch {
                     actionableControls = 0
                     status = error.localizedDescription
@@ -113,7 +131,16 @@ final class Session: ObservableObject {
             }
             guard perform, running, generation == token else { return }
             guard state.inWizardCity else { stop("Paused outside Wizard City"); return }
-            guard let action = decision.action else { return }
+            if quest, let interaction = questDecision.interaction {
+                let fresh = try await WindowVision.observe(window)
+                guard token == generation, running,
+                      guide.validate(interaction, in: fresh, logState: try log.poll(), arrow: fresh.questArrow) else { return }
+                guide.didAttempt(interaction)
+                _ = try await OfficialWindowKeys.shared.perform(.interact, in: window)
+                if token == generation { status = "Sent the Talk key to " + interaction.npc + ". Waiting for dialogue." }
+                return
+            }
+            guard let action = decision.action, (actionableControls ?? 0) > 0 else { return }
             let fresh = try await WindowVision.observe(window)
             guard generation == token, running, !Task.isCancelled,
                   planner.validate(action: action, in: fresh, logState: try log.poll(), now: Date()) else { return }
@@ -131,6 +158,7 @@ final class Session: ObservableObject {
             objective = ""
             recommendation = ""
             selectedWindow = nil
+            sawGame = false
             if perform { stop(error.localizedDescription) } else { status = error.localizedDescription }
         }
     }

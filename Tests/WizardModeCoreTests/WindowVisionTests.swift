@@ -67,6 +67,52 @@ final class WindowVisionTests: XCTestCase {
         return try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
     }
 
+    func testBackpackNeedsAnInventoryTitleAndCounter() throws {
+        let image = try fixture("WIZARDMODE_BACKPACK_FIXTURE")
+        let time = Date()
+        let proof = try XCTUnwrap(WindowVision.panelEvidence(.backpack, image: image, windowID: 17, capturedAt: time))
+        XCTAssertEqual(proof.title.text, "Backpack")
+        XCTAssertEqual(proof.windowID, 17)
+        XCTAssertEqual(proof.capturedAt, time)
+        XCTAssertLessThan(proof.title.bounds.midY, proof.supportingBounds.midY)
+        XCTAssertFalse(WindowVision.hasInGameHUD(try WindowVision.recognize(image)))
+        let battle = try fixture("WIZARDMODE_COMBAT_FIXTURE")
+        XCTAssertNil(try WindowVision.panelEvidence(.backpack, image: battle, windowID: 17, capturedAt: time))
+    }
+
+    func testBattleChangeDistinguishesTargetPromptHoverAndReplacedHand() {
+        let time = Date()
+        let window = WizardWindow(id: 1, pid: 2, bundleID: "fixture", title: "Wizard101",
+                                  frame: CGRect(x: 0, y: 0, width: 1000, height: 650), isOnScreen: true)
+        func line(_ text: String, _ x: Double, _ y: Double, _ w: Double = 0.06, _ h: Double = 0.018) -> WizardTextLine {
+            .init(text: text, confidence: 1, bounds: CGRect(x: x, y: y, width: w, height: h))
+        }
+        let names = ["Dark Sprite", "Fire Cat", "Imp"]
+        let rail = [line("Lost Soul", 0.096, 0.029), line("55/55", 0.096, 0.049), line("PASS", 0.32, 0.61),
+                    line("DRAW", 0.48, 0.61), line("FLEE", 0.64, 0.61)]
+        let original = line("Dark Sprite", 0.41, 0.442, 0.04, 0.012)
+        func frame(_ names: [String], _ extra: [WizardTextLine], _ elapsed: Double) -> WizardFrame {
+            let cards = names.enumerated().map { (index, title) in
+                WizardCardObservation(name: title, bounds: CGRect(x: 0.40 + 0.06 * Double(index), y: 0.44,
+                                                                 width: 0.06, height: 0.12), isPlayable: true)
+            }
+            return WizardFrame(window: window, capturedAt: time.addingTimeInterval(elapsed), pixelWidth: 1000,
+                               pixelHeight: 650, lines: rail + extra, cards: cards)
+        }
+        let before = frame(names, [original], 0)
+        let unchanged = frame(names, [original, line("to Select", 0.42, 0.60)], 0.5)
+        XCTAssertEqual(WindowVision.battleChange(before: before, after: unchanged, card: "Dark Sprite"), .unchanged)
+        let targeting = frame([], [line("Select a target", 0.40, 0.60)], 0.5)
+        XCTAssertEqual(WindowVision.battleChange(before: before, after: targeting, card: "Dark Sprite"), .targetPrompt)
+        let hover = frame(names, [line("Dark Sprite", 0.40, 0.395, 0.06, 0.019)], 0.5)
+        XCTAssertEqual(WindowVision.battleChange(before: before, after: hover, card: "Dark Sprite"), .enlargedCard)
+        let newHand = frame(["Scarab", "Fire Cat", "Imp"], [], 0.5)
+        XCTAssertEqual(WindowVision.battleChange(before: before, after: newHand, card: "Dark Sprite"), .changedHand)
+        let dropout = frame(["Fire Cat", "Imp"], [], 0.5)
+        XCTAssertEqual(WindowVision.battleChange(before: before, after: dropout, card: "Dark Sprite"), .indeterminate)
+        XCTAssertEqual(WindowVision.battleChange(before: before, after: frame(names, [original], 8), card: "Dark Sprite"), .indeterminate)
+    }
+
     func testKnownCombatFixtureRecognizesHandAndEnemy() throws {
         let result = try WindowVision.analyze(fixture("WIZARDMODE_COMBAT_FIXTURE"))
         XCTAssertEqual(result.cards.map(\.name), ["Frost Beetle", "Scarab", "Thunder Snake", "Fire Cat", "Blood Bat", "Imp", "Dark Sprite"])

@@ -6,6 +6,12 @@ import WizardModeCore
 @main
 struct WizardModeMain {
     @MainActor static func main() async {
+        if CommandLine.arguments.contains("--test-background-keyboard") {
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            do { print(try await BackpackCheck.run()) }
+            catch { print(error.localizedDescription) }
+            return
+        }
         if CommandLine.arguments.contains("--status") || CommandLine.arguments.contains("--observe") {
             NSApplication.shared.setActivationPolicy(.prohibited)
             let log = GameLogReader(); let state = try? log.poll()
@@ -51,9 +57,10 @@ struct ControlPanel: View {
             Text(session.location).font(.callout.monospaced()).textSelection(.enabled)
             if !session.objective.isEmpty { Text(session.objective).font(.callout) }
             Divider()
-            Toggle("Auto Combat", isOn: $session.combat).disabled(session.running)
+            Toggle("Interact with nearby quest NPCs", isOn: $session.quest).disabled(session.running)
+            Toggle("Combat planning", isOn: $session.combat).disabled(session.running)
             TextField("Enemy", text: $session.enemyName).disabled(session.running || !session.combat)
-            Toggle("Auto Dialogue", isOn: $session.dialogue).disabled(session.running)
+            Toggle("Advance accessible dialogue", isOn: $session.dialogue).disabled(session.running)
             Divider()
             if !session.recommendation.isEmpty {
                 Text(session.recommendation).font(.callout).fixedSize(horizontal:false, vertical:true).textSelection(.enabled)
@@ -64,7 +71,7 @@ struct ControlPanel: View {
                 Button("Inspect Game") { Task { await session.inspect() } }.disabled(session.running)
                 Spacer()
                 if session.running { Button("Stop") { session.stop() }.keyboardShortcut(.cancelAction) }
-                else { Button("Start Actions") { session.start() }.keyboardShortcut(.defaultAction).disabled((session.actionableControls ?? 0) == 0 || (!session.combat && !session.dialogue)) }
+                else { Button("Start Actions") { session.start() }.keyboardShortcut(.defaultAction).disabled(!session.canStart) }
             }
             DisclosureGroup("Mac permissions") {
                 VStack(alignment:.leading, spacing: 6) {
