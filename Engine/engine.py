@@ -209,6 +209,28 @@ async def guarded_auto_quest_solo(self, *args_, **kwargs):
 
 Quester.auto_quest_solo = guarded_auto_quest_solo
 
+# Deimos treats "the quest arrow has no position" as a collect quest and searches the
+# whole zone by teleporting under it point by point. The arrow can also read empty for
+# a moment on an ordinary quest; on 2026-11-22 that sent the wizard on a zone-wide
+# search during "Talk To Olivia Dawnwillow" and the client died in the middle of it.
+# Objectives that always have an arrow do not start that search.
+ARROW_QUEST_PREFIXES = ("talk ", "go to ", "leave ", "enter ")
+_auto_collect_rewrite = Quester.auto_collect_rewrite
+
+
+async def guarded_auto_collect_rewrite(self, client):
+    objective = (await read_objective(client) or "").lower()
+    plain_defeat = objective.startswith("defeat ") and " collect " not in objective
+    if objective.startswith(ARROW_QUEST_PREFIXES) or plain_defeat:
+        emit("zone_search_skipped", objective=objective)
+        await asyncio.sleep(2)
+        return
+    emit("zone_search", objective=objective)
+    return await _auto_collect_rewrite(self, client)
+
+
+Quester.auto_collect_rewrite = guarded_auto_collect_rewrite
+
 
 def request_stop(reason):
     if state["stop"] is None:

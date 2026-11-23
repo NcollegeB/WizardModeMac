@@ -24,7 +24,7 @@
 1. **PlayerStatHook** captures `RCX` before the client calls a CRT rounding helper. Windows happens to preserve `RCX` across that call; this runtime does not.
 2. **Background mouse hook** rewrites `user32!GetCursorPos` in place (19 bytes) instead of using 1200 bytes of `GetClassInfoExA` as a code cave, which is different code in this runtime. `SetCursorPos` is stubbed as upstream does, so the game cannot move the Mac pointer.
 3. **Mouse-leave flag** pattern widened: the current client build uses different registers at that site.
-4. **Writes are split at page borders, and code is patched with the client paused.** A cross-process write spanning two pages was refused although each page was writable. A write into code briefly makes that page non-executable; a game thread entering it in that instant crashes the client, so those writes happen with the client's threads suspended for a few milliseconds.
+4. **Writes are split at page borders.** A cross-process write spanning two pages was refused although each page was writable.
 5. **CombatParticipant layout** (current client build, not Mac-specific): fields from `player_health` on moved eight bytes. Detected at runtime from `max_hand_size`.
 6. **Stuck modifier keys.** If the Mac user leaves the game while holding Option, Command, Control or Shift, the runtime never sees the key come up and the game ignores every key the engine sends (mouse still works). The engine releases a modifier that has looked held for two seconds with the game in the background.
 7. **Engine policy for this user:** one client, no speedhack, and questing stops instead of using a Spiral door or leaving Wizard City.
@@ -32,6 +32,9 @@
 9. **Collision teleport** falls back to upstream's navmap teleport: the release bundle has no numpy, shapely or `xml.etree`.
 10. **Far teleports go in hops** of at most 10,000 units over the zone's own navigation points. From the Unicorn Way gate, upstream's navmap fallback kept retrying a target 25,650 units away that the client never accepted.
 11. **The engine waits for the game and for a wizard to enter the world**, so it can be started first.
+12. **Teleport does not patch running code.** Upstream patches two jumps in the client's movement function before every teleport and the hook writes them back from inside the game. Under this runtime that is the likely cause of two client deaths during bursts of teleports. The hook now only places the position, and a short turn left and right makes the client report it. The background mouse hook stays on for the whole session instead of switching every combat round, which also means the game ignores the real mouse while the engine is attached.
+13. **Zone-wide search only for collect quests.** Deimos starts it whenever the quest arrow has no position; here it is skipped for talk, go-to, leave, enter and plain defeat objectives.
+14. **Automatic login (optional).** The app saves the login in the macOS Keychain and passes it to the engine as one line on a pipe. The engine starts the client with wizwalker's `start_instance`, types the login with `instance_login`, presses Play, and repeats that after a crash, at most three times an hour. Starting the client directly skips the launcher's update step.
 
 Potions follow the Deimos defaults (use, and buy refills in the Commons from level 6).
 
@@ -124,7 +127,8 @@ The engine had been started first and was waiting. Once the wizard was in the wo
 - Other players often share a Unicorn Way duel circle and can land the kill first.
 - After the Rattlebones loss the wizard would not move and long teleports did not stick. The cause was an Option key stuck down inside the runtime (difference 6), found by reading the runtime's key state.
 - Shell scripts that an engine is running from must not be edited in place; the launchers now read themselves fully before running anything.
-- **The client crashed once (19:24)** with an access violation at the first instruction of its movement function, while I was probing teleports near the Rattlebones tower door from the developer console. The likely cause is the page-protection race described in difference 4; the suspended-write fix has not yet run long enough to call it proven.
+- **The client died a second time (19:48)**, ten minutes into an unattended run, while the zone-wide search was teleporting every second or two. Its window disappeared and a process with eleven idle threads stayed behind; the log simply stops. Suspending the client around code writes was in place and did not prevent it, so that was removed in favour of differences 12 and 13. Those two have not yet run long enough to be called proven.
+- **The client crashed once (19:24)** with an access violation at the first instruction of its movement function, while I was probing teleports near the Rattlebones tower door from the developer console. The likely cause is that a write into running code briefly makes its page non-executable.
 - Teleports onto the tower door itself were refused from several distances in that same probe, although the earlier run had entered the tower through it. Not understood yet.
 
 Raw evidence (`.build/evidence/*.jsonl`) stays on the Mac.
