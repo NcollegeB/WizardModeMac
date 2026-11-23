@@ -11,6 +11,11 @@ main() {
     export CX_BOTTLE_PATH="$HOME/Library/Application Support/Wizard101/Bottles"
     export WINEDEBUG=-all MVK_CONFIG_LOG_LEVEL=0
     # The bundled interpreter cannot start with a regular file as stdout, so output always goes through a pipe.
-    "$APP/Contents/SharedSupport/wizard101/Wizard101/wine" --bottle wizard101 "$RUNTIME/pyrun.exe" "$@" < /dev/null 2>&1 | cat
+    # DEIMOS_STDIN=pass hands our stdin to the interpreter (used once, for the login the app reads from the Keychain).
+    if [ "${DEIMOS_STDIN:-}" = pass ]; then
+        "$APP/Contents/SharedSupport/wizard101/Wizard101/wine" --bottle wizard101 "$RUNTIME/pyrun.exe" "$@" 2>&1 | cat
+    else
+        "$APP/Contents/SharedSupport/wizard101/Wizard101/wine" --bottle wizard101 "$RUNTIME/pyrun.exe" "$@" < /dev/null 2>&1 | cat
+    fi
 }
 main "$@"; exit

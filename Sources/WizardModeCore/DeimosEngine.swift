@@ -55,6 +55,8 @@ public struct EngineStatus: Codable, Equatable, Sendable {
     public var healthGuard: Bool?
     /// True while the health guard is holding questing.
     public var recovering: Bool?
+    /// True when this engine was given a login and will restart the game by itself.
+    public var autoLogin: Bool?
 
     /// A status file left behind by an engine that has exited or died is not "running".
     public func isLive(now: Date = Date(), tolerance: TimeInterval = 6) -> Bool {
@@ -188,18 +190,20 @@ public final class DeimosEngine: @unchecked Sendable {
     public var eventsFile: URL { runDirectory.appendingPathComponent("events.jsonl") }
     public var logFile: URL { runDirectory.appendingPathComponent("engine.log") }
 
-    public func arguments(flags: EngineFlags) -> [String] {
+    /// `withLogin` only says that a login will arrive on stdin. The login itself is never an argument.
+    public func arguments(flags: EngineFlags, withLogin: Bool = false) -> [String] {
         [layout.runner.path, layout.script.path,
          "--events", eventsFile.path, "--stop", stopFile.path,
          "--control", controlFile.path, "--status", statusFile.path,
-         "--max-minutes", "0"] + flags.launchArguments
+         "--max-minutes", "0"] + flags.launchArguments + (withLogin ? ["--credentials-stdin"] : [])
     }
 
-    public func environment(base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
+    public func environment(base: [String: String] = ProcessInfo.processInfo.environment, withLogin: Bool = false) -> [String: String] {
         var environment = base
         environment["DEIMOS_RUNTIME"] = layout.runtime.path
         environment["DEIMOS_SRC"] = layout.source.path
         environment["WIZARD101_APP"] = gameApp.path
+        if withLogin { environment["DEIMOS_STDIN"] = "pass" } else { environment.removeValue(forKey: "DEIMOS_STDIN") }
         return environment
     }
 
@@ -220,7 +224,8 @@ public final class DeimosEngine: @unchecked Sendable {
         try encoder.encode(flags).write(to: controlFile, options: .atomic)
     }
 
-    public func start(flags: EngineFlags) throws {
+    /// With a login the engine starts the game itself, logs in, presses Play, and recovers after a crash.
+    public func start(flags: EngineFlags, login: GameLogin? = nil) throws {
         guard layout.isComplete else { throw EngineError.notInstalled }
         guard FileManager.default.isExecutableFile(atPath: gameApp.appendingPathComponent("Contents/SharedSupport/wizard101/Wizard101/wine").path)
         else { throw EngineError.gameMissing }
@@ -233,13 +238,19 @@ public final class DeimosEngine: @unchecked Sendable {
         files.createFile(atPath: logFile.path, contents: nil)
         let launch = Process()
         launch.executableURL = URL(fileURLWithPath: "/bin/sh")
-        launch.arguments = arguments(flags: flags)
-        launch.environment = environment()
-        launch.standardInput = FileHandle.nullDevice
+        launch.arguments = arguments(flags: flags, withLogin: login != nil)
+        launch.environment = environment(withLogin: login != nil)
+        let input = login == nil ? nil : Pipe()
+        launch.standardInput = input ?? FileHandle.nullDevice
         let log = try FileHandle(forWritingTo: logFile)
         launch.standardOutput = log; launch.standardError = log
         launch.terminationHandler = { _ in try? log.close() }
         try launch.run()
+        if let input, let login {
+            // One line through a pipe, then end of file. Nothing is written to disk.
+            try? input.fileHandleForWriting.write(contentsOf: login.engineLine)
+            try? input.fileHandleForWriting.close()
+        }
         lock.lock(); process = launch; lock.unlock()
     }
 

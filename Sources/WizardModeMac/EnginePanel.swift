@@ -8,6 +8,12 @@ final class EngineSession: ObservableObject {
     @Published private(set) var status: EngineStatus?
     @Published private(set) var running = false
     @Published private(set) var message = ""
+    @Published var autoLogin: Bool { didSet { UserDefaults.standard.set(autoLogin, forKey: Self.autoLoginKey) } }
+    @Published private(set) var savedUsername: String?
+    @Published var usernameField = ""
+    @Published var passwordField = ""
+    private let keychain = LoginKeychain()
+    private static let autoLoginKey = "autoLogin"
     private let engine: DeimosEngine?
     private var stopping = false
     private var adopting = false
@@ -17,6 +23,10 @@ final class EngineSession: ObservableObject {
         if let data = UserDefaults.standard.data(forKey: Self.defaultsKey),
            let saved = try? JSONDecoder().decode(EngineFlags.self, from: data) { flags = saved }
         else { flags = EngineFlags() }
+        autoLogin = UserDefaults.standard.bool(forKey: Self.autoLoginKey)
+        let saved = LoginKeychain().savedUsername()
+        savedUsername = saved
+        usernameField = saved ?? ""
         engine = EngineLayout.locate().map { DeimosEngine(layout: $0) }
         if engine == nil { message = EngineError.notInstalled.localizedDescription }
     }
@@ -25,10 +35,29 @@ final class EngineSession: ObservableObject {
 
     func start() {
         guard let engine else { return }
+        let login = autoLogin ? keychain.load() : nil
+        if autoLogin, login == nil { message = "Automatic login is on but no login is saved (or Keychain access was refused)."; return }
         do {
-            try engine.start(flags: flags)
+            try engine.start(flags: flags, login: login)
             stopping = false; running = true; message = "Starting the engine…"
         } catch { message = error.localizedDescription }
+    }
+
+    func saveLogin() {
+        let username = usernameField.trimmingCharacters(in: .whitespaces)
+        guard !username.isEmpty, !passwordField.isEmpty else { message = "Enter both the username and the password."; return }
+        do {
+            try keychain.save(GameLogin(username: username, password: passwordField))
+            passwordField = ""
+            savedUsername = username
+            message = "Login saved in your Keychain."
+        } catch { message = "Could not save to the Keychain: \(error.localizedDescription)" }
+    }
+
+    func forgetLogin() {
+        keychain.delete()
+        savedUsername = nil; passwordField = ""; autoLogin = false
+        message = "Saved login removed."
     }
 
     func stop() {
@@ -68,6 +97,7 @@ final class EngineSession: ObservableObject {
         guard alive, !stopping, let latest else { return }
         switch latest.phase {
         case "waiting for the game": message = "Waiting for Wizard101. Open the game and enter the world."
+        case "starting the game and logging in": message = "Starting Wizard101 and logging in…"
         case "attaching": message = "Attaching to the game…"
         case "waiting for a wizard to enter the world": message = "Waiting for you to pick a wizard and enter the world."
         case "running":
@@ -108,6 +138,27 @@ struct EnginePanel: View {
             Toggle("Accept side quests", isOn: $session.flags.sideQuests).disabled(!session.flags.dialogue).padding(.leading, 20)
             Toggle("Use and buy potions", isOn: $session.flags.potions)
             Toggle("Recover health before fights", isOn: $session.flags.healthGuard)
+            DisclosureGroup("Automatic login") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle("Start the game, log in and recover after a crash", isOn: $session.autoLogin)
+                        .disabled(session.savedUsername == nil || session.running)
+                    if let saved = session.savedUsername {
+                        HStack {
+                            Text("Saved in Keychain for \(saved)").font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Forget") { session.forgetLogin() }.disabled(session.running)
+                        }
+                    }
+                    TextField("Username", text: $session.usernameField).textContentType(.username)
+                    SecureField("Password", text: $session.passwordField).textContentType(.password)
+                    HStack {
+                        Spacer()
+                        Button("Save in Keychain") { session.saveLogin() }.disabled(session.passwordField.isEmpty)
+                    }
+                    Text("The password is stored only in your macOS Keychain and handed straight to the game. Starting the game this way skips the launcher's update step.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }.padding(.top, 6)
+            }
             Divider()
             Text(session.message).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             HStack {

@@ -14,6 +14,10 @@ runs, the control file can change them: {"questing": true, "combat": true,
 "dialogue": false, "sideQuests": true}. The status file is rewritten about twice
 a second for a front end to display. --max-minutes 0 means no time limit.
 
+--credentials-stdin reads one JSON line {"username", "password"} from stdin. With
+it the engine starts the game client itself, logs in, presses Play, and does so
+again (at most three times an hour) if the client closes or crashes.
+
 Differences from Deimos on Windows, all intentional for this user:
 - one client only, no speedhack;
 - questing stops instead of using a Spiral door or leaving Wizard City.
@@ -27,6 +31,7 @@ in-game gold) unless --no-potions is given or the control file turns them off.
 import argparse
 import asyncio
 import contextlib
+import ctypes
 import json
 import os
 import sys
@@ -36,6 +41,7 @@ import traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bootstrap  # noqa: E402,F401
 import mac_adapter  # noqa: E402,F401
+import autologin  # noqa: E402
 
 from loguru import logger  # noqa: E402
 from wizwalker import Keycode, utils  # noqa: E402
@@ -45,7 +51,7 @@ from wizwalker.extensions.wizsprinter.sprinty_combat import SprintyCombat  # noq
 
 import src.questing as questing_module  # noqa: E402
 from src.config_combat import StrCombatConfigProvider, default_config  # noqa: E402
-from src.paths import advance_dialog_path, decline_quest_path, quest_name_path  # noqa: E402
+from src.paths import advance_dialog_path, decline_quest_path, play_button_path, quest_name_path  # noqa: E402
 from src.questing import Quester  # noqa: E402
 from src.sprinty_client import SprintyClient  # noqa: E402
 from src.utils import (  # noqa: E402
@@ -67,6 +73,7 @@ parser.add_argument("--until-objective-changes", action="store_true")
 parser.add_argument("--max-minutes", type=float, default=30)
 parser.add_argument("--control")
 parser.add_argument("--status")
+parser.add_argument("--credentials-stdin", action="store_true")
 args = parser.parse_args()
 
 EVENTS = open(args.events, "a", encoding="utf-8")
@@ -87,7 +94,7 @@ def write_status(**fields):
     if not args.status:
         return
     body = {"phase": state["phase"], "stopReason": state["stop"], "updated": time.time(), "pid": os.getpid(),
-            "recovering": recovery["active"]}
+            "recovering": recovery["active"], "autoLogin": bool(state.get("autoLogin"))}
     body.update(flags)
     body.update(fields)
     tmp = args.status + ".tmp"
@@ -352,51 +359,85 @@ def single_instance():
     return handle
 
 
-async def main():
-    questing_module.spiral_door_with_quest = refuse_other_world
-    Quester.new_world_doors = refuse_other_world
-    state["mutex"] = single_instance()
-    if state["mutex"] is None:
-        state["stop"] = "another engine is already attached to the game"
-        emit("engine_error", error=state["stop"])
-        state["phase"] = "stopped"
+async def wait_for_world(client, credentials):
+    """At the login or character screen the hooks have nothing to report yet. Like Deimos,
+    wait however long it takes for a wizard to be in the world. Returns False if the client went away."""
+    handler = client.hook_handler
+    needed = ("player_struct", "player_stat_struct", "current_client", "current_root_window", "current_render_context")
+    started = time.time()
+    pressed_play = 0.0
+    while True:
+        ready = 0
+        for name in needed:
+            with contextlib.suppress(Exception):
+                if await handler.read_typed(handler._base_addrs[name], Primitive.int64) != 0:
+                    ready += 1
+        if ready == len(needed):
+            return True
+        if os.path.exists(args.stop):
+            request_stop("stop file")
+            return False
+        if not client_alive(client):
+            return False
+        if credentials:
+            # With automatic login the character screen's Play button is pressed too.
+            with contextlib.suppress(Exception):
+                if time.time() - pressed_play > 10 and await is_visible_by_path(client, play_button_path):
+                    emit("pressing_play")
+                    pressed_play = time.time()
+                    await click_window_by_path(client, play_button_path, True)
+            if pressed_play == 0.0 and time.time() - started > 120:
+                request_stop("automatic login did not reach the character screen; check the saved login")
+                return False
+        state["phase"] = "waiting for a wizard to enter the world"
         write_status()
-        return
+        await asyncio.sleep(1)
+
+
+def client_alive(client) -> bool:
+    """The process can outlive its window after a crash, so both are checked."""
+    return client.is_running() and bool(ctypes.windll.user32.IsWindow(client.window_handle))
+
+
+async def session(credentials) -> str:
+    """One attach-run-detach cycle. Returns "stopped" or "client lost"."""
     state["phase"] = "waiting for the game"
+    launched = False
     while not utils.get_all_wizard_handles():
         write_status()
         if os.path.exists(args.stop):
-            state["stop"] = "stop file"
+            request_stop("stop file")
+            return "stopped"
+        if credentials and not launched:
+            removed = autologin.remove_dead_clients()
+            emit("starting_client", removed_dead_clients=removed)
+            state["phase"] = "starting the game and logging in"
             write_status()
-            return
+            launched = True
+            if await autologin.launch_and_login(credentials, lambda: os.path.exists(args.stop)) is None:
+                request_stop("the game client did not start")
+                return "stopped"
+            break
         await asyncio.sleep(1)
     override_wiz_install_using_handle()
     client = Client(utils.get_all_wizard_handles()[0])
     state["clients"] = [client]
+    state["mouse_held"] = False
     tasks = []
+    lost = False
     try:
         state["phase"] = "attaching"
         write_status()
         await client.activate_hooks(wait_for_ready=False)
-        # At the login or character screen the hooks have nothing to report yet.
-        # Like Deimos, wait however long it takes for a wizard to be in the world.
-        handler = client.hook_handler
-        needed = ("player_struct", "player_stat_struct", "current_client", "current_root_window", "current_render_context")
-        while True:
-            ready = 0
-            for name in needed:
-                with contextlib.suppress(Exception):
-                    if await handler.read_typed(handler._base_addrs[name], Primitive.int64) != 0:
-                        ready += 1
-            if ready == len(needed):
-                break
-            if os.path.exists(args.stop) or not client.is_running():
-                raise RuntimeError("stopped before a wizard entered the world")
-            state["phase"] = "waiting for a wizard to enter the world"
-            write_status()
-            await asyncio.sleep(1)
+        if not await wait_for_world(client, credentials):
+            lost = not client_alive(client)
+            return "client lost" if lost and state["stop"] is None else "stopped"
         await asyncio.sleep(2)
         await init_client_attrs(client)
+        # Deimos switches the background mouse hook on and off around every round.
+        # Each switch rewrites running code, so here it stays on for the whole session.
+        await client.mouse_handler.__aenter__()
+        state["mouse_held"] = True
         state["phase"] = "running"
         emit("engine_start", zone=await client.zone_name(), objective=await read_objective(client), level=client.character_level,
              health=await client.stats.current_hitpoints(), mana=await client.stats.current_mana(), foreground=client.is_foreground,
@@ -406,14 +447,29 @@ async def main():
         tasks.append(asyncio.create_task(dialogue_loop(client)))
         tasks.append(asyncio.create_task(questing_loop(client)))
         guard = asyncio.create_task(watchdog(client))
+        gone_since = None
         while not guard.done():
+            if not client_alive(client):
+                gone_since = gone_since or time.time()
+                if time.time() - gone_since > 5:
+                    lost = True
+                    emit("client_lost")
+                    guard.cancel()
+                    break
+            else:
+                gone_since = None
             for task in tasks:
-                if task.done() and task.exception() is not None:
+                if task.done() and not task.cancelled() and task.exception() is not None:
                     exc = task.exception()
+                    if not client_alive(client):
+                        continue  # the loss check above reports it
                     emit("task_error", error=repr(exc)[:300], trace="".join(traceback.format_exception(exc))[-1800:])
                     request_stop("engine task failed")
             await asyncio.sleep(0.25)
-        await guard
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await guard
+        if lost:
+            return "client lost"
         # Never leave the wizard mid-duel with nobody choosing cards, or with a
         # dialogue box half read. The combat and dialogue loops are still running here.
         state["phase"] = "stopping"
@@ -430,23 +486,67 @@ async def main():
                     quiet = time.time()
                 await asyncio.sleep(0.2)
             emit("dialogue_settled", seconds=round(time.time() - waited, 1))
+        return "stopped"
     except Exception as exc:
-        # Most often: the wizard is not in the world yet, or the game closed.
+        if not client_alive(client):
+            emit("client_lost", error=repr(exc)[:200])
+            lost = True
+            return "client lost"
         emit("engine_error", error=repr(exc)[:300], trace=traceback.format_exc()[-1800:])
         if state["stop"] is None:
             state["stop"] = f"engine error: {type(exc).__name__}"
+        return "stopped"
     finally:
         for task in tasks:
             task.cancel()
         with contextlib.suppress(Exception):
             await asyncio.gather(*tasks, return_exceptions=True)
-        with contextlib.suppress(Exception):
-            emit("engine_stop", reason=state["stop"], zone=await client.zone_name(), objective=await read_objective(client),
-                 health=await client.stats.current_hitpoints())
-        await client.close()
-        emit("closed", game_running=client.is_running())
+        if not lost and client_alive(client):
+            if state.get("mouse_held"):
+                with contextlib.suppress(Exception):
+                    await client.mouse_handler.__aexit__(None, None, None)
+            with contextlib.suppress(Exception):
+                emit("engine_stop", reason=state["stop"], zone=await client.zone_name(), objective=await read_objective(client),
+                     health=await client.stats.current_hitpoints())
+            with contextlib.suppress(Exception):
+                await client.close()
+        emit("closed", game_running=client_alive(client))
+
+
+MAX_RELAUNCHES_PER_HOUR = 3
+
+
+async def main():
+    questing_module.spiral_door_with_quest = refuse_other_world
+    Quester.new_world_doors = refuse_other_world
+    state["mutex"] = single_instance()
+    if state["mutex"] is None:
+        state["stop"] = "another engine is already attached to the game"
+        emit("engine_error", error=state["stop"])
         state["phase"] = "stopped"
         write_status()
+        return
+    credentials = autologin.read_credentials_from_stdin() if args.credentials_stdin else None
+    state["autoLogin"] = credentials is not None
+    relaunches = []
+    while True:
+        outcome = await session(credentials)
+        if outcome != "client lost" or state["stop"] is not None:
+            break
+        if not credentials:
+            state["stop"] = "the game closed"
+            break
+        now = time.time()
+        relaunches = [t for t in relaunches if now - t < 3600]
+        if len(relaunches) >= MAX_RELAUNCHES_PER_HOUR:
+            state["stop"] = "the game closed too often; not starting it again"
+            break
+        relaunches.append(now)
+        recovery["active"] = False
+        emit("relaunching", attempt=len(relaunches))
+        await asyncio.sleep(8)
+    state["phase"] = "stopped"
+    write_status()
 
 
 logger.remove()

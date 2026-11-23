@@ -85,6 +85,36 @@ final class DeimosEngineTests: XCTestCase {
         XCTAssertEqual(environment["PATH"], "/usr/bin")
     }
 
+    func testLoginTravelsOnlyThroughStdin() throws {
+        let root = try temporaryDirectory()
+        let engine = DeimosEngine(layout: .checkout(root), runDirectory: root.appendingPathComponent("run"))
+        let secret = "pa\"ss\\word é"
+        let login = GameLogin(username: "someone", password: secret)
+        let arguments = engine.arguments(flags: EngineFlags(), withLogin: true)
+        XCTAssertEqual(arguments.last, "--credentials-stdin")
+        XCTAssertFalse(arguments.contains { $0.contains("someone") || $0.contains("word") })
+        XCTAssertEqual(engine.environment(base: [:], withLogin: true)["DEIMOS_STDIN"], "pass")
+        XCTAssertNil(engine.environment(base: ["DEIMOS_STDIN": "pass"], withLogin: false)["DEIMOS_STDIN"])
+        XCTAssertFalse(engine.environment(base: [:], withLogin: true).values.contains { $0.contains("word") })
+        XCTAssertEqual(login.engineLine.last, 0x0A)
+        XCTAssertEqual(login.engineLine.filter { $0 == 0x0A }.count, 1, "exactly one line")
+        let decoded = try JSONSerialization.jsonObject(with: login.engineLine) as? [String: String]
+        XCTAssertEqual(decoded, ["username": "someone", "password": secret])
+    }
+
+    func testKeychainRoundTripInAScratchService() throws {
+        let keychain = LoginKeychain(service: "io.github.NcollegeB.WizardModeMac.tests." + UUID().uuidString)
+        defer { keychain.delete() }
+        XCTAssertNil(keychain.savedUsername()); XCTAssertNil(keychain.load())
+        do { try keychain.save(GameLogin(username: "first", password: "one")) }
+        catch { throw XCTSkip("Keychain is not available in this environment: \(error)") }
+        try keychain.save(GameLogin(username: "second", password: "two"))
+        XCTAssertEqual(keychain.savedUsername(), "second")
+        XCTAssertEqual(keychain.load(), GameLogin(username: "second", password: "two"))
+        keychain.delete()
+        XCTAssertNil(keychain.load())
+    }
+
     func testStartRefusesWithoutEngineFilesAndStopOnlyWritesAFile() throws {
         let root = try temporaryDirectory()
         let engine = DeimosEngine(layout: .checkout(root), runDirectory: root.appendingPathComponent("run"))

@@ -43,7 +43,7 @@ struct WizardModeMain {
 }
 
 /// The same engine control as the window, for a terminal:
-/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off]`, `--engine-set <name>=on|off ...`,
+/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off autoLogin=on]`, `--engine-set <name>=on|off ...`,
 /// `--engine-status`, `--engine-stop`.
 enum EngineCommand {
     static func flags(from arguments: [String], base: EngineFlags) -> EngineFlags {
@@ -82,7 +82,10 @@ enum EngineCommand {
         do {
             switch command {
             case "--engine-start":
-                try engine.start(flags: flags(from: arguments, base: EngineFlags()))
+                // autoLogin=on uses the login saved from the app window; the terminal never sees it.
+                let login = arguments.contains("autoLogin=on") ? LoginKeychain().load() : nil
+                if arguments.contains("autoLogin=on"), login == nil { print("No saved login. Save one in the app window first."); return 1 }
+                try engine.start(flags: flags(from: arguments, base: EngineFlags()), login: login)
                 // Detach: the engine keeps running after this command returns and stops on --engine-stop.
                 for _ in 0..<40 where engine.status()?.phase != "running" && engine.status()?.phase != "stopped" {
                     try? await Task.sleep(nanoseconds: 500_000_000)
