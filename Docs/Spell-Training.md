@@ -93,7 +93,7 @@ It only acts while Questing is on, because it runs as a step of the questing loo
 
 Confirmed by the dry run of November 23, 2026:
 
-1. Pressing X at Malorn Ashthorn opens the trainer window directly, with no menu in between.
+1. Pressing X at Malorn Ashthorn opens the trainer window directly when he has nothing else for the wizard. When he also has a quest (seen at level 8, "The Buried Truth"), X opens a menu of two entries first, and the training entry's label reads empty.
 2. The cost column reads "Free" for the wizard's own school.
 3. Rows above the wizard's level read as greyed out.
 4. `stats.school_id()` reads the wizard's school on this client build.
@@ -113,3 +113,5 @@ A dry run at level 8 will show the first two. Only a real purchase can show the 
 **November 23, 2026, 00:50 local, dry run.** Started from Cyclops Lane about a minute after a fresh login, game window in front. The engine read the school (Death) and level (6) and started a visit for Ghoul, which answers point 5 above. The dorm button was clicked once and the zone did not change in 40 seconds, so the visit ended with "could not get to Ravenwood" and nothing else was touched; the engine detached cleanly after 48 seconds. The same button had taken the wizard home in ten of ten earlier uses that night. Whether the button was found, or something was open over the HUD after the login, was not recorded. Since then the trip home tries the Home key as well and records what it saw.
 
 **November 23, 2026, 00:57 local, dry run.** Started from Cyclops Lane with the game in the background. Dorm button clicked, in the dorm 6 seconds later, out of the door into Ravenwood, teleport to the trainer's position from the zone file (the entity lookup by template name found nothing), prompt "Malorn Ashthorn", X, window open. Rows as read: Dream Shield, level 8, Free, greyed; Banshee, level 10, Free, greyed; Vampire, level 16, Free, greyed; training points 2. Ghoul was not listed, so the result was "not offered" and nothing was selected. Window closed, questing resumed, engine detached cleanly. 21 seconds from start to done. A friend request box that the player answered between the two runs is the likely reason the dorm button did nothing the first time.
+
+**November 23, 2026, 14:01 local, dry run at level 8.** From Triton Avenue to Malorn Ashthorn in 20 seconds, prompt "Malorn Ashthorn", X. This time a menu came up, read as `["The Buried Truth", ""]`: a quest and an entry with no readable label. The choice then only accepted a label saying train or spell, so the menu was closed and the visit ended with "the trainer's menu has no training entry". Nothing was selected. The choice now also takes the single unlabelled entry next to labelled ones. The game client died 50 seconds later during ordinary questing on Triton Avenue (its log ends with an Electric Eel going aggressive), so the rerun is still to come.
