@@ -484,8 +484,10 @@ async def dialogue_loop(client):
 
 
 QUEST_MENU = ["WorldView", "NPCServicesWin"]
+# This client's spell trainer names its button ExitButton; Deimos's path ends in Exit.
+TRAINER_EXIT = cancel_spell_vendor[:-1] + ["ExitButton"]
 SHOP_EXITS = (exit_recipe_shop_path, exit_equipment_shop_path, cancel_spell_vendor, exit_snack_shop_path,
-              exit_reagent_shop_path, exit_tc_vendor, potion_exit_path)
+              exit_reagent_shop_path, exit_tc_vendor, potion_exit_path, TRAINER_EXIT)
 
 
 async def quest_menu_loop(client):
