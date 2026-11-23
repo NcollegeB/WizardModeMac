@@ -22,6 +22,7 @@ The app targets macOS 14 or later and builds with Swift 5.10 or later. The offic
 
 ```sh
 swift test
+python3 -m unittest discover -s Tests/Engine
 Tools/DeimosRuntime/prepare.sh
 ./scripts/build-app.sh
 open .build/WizardModeMac.app

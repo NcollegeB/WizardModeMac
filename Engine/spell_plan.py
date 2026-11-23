@@ -108,6 +108,8 @@ class Row:
     cost: Optional[int]
     greyed: bool
     page: int = 1
+    level_text: str = ""  # the raw texts, kept for the event log
+    cost_text: str = ""
 
 
 def plan_for(school: Optional[str]) -> Optional[dict]:
@@ -124,8 +126,10 @@ def due(plan: dict, level: int, learned=(), settled=None, dry_run: bool = False)
 
     `learned` are spells already seen to be bought. `settled` maps a spell to what the last
     visit found: {"level": wizard level then, "dryRun": bool, "result": "..."}. A spell the
-    trainer would not sell is not asked for again until the wizard has gained a level; a
-    spell a dry run already reported is left alone while dry run stays on.
+    trainer did not list (already known, or not sold there) is no reason for another visit,
+    though every visit looks at it again. A spell the game would not sell for another reason
+    is not asked for again until the wizard has gained a level. A spell a dry run already
+    reported is left alone while dry run stays on.
     """
     settled = settled or {}
     known = {name.casefold() for name in learned}
@@ -134,6 +138,8 @@ def due(plan: dict, level: int, learned=(), settled=None, dry_run: bool = False)
         if spell["level"] > level or spell["name"].casefold() in known:
             continue
         last = settled.get(spell["name"])
+        if last and last.get("result") == "not offered":
+            continue
         if last and last.get("level") == level and (last.get("result") != "would train" or dry_run):
             continue
         out.append(spell)

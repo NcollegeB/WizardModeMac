@@ -1,0 +1,685 @@
+"""Automatic spell training at the wizard's own school trainer (not in Deimos).
+
+When the wizard's level allows a spell on the fixed list in `spell_plan.py`, the engine takes
+him to his school's trainer in Ravenwood, opens the trainer window and buys that spell, then
+asks the deck updater to rebuild the deck. It runs as one step of the questing loop
+(`engine.guarded_auto_quest_solo`), so questing, a deck rebuild and a trainer visit never
+overlap, and only while Questing is on.
+
+What keeps a training point from being spent by mistake:
+- only spells on the list for the wizard's own school, at the trainer listed for it;
+- the row must be enabled, show the listed level and show the cost "Free";
+- after the row is clicked the preview pane must name that spell;
+- the confirmation box must be the game's "add this spell to your spellbook" question and
+  only its Yes button is pressed;
+- afterwards the spellbook must hold exactly one more spell and the training points must be
+  unchanged, or the visit is reported as failed and not repeated at this level.
+Anything unexpected ends the visit without pressing Train.
+
+Dry run (the default) does everything up to and including selecting the row, reports what it
+would buy, and closes the window without pressing Train.
+
+The window, its rows and its buttons are named as in the game's own GUI/NPCTraining.gui and
+MessageBoxWindow.gui. `Game` is the only part that touches the client; the rest runs against
+a stand-in in Tests/Engine.
+"""
+import asyncio
+import contextlib
+import dataclasses
+import json
+import os
+import time
+
+import spell_plan
+from spell_plan import Row, clean
+
+DORM = "WizardCity/Interiors/WC_Housing_Dorm_Interior"
+CHECK_EVERY = 10.0      # seconds between looks at level and plan
+RETRY_AFTER = 600.0     # after a visit that went wrong
+MAX_FAILURES = 3        # per wizard level
+VISIT_SECONDS = 240.0
+RECORD_FILE = "spell-training.json"
+
+_engine = {"emit": lambda kind, **data: None, "state": {}, "flags": {}, "run_dir": None,
+           "go_to_dorm": None, "leave_dorm": None}
+_run = {"checked": 0.0, "note": "", "said": set(), "failures": {}}
+_sleep = asyncio.sleep
+_now = time.time
+
+
+def configure(emit, state, flags, run_dir, go_to_dorm=None, leave_dorm=None):
+    """Called once by engine.py. `go_to_dorm(client, health)` and `leave_dorm(client)` are the
+    engine's own way into Ravenwood (the game's dorm button, then out of the door)."""
+    _engine.update(emit=emit, state=state, flags=flags, run_dir=run_dir, go_to_dorm=go_to_dorm, leave_dorm=leave_dorm)
+    _run.update(checked=0.0, note="", said=set(), failures={})
+
+
+def status() -> dict:
+    """Extra fields for the status file."""
+    return {"spellTrainingNote": _run["note"]}
+
+
+def _emit(kind, **data):
+    _engine["emit"](kind, **data)
+
+
+def _note(text):
+    _run["note"] = text
+
+
+def _say_once(key, kind, note=None, **data):
+    if key not in _run["said"]:
+        _run["said"].add(key)
+        _emit(kind, **data)
+        if note:
+            _note(note)
+
+
+# --- what has been learned or looked at, kept between runs --------------------------------
+
+def _record_path():
+    return os.path.join(_engine["run_dir"], RECORD_FILE) if _engine["run_dir"] else None
+
+
+def _load_records() -> dict:
+    path = _record_path()
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        with open(path, encoding="utf-8") as f:
+            body = json.load(f)
+        if isinstance(body.get("wizards"), dict):
+            return body
+    return {"version": 1, "wizards": {}}
+
+
+def _record(records, key) -> dict:
+    entry = records["wizards"].setdefault(key, {})
+    entry.setdefault("learned", [])
+    entry.setdefault("settled", {})
+    return entry
+
+
+def _store_records(records):
+    path = _record_path()
+    if not path:
+        return
+    with contextlib.suppress(OSError):
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(records, f, indent=1, sort_keys=True)
+        os.replace(path + ".tmp", path)
+
+
+def _tell_deck(reason):
+    """The agreed hook: the deck updater rebuilds on its next turn. Its own spellbook watch
+    is the fallback, so a missing module changes nothing."""
+    try:
+        import deck_update
+        deck_update.request_rebuild(reason)
+        return True
+    except Exception:
+        return False
+
+
+# --- the step the questing loop calls -------------------------------------------------------
+
+async def step(client) -> bool:
+    """True when this turn went to the trainer (questing skips its own turn)."""
+    if not _engine["flags"].get("spellTraining"):
+        return False
+    if _now() - _run["checked"] < CHECK_EVERY:
+        return False
+    _run["checked"] = _now()
+    return await _step(Game(client))
+
+
+async def _step(game) -> bool:
+    flags = _engine["flags"]
+    if not await game.free():
+        return False
+    zone = await game.zone()
+    if not zone or not zone.startswith("WizardCity/"):
+        return False
+    school_id, school = await game.school()
+    plan = spell_plan.plan_for(school)
+    if plan is None:
+        _say_once(("school", school_id), "spell_training_unknown_school", school_id=school_id,
+                  note="Spell training is off: the wizard's school could not be read.")
+        return False
+    level = await game.level()
+    key = f"{school}:{await game.wizard_key()}"
+    records = _load_records()
+    record = _record(records, key)
+    dry_run = bool(flags.get("spellTrainingDryRun", True))
+    wanted = spell_plan.due(plan, level, record["learned"], record["settled"], dry_run)
+    if not wanted:
+        return False
+    if not spell_plan.reachable(plan):
+        _say_once(("indoors", school), "spell_training_trainer_indoors", school=school, trainer=plan["trainer"], zone=plan["zone"],
+                  note=f"{plan['trainer']} teaches inside the {school} school. Going into a school building is not built yet.")
+        return False
+    if zone != DORM and "Interior" in zone:
+        return False  # never walk out of a tower or a shop in the middle of a quest step
+    failure = _run["failures"].get(key)
+    if failure and failure["level"] == level and (failure["count"] >= MAX_FAILURES or _now() - failure["at"] < RETRY_AFTER):
+        return False
+
+    names = [spell["name"] for spell in wanted]
+    _emit("spell_training_visit", school=school, trainer=plan["trainer"], level=level, wanted=names, dryRun=dry_run, zone=zone)
+    _note(f"Going to {plan['trainer']} for {names[0]}" + (" (dry run)" if dry_run else ""))
+    _engine["state"]["side_task"] = "spell training"
+    outcome = {"opened": False, "why": "the visit took too long", "results": []}
+    try:
+        outcome = await asyncio.wait_for(_visit(game, plan, level, record, dry_run), VISIT_SECONDS)
+    except asyncio.TimeoutError:
+        pass
+    except Exception as exc:  # a failed read mid-visit must not take the questing loop down
+        outcome["why"] = f"error: {exc!r}"[:200]
+    finally:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(game.close_trainer(), 15)
+        _engine["state"]["side_task"] = None
+    _settle(records, key, record, plan, level, dry_run, outcome)
+    return True
+
+
+def _settle(records, key, record, plan, level, dry_run, outcome):
+    failed = not outcome["opened"]
+    for result in outcome["results"]:
+        name, what = result["spell"], result["result"]
+        if what == "learned":
+            if name not in record["learned"]:
+                record["learned"].append(name)
+            record["settled"].pop(name, None)
+        elif what == "failed":
+            failed = True
+        else:
+            record["settled"][name] = {"level": level, "result": what, "dryRun": dry_run}
+    for name in outcome.get("known", []):
+        if name not in record["learned"]:
+            record["learned"].append(name)
+            record["settled"].pop(name, None)
+    _store_records(records)
+    if failed:
+        failure = _run["failures"].get(key)
+        count = failure["count"] + 1 if failure and failure["level"] == level else 1
+        _run["failures"][key] = {"level": level, "count": count, "at": _now()}
+    learned = [r["spell"] for r in outcome["results"] if r["result"] == "learned"]
+    would = [r["spell"] for r in outcome["results"] if r["result"] == "would train"]
+    why = outcome.get("why") or next((r.get("why") for r in outcome["results"] if r["result"] == "failed"), None)
+    if learned:
+        _note(f"Learned {', '.join(learned)} from {plan['trainer']}")
+    elif would:
+        _note(f"Dry run: would learn {', '.join(would)} from {plan['trainer']} (free)")
+    elif failed:
+        _note(f"Spell training did not finish: {why}")
+    else:
+        _note(f"Nothing to learn from {plan['trainer']} at level {level}")
+    _emit("spell_training_done", trainer=plan["trainer"], level=level, dryRun=dry_run, opened=outcome["opened"], why=why,
+          results=outcome["results"], learned=learned)
+
+
+# --- one visit --------------------------------------------------------------------------------
+
+async def _visit(game, plan, level, record, dry_run) -> dict:
+    outcome = {"opened": False, "why": None, "results": [], "known": []}
+    if not await game.go_to_zone(plan["zone"]):
+        outcome["why"] = "could not get to Ravenwood"
+        return outcome
+    opened, why = await _open_trainer(game, plan)
+    if not opened:
+        outcome["why"] = why
+        return outcome
+    outcome["opened"] = True
+    known = {name.casefold() for name in record["learned"]}
+    candidates = [spell for spell in plan["spells"] if spell["level"] <= level and spell["name"].casefold() not in known]
+    for spell in candidates:
+        if _engine["state"].get("stop"):
+            break
+        result = await _train_one(game, spell, level, dry_run)
+        outcome["results"].append(result)
+        if result["result"] in ("learned", "would train"):
+            # The game only enables a spell once the one before it is known.
+            outcome["known"] += _ancestors(plan, spell)
+        if result["result"] in ("failed", "would train"):
+            break  # after a surprise nothing more is clicked; a dry run stops where a real one would buy
+    return outcome
+
+
+def _ancestors(plan, spell) -> list:
+    by_name = {entry["name"]: entry for entry in plan["spells"]}
+    out, current = [], by_name.get(spell.get("requires"))
+    while current is not None and current["name"] not in out:
+        out.append(current["name"])
+        current = by_name.get(current.get("requires"))
+    return out
+
+
+async def _open_trainer(game, plan):
+    """Stand at the trainer, press X, and get through a greeting or a menu to the trainer window."""
+    why = "no interact prompt at the trainer"
+    for attempt in range(4):
+        near = await game.approach(plan, attempt)
+        _emit("spell_trainer_approach", attempt=attempt, trainer=plan["trainer"], **near)
+        if await game.trainer_window_open():
+            return True, None
+        if not near.get("prompt"):
+            continue
+        title = clean(near.get("title"))
+        if title and plan["trainer"].casefold() not in title.casefold():
+            why = f"the prompt there is for {title}"
+            continue
+        await game.interact()
+        quiet = 0
+        for _ in range(60):
+            await _sleep(0.3)
+            if await game.trainer_window_open():
+                return True, None
+            options = await game.npc_menu_options()
+            if options is not None:
+                index = spell_plan.training_option(options)
+                _emit("spell_trainer_menu", options=options, chosen=index)
+                if index is None:
+                    await game.close_npc_menu()
+                    return False, "the trainer's menu has no training entry"
+                await game.choose_npc_menu(index)
+                await _sleep(1.0)
+                quiet = 0
+            elif await game.dialogue_open():
+                await game.advance_dialogue()
+                quiet = 0
+            else:
+                quiet += 1
+                if quiet >= 12:
+                    break  # nothing came up, or the greeting is over: press X again
+        why = "the trainer window did not open"
+    return False, why
+
+
+async def _locate(game, spell) -> list:
+    """Rows of every page up to the one that lists the spell; the window is left on that page."""
+    await game.first_page()
+    seen = []
+    for _ in range(8):
+        rows = await game.read_rows()
+        seen += rows
+        if any(spell_plan.same(row.name, spell["name"]) for row in rows) or not await game.next_page():
+            break
+    return seen
+
+
+async def _train_one(game, spell, level, dry_run) -> dict:
+    name = spell["name"]
+    rows = await _locate(game, spell)
+    points = await game.training_points()
+    _emit("spell_trainer_rows", spell=name, trainingPoints=points, rows=[dataclasses.asdict(row) for row in rows])
+    if not rows:
+        return {"spell": name, "result": "failed", "why": "no rows could be read in the trainer window"}
+    row, why = spell_plan.choose_row(rows, spell, level, 0)
+    if row is None:
+        return {"spell": name, "result": why}
+    await game.select(row.slot)
+    preview, checked = await game.selection()
+    confirmed = spell_plan.selection_confirmed(name, preview, checked, row.slot)
+    _emit("spell_trainer_selection", spell=name, slot=row.slot, preview=clean(preview), checked=list(checked), confirmed=confirmed)
+    if dry_run:
+        _emit("spell_training_would_train", spell=name, level=row.level, cost=row.cost, trainingPoints=points, selectionConfirmed=confirmed)
+        return {"spell": name, "result": "would train", "cost": row.cost, "selectionConfirmed": confirmed}
+    if not confirmed:
+        return {"spell": name, "result": "failed", "why": f"the selected row could not be confirmed (preview shows {clean(preview)!r})"}
+    button = await game.train_button()
+    if button != "ready":
+        return {"spell": name, "result": "failed", "why": f"the Train button is {button}"}
+    spells_before = await game.spell_count()
+    await game.press_train()
+    box = None
+    for _ in range(20):
+        box = await game.confirmation()
+        if box:
+            break
+        await _sleep(0.25)
+    if box:
+        caption, buttons = box
+        yes = spell_plan.yes_button(buttons) if spell_plan.is_training_confirmation(caption) else None
+        _emit("spell_trainer_confirmation", spell=name, caption=clean(caption),
+              buttons=[[b[0], clean(b[1]), bool(b[2])] for b in buttons], pressing=yes)
+        if yes is None:
+            await game.decline_box()
+            return {"spell": name, "result": "failed", "why": f"unexpected box: {clean(caption)!r}"}
+        await game.press_box_button(yes)
+    spells_after = points_after = None
+    for _ in range(30):
+        await _sleep(0.5)
+        spells_after, points_after = await game.spell_count(), await game.training_points()
+        offered = spell_plan.choose_row(await game.read_rows(), spell, level, 0)[0] is not None
+        if spell_plan.learned_confirmed(spells_before, spells_after, points, points_after, row.cost, offered):
+            deck = _tell_deck(f"spell learned: {name}")
+            _emit("spell_learned", spell=name, cost=row.cost, trainingPoints=[points, points_after],
+                  spells=[spells_before, spells_after], deckRebuildRequested=deck)
+            await game.dismiss_notice()
+            return {"spell": name, "result": "learned", "cost": row.cost}
+    return {"spell": name, "result": "failed",
+            "why": f"could not confirm the spell was learned (spells {spells_before} to {spells_after}, training points {points} to {points_after})"}
+
+
+# --- the game ---------------------------------------------------------------------------------
+
+TRAINER_PATH = ["WorldView", "NPCTrainingGUI"]
+NPC_MENU = ["WorldView", "NPCServicesWin"]
+MESSAGE_BOX_PATHS = (["MessageBoxModalWindow"], ["WorldView", "MessageBoxModalWindow"])
+APPROACH_OFFSETS = ((0, 0), (110, 0), (-110, 0), (0, 110))
+
+
+async def _child(window, *names):
+    for name in names:
+        found = None
+        for child in await window.children():
+            if await child.name() == name:
+                found = child
+                break
+        if found is None:
+            return None
+        window = found
+    return window
+
+
+async def _named(window, *names):
+    """First window below `window` carrying one of the names."""
+    for name in names:
+        found = await window.get_windows_with_name(name)
+        if found:
+            return found[0]
+    return None
+
+
+async def _text(window) -> str:
+    if window is None:
+        return ""
+    with contextlib.suppress(Exception):
+        return await window.maybe_text()
+    return ""
+
+
+class Game:
+    """Everything spell training reads from or does to the client."""
+
+    def __init__(self, client):
+        self.client = client
+        self._menu_buttons = []
+        self._polls = 0
+        self._found_by_search = False
+
+    async def free(self) -> bool:
+        from src.utils import is_free
+        return await is_free(self.client)
+
+    async def zone(self):
+        return await self.client.zone_name()
+
+    async def level(self) -> int:
+        return await self.client.stats.reference_level()
+
+    async def school(self):
+        school_id = await self.client.stats.school_id()
+        return school_id, spell_plan.SCHOOL_IDS.get(school_id)
+
+    async def wizard_key(self) -> str:
+        with contextlib.suppress(Exception):
+            return str(await self.client.client_object.global_id_full())
+        return "wizard"
+
+    async def spell_count(self):
+        with contextlib.suppress(Exception):
+            behavior = await self.client.client_object.try_get_spellbook_behavior()
+            if behavior:
+                return len(await behavior.spell_id_list())
+        return None
+
+    async def go_to_zone(self, zone) -> bool:
+        here = await self.zone()
+        if here == zone:
+            return True
+        if here != DORM:
+            await _engine["go_to_dorm"](self.client, await self.client.stats.current_hitpoints())
+        if await self.zone() == DORM:
+            await _engine["leave_dorm"](self.client)
+        for _ in range(40):
+            if await self.zone() == zone and not await self.client.is_loading():
+                await _sleep(2)
+                return True
+            await _sleep(0.5)
+        return False
+
+    async def approach(self, plan, attempt) -> dict:
+        from wizwalker import XYZ
+        from src.paths import npc_range_path, popup_title_path
+        from src.utils import get_window_from_path, is_visible_by_path
+        position, placed = plan["position"], False
+        with contextlib.suppress(Exception):
+            entities = await self.client.get_base_entities_with_name(plan["object"])
+            if entities:
+                at = await entities[0].location()
+                position, placed = (at.x, at.y, at.z), True
+        dx, dy = APPROACH_OFFSETS[attempt % len(APPROACH_OFFSETS)]
+        await self.client.teleport(XYZ(position[0] + dx, position[1] + dy, position[2]))
+        await _sleep(1.5)
+        prompt = await is_visible_by_path(self.client, npc_range_path)
+        title = ""
+        if prompt:
+            title = await _text(await get_window_from_path(self.client.root_window, popup_title_path) or None)
+        return {"prompt": bool(prompt), "title": clean(title), "foundInZone": placed,
+                "position": [round(position[0] + dx, 1), round(position[1] + dy, 1), round(position[2], 1)]}
+
+    async def interact(self):
+        from wizwalker import Keycode
+        await self.client.send_key(Keycode.X, 0.1)
+
+    async def _trainer(self, deep=False):
+        from src.utils import get_window_from_path
+        root = self.client.root_window
+        window = await get_window_from_path(root, TRAINER_PATH) or await _child(root, "NPCTrainingGUI")
+        if not window and (deep or self._found_by_search):
+            # Walking the whole window tree is slow, so it is only done now and then until
+            # the window has turned up somewhere the two usual places do not cover.
+            window = await _named(root, "NPCTrainingGUI")
+            self._found_by_search = self._found_by_search or window is not None
+        if window and await window.is_visible():
+            return window
+        return None
+
+    async def trainer_window_open(self) -> bool:
+        self._polls += 1
+        return await self._trainer(deep=self._polls % 6 == 0) is not None
+
+    async def npc_menu_options(self):
+        from src.utils import get_window_from_path, is_visible_by_path
+        if not await is_visible_by_path(self.client, NPC_MENU):
+            return None
+        menu = await get_window_from_path(self.client.root_window, NPC_MENU)
+        self._menu_buttons = []
+        for button in await menu.get_windows_with_name("OptionButton"):
+            if await button.is_visible():
+                self._menu_buttons.append((button, clean(await _text(button))))
+        return [text for _button, text in self._menu_buttons]
+
+    async def choose_npc_menu(self, index):
+        await self.client.mouse_handler.click_window(self._menu_buttons[index][0])
+
+    async def close_npc_menu(self):
+        from src.paths import cancel_multiple_quest_menu_path
+        from src.utils import click_window_by_path, is_visible_by_path
+        if await is_visible_by_path(self.client, cancel_multiple_quest_menu_path):
+            await click_window_by_path(self.client, cancel_multiple_quest_menu_path, True)
+
+    async def dialogue_open(self) -> bool:
+        from src.paths import advance_dialog_path
+        from src.utils import is_visible_by_path
+        return await is_visible_by_path(self.client, advance_dialog_path)
+
+    async def advance_dialogue(self):
+        """The engine's dialogue loop does this when Dialogue is on; same rule when it is off."""
+        if _engine["flags"].get("dialogue"):
+            return
+        from wizwalker import Keycode
+        from src.paths import decline_quest_path
+        from src.utils import is_visible_by_path
+        if await is_visible_by_path(self.client, decline_quest_path) and not _engine["flags"].get("sideQuests"):
+            await self.client.send_key(Keycode.ESC)
+            await _sleep(0.1)
+            await self.client.send_key(Keycode.ESC)
+        else:
+            await self.client.send_key(Keycode.SPACEBAR)
+
+    async def _options(self, gui):
+        spell_list = await _child(gui, "TrainingSelection", "SpellList") or await _named(gui, "SpellList")
+        out = []
+        for option in await spell_list.children() if spell_list else []:
+            name = await option.name()
+            if name.startswith("Option_") and name[7:].isdigit() and await option.is_visible():
+                out.append((int(name[7:]), option))
+        return sorted(out, key=lambda pair: pair[0])
+
+    async def _page(self, gui):
+        shown = clean(await _text(await _named(gui, "PageNumber")))
+        parts = shown.split("/")
+        if len(parts) == 2 and parts[0].strip().isdigit() and parts[1].strip().isdigit():
+            return int(parts[0]), int(parts[1])
+        return 1, 1
+
+    async def read_rows(self) -> list:
+        gui = await self._trainer()
+        if gui is None:
+            return []
+        page = (await self._page(gui))[0]
+        rows = []
+        for slot, option in await self._options(gui):
+            shown = clean(await _text(await _named(option, "Name")))
+            if not shown:
+                continue
+            greyed = True  # a row whose state cannot be read is treated as not for sale
+            with contextlib.suppress(Exception):
+                greyed = bool(await option.is_control_grayed())
+            level_text = clean(await _text(await _named(option, "Level")))
+            cost_text = clean(await _text(await _named(option, "Cost")))
+            rows.append(Row(slot=slot, name=shown, level=spell_plan.parse_number(level_text), cost=spell_plan.parse_cost(cost_text),
+                            greyed=greyed, page=page, level_text=level_text, cost_text=cost_text))
+        return rows
+
+    async def _turn_page(self, button_name) -> bool:
+        gui = await self._trainer()
+        button = await _named(gui, button_name) if gui else None
+        if button is None or not await button.is_visible():
+            return False
+        await self.client.mouse_handler.click_window(button)
+        await _sleep(0.6)
+        return True
+
+    async def next_page(self) -> bool:
+        gui = await self._trainer()
+        if gui is None:
+            return False
+        current, total = await self._page(gui)
+        return current < total and await self._turn_page("PageDown")
+
+    async def first_page(self):
+        for _ in range(8):
+            gui = await self._trainer()
+            if gui is None or (await self._page(gui))[0] <= 1 or not await self._turn_page("PageUp"):
+                return
+
+    async def training_points(self):
+        gui = await self._trainer()
+        return spell_plan.parse_number(await _text(await _named(gui, "TrainingPoints"))) if gui else None
+
+    async def select(self, slot):
+        gui = await self._trainer()
+        for number, option in await self._options(gui) if gui else []:
+            if number == slot:
+                await self.client.mouse_handler.click_window(option)
+                await _sleep(0.8)
+                return
+
+    async def selection(self):
+        gui = await self._trainer()
+        if gui is None:
+            return "", []
+        preview = await _child(gui, "TrainingSelection", "SpellPreview", "LabelContainer", "Label")
+        checked = []
+        for number, option in await self._options(gui):
+            with contextlib.suppress(Exception):
+                if await option.maybe_checked():
+                    checked.append(number)
+        return await _text(preview), checked
+
+    async def _train_button(self):
+        gui = await self._trainer()
+        return await _named(gui, "TrainButton", "Train") if gui else None
+
+    async def train_button(self) -> str:
+        button = await self._train_button()
+        if button is None or not await button.is_visible():
+            return "missing"
+        with contextlib.suppress(Exception):
+            return "greyed out" if await button.is_control_grayed() else "ready"
+        return "not readable"
+
+    async def press_train(self):
+        await self.client.mouse_handler.click_window(await self._train_button())
+
+    async def _box(self):
+        from src.utils import get_window_from_path
+        for path in MESSAGE_BOX_PATHS:
+            box = await get_window_from_path(self.client.root_window, path)
+            if box and await box.is_visible():
+                return box
+        return None
+
+    async def confirmation(self):
+        box = await self._box()
+        if box is None:
+            return None
+        buttons = []
+        for name in ("leftButton", "centerButton", "rightButton"):
+            for button in await box.get_windows_with_name(name):
+                buttons.append((name, await _text(button), await button.is_visible()))
+        return await _text(await _named(box, "CaptionText")), buttons
+
+    async def press_box_button(self, name):
+        box = await self._box()
+        button = await _named(box, name) if box else None
+        if button is not None:
+            await self.client.mouse_handler.click_window(button)
+            await _sleep(0.5)
+
+    async def _press_labelled(self, labels) -> bool:
+        found = await self.confirmation()
+        for name, text, visible in found[1] if found else []:
+            if visible and clean(text).casefold() in labels:
+                await self.press_box_button(name)
+                return True
+        return False
+
+    async def decline_box(self):
+        await self._press_labelled(("no", "cancel"))
+
+    async def dismiss_notice(self):
+        """An OK-only box after training, if the game shows one."""
+        await _sleep(1.0)
+        found = await self.confirmation()
+        if found and [clean(text).casefold() for _name, text, visible in found[1] if visible] == ["ok"]:
+            await self._press_labelled(("ok",))
+
+    async def close_trainer(self) -> bool:
+        for attempt in range(3):
+            gui = await self._trainer(deep=attempt == 0)
+            if gui is None:
+                break
+            exit_button = await _child(gui, "TrainingSelection", "ExitButton") or await _named(gui, "ExitButton", "Exit")
+            if exit_button is not None:
+                await self.client.mouse_handler.click_window(exit_button)
+            await _sleep(0.8)
+        if await self._trainer() is not None:
+            from wizwalker import Keycode
+            await self.client.send_key(Keycode.ESC)
+            await _sleep(0.8)
+        with contextlib.suppress(Exception):
+            await self.close_npc_menu()
+        return await self._trainer() is None
