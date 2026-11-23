@@ -7,10 +7,22 @@ unmodified Quester, SprintyCombat and combat config from the pinned source.
 
 usage: engine.py --events out.jsonl --stop stopfile [--questing] [--combat] [--dialogue]
                  [--no-side-quests] [--until-objective-changes] [--max-minutes N]
+                 [--control control.json] [--status status.json]
+
+--questing/--combat/--dialogue are the starting toggle values. While the engine
+runs, the control file can change them: {"questing": true, "combat": true,
+"dialogue": false, "sideQuests": true}. The status file is rewritten about twice
+a second for a front end to display. --max-minutes 0 means no time limit.
 
 Differences from Deimos on Windows, all intentional for this user:
-- one client only, no speedhack, no potion buying;
+- one client only, no speedhack;
 - questing stops instead of using a Spiral door or leaving Wizard City.
+Potions follow the Deimos defaults (use them, and buy refills in the Commons with
+in-game gold) unless --no-potions is given or the control file turns them off.
+- health guard (not in Deimos, on unless --no-health-guard): below 70% health the
+  wizard stops questing, collects health wisps, and rests where health regenerates
+  (using the game's own dorm teleport if nothing else helps) until back at 95%.
+  Deimos alone walks a low-level wizard without potions straight back into the fight.
 """
 import argparse
 import asyncio
@@ -34,7 +46,10 @@ import src.questing as questing_module  # noqa: E402
 from src.config_combat import StrCombatConfigProvider, default_config  # noqa: E402
 from src.paths import advance_dialog_path, decline_quest_path, quest_name_path  # noqa: E402
 from src.questing import Quester  # noqa: E402
-from src.utils import get_window_from_path, is_visible_by_path, override_wiz_install_using_handle  # noqa: E402
+from src.sprinty_client import SprintyClient  # noqa: E402
+from src.utils import (  # noqa: E402
+    click_window_by_path, get_window_from_path, is_free, is_visible_by_path, override_wiz_install_using_handle,
+)
 
 WORLD = "WizardCity/"
 
@@ -45,12 +60,18 @@ parser.add_argument("--questing", action="store_true")
 parser.add_argument("--combat", action="store_true")
 parser.add_argument("--dialogue", action="store_true")
 parser.add_argument("--no-side-quests", action="store_true")
+parser.add_argument("--no-potions", action="store_true")
+parser.add_argument("--no-health-guard", action="store_true")
 parser.add_argument("--until-objective-changes", action="store_true")
 parser.add_argument("--max-minutes", type=float, default=30)
+parser.add_argument("--control")
+parser.add_argument("--status")
 args = parser.parse_args()
 
 EVENTS = open(args.events, "a", encoding="utf-8")
-state = {"stop": None}
+state = {"stop": None, "phase": "starting"}
+flags = {"questing": args.questing, "combat": args.combat, "dialogue": args.dialogue, "sideQuests": not args.no_side_quests,
+         "potions": not args.no_potions, "healthGuard": not args.no_health_guard}
 
 
 def emit(kind, **data):
@@ -61,6 +82,119 @@ def emit(kind, **data):
     print(kind, {k: v for k, v in data.items() if k not in ("kind", "t")}, flush=True)
 
 
+def write_status(**fields):
+    if not args.status:
+        return
+    body = {"phase": state["phase"], "stopReason": state["stop"], "updated": time.time(), "pid": os.getpid(),
+            "recovering": recovery["active"]}
+    body.update(flags)
+    body.update(fields)
+    tmp = args.status + ".tmp"
+    with contextlib.suppress(OSError):
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(body, f)
+        os.replace(tmp, args.status)
+
+
+def read_control(client):
+    """Apply toggle changes written by the front end."""
+    if not args.control:
+        return
+    try:
+        stamp = os.path.getmtime(args.control)
+    except OSError:
+        return
+    if stamp == state.get("control_stamp"):
+        return
+    state["control_stamp"] = stamp
+    try:
+        with open(args.control, encoding="utf-8") as f:
+            wanted = json.load(f)
+    except (OSError, ValueError):
+        state["control_stamp"] = None  # half-written; read it again next time
+        return
+    changed = {k: bool(wanted[k]) for k in flags if k in wanted and bool(wanted[k]) != flags[k]}
+    if changed:
+        flags.update(changed)
+        client.questing_status = flags["questing"]
+        client.combat_status = flags["combat"]
+        client.use_potions = client.buy_potions = flags["potions"]
+        emit("flags", **flags)
+
+
+# Deimos calls a potion "needed" below 55%. A low-level wizard that walked into the
+# Rattlebones fight at 66% beat the boss and then lost to his minion, so the guard
+# starts earlier and fills nearly all the way.
+RECOVER_BELOW = 0.70
+RECOVER_UNTIL = 0.95
+DORM_BUTTON = ["WorldView", "windowHUD", "compassAndTeleporterButtons", "GotoDormButton"]
+recovery = {"active": False, "last_hp": 0, "last_gain": 0.0, "dorm_tried": 0.0}
+
+
+async def health_guard(client) -> bool:
+    """True while questing should hold so the wizard can get health back."""
+    if not flags["healthGuard"]:
+        recovery["active"] = False
+        return False
+    health = await client.stats.current_hitpoints()
+    maximum = await client.stats.max_hitpoints()
+    if maximum <= 0:
+        return False
+    now = time.time()
+    if not recovery["active"]:
+        if health / maximum >= RECOVER_BELOW:
+            return False
+        recovery.update(active=True, last_hp=health, last_gain=now)
+        emit("health_recovery_start", health=health, max=maximum, zone=await client.zone_name())
+    if health / maximum >= RECOVER_UNTIL:
+        recovery["active"] = False
+        emit("health_recovery_done", health=health, max=maximum)
+        return False
+    if not await is_free(client):
+        return True
+    if health > recovery["last_hp"]:
+        recovery.update(last_hp=health, last_gain=now)  # regenerating here, or a wisp landed
+        return True
+    recovery["last_hp"] = health
+    if now - recovery["last_gain"] < 6:
+        return True
+    sprinter = SprintyClient(client)
+    wisps = await sprinter.find_safe_entities_from(await sprinter.get_health_wisps())
+    if wisps:
+        emit("health_wisps", count=len(wisps), health=health)
+        for wisp in wisps[:8]:
+            if not await is_free(client):
+                break
+            await client.teleport(await wisp.location())
+            await asyncio.sleep(0.4)
+        recovery["last_gain"] = now - 3  # give the wisps a moment before trying anything else
+        return True
+    if now - recovery["last_gain"] > 20 and now - recovery["dorm_tried"] > 180:
+        # Nothing heals here. The dorm is a Wizard City zone where health comes back.
+        recovery["dorm_tried"] = now
+        emit("health_go_to_dorm", health=health, zone=await client.zone_name())
+        zone = await client.zone_name()
+        await click_window_by_path(client, DORM_BUTTON, True)
+        for _ in range(40):
+            await asyncio.sleep(0.5)
+            if await client.zone_name() not in (zone, None) and not await client.is_loading():
+                break
+        recovery["last_gain"] = time.time()
+    return True
+
+
+_auto_quest_solo = Quester.auto_quest_solo
+
+
+async def guarded_auto_quest_solo(self, *args_, **kwargs):
+    if await health_guard(self.client):
+        return
+    return await _auto_quest_solo(self, *args_, **kwargs)
+
+
+Quester.auto_quest_solo = guarded_auto_quest_solo
+
+
 def request_stop(reason):
     if state["stop"] is None:
         state["stop"] = reason
@@ -69,8 +203,8 @@ def request_stop(reason):
 
 async def init_client_attrs(client):
     """Deimos._init_client_attrs for a solo client."""
-    client.combat_status = args.combat
-    client.questing_status = args.questing
+    client.combat_status = flags["combat"]
+    client.questing_status = flags["questing"]
     client.sigil_status = False
     client.auto_pet_status = False
     client.feeding_pet_status = False
@@ -92,8 +226,8 @@ async def init_client_attrs(client):
     client.automatic_team_based_combat = False
     client.latest_drops = ""
     client.combat_config = default_config
-    client.use_potions = False
-    client.buy_potions = False
+    client.use_potions = flags["potions"]
+    client.buy_potions = flags["potions"]
     client.client_to_follow = None
     client.in_combat = False
 
@@ -107,7 +241,7 @@ async def in_combat_loop(client):
 async def combat_loop(client):
     while True:
         await asyncio.sleep(1)
-        while not await client.in_battle():
+        while not (flags["combat"] and await client.in_battle()):
             await asyncio.sleep(1)
         if await client.in_battle():
             logger.debug(f"Client {client.title} in combat, handling combat.")
@@ -117,10 +251,10 @@ async def combat_loop(client):
             emit("combat_end", health=await client.stats.current_hitpoints())
 
 
-async def dialogue_loop(client, side_quest_status):
+async def dialogue_loop(client):
     while True:
-        if await is_visible_by_path(client, advance_dialog_path):
-            if await is_visible_by_path(client, decline_quest_path) and not side_quest_status:
+        if flags["dialogue"] and await is_visible_by_path(client, advance_dialog_path):
+            if await is_visible_by_path(client, decline_quest_path) and not flags["sideQuests"]:
                 await client.send_key(key=Keycode.ESC)
                 await asyncio.sleep(0.1)
                 await client.send_key(key=Keycode.ESC)
@@ -150,11 +284,15 @@ async def read_objective(client):
 async def watchdog(client):
     last = {}
     first_objective = None
-    deadline = time.time() + args.max_minutes * 60
+    deadline = time.time() + args.max_minutes * 60 if args.max_minutes > 0 else float("inf")
     while state["stop"] is None:
         if os.path.exists(args.stop):
             request_stop("stop file")
             break
+        read_control(client)
+        released = mac_adapter.release_stuck_modifiers(client.is_foreground)
+        if released:
+            emit("released_stuck_modifiers", keys=[hex(k) for k in released])
         if time.time() > deadline:
             request_stop("time limit")
             break
@@ -168,12 +306,17 @@ async def watchdog(client):
         except Exception as exc:
             now = {"read_error": repr(exc)[:120]}
         if now.get("zone") and not now["zone"].startswith(WORLD):
-            client.questing_status = False
+            flags["questing"] = client.questing_status = False
             request_stop(f"left Wizard City: {now['zone']}")
+        if "read_error" not in now:
+            with contextlib.suppress(Exception):
+                write_status(zone=now["zone"], objective=now["objective"], battle=now["battle"], health=now["health"],
+                             maxHealth=await client.stats.max_hitpoints(), mana=await client.stats.current_mana(),
+                             level=await client.stats.reference_level())
         if now.get("objective"):
             first_objective = first_objective or now["objective"]
             if args.until_objective_changes and now["objective"] != first_objective and now["objective"].split("(")[0] != first_objective.split("(")[0]:
-                client.questing_status = False
+                flags["questing"] = client.questing_status = False
                 emit("objective_changed", before=first_objective, after=now["objective"])
                 request_stop("objective changed")
         changed = {k: v for k, v in now.items() if last.get(k) != v}
@@ -185,32 +328,57 @@ async def watchdog(client):
 
 async def refuse_other_world(*_args, **_kwargs):
     """Stand-in for Spiral door navigation: this user stays in Wizard City."""
+    flags["questing"] = False
     for client in state.get("clients", []):
         client.questing_status = False
     request_stop("next objective needs the Spiral door; stopping inside Wizard City")
     return True
 
 
+def single_instance():
+    """Two engines would both try to patch the same client. Returns a handle to keep, or None."""
+    import ctypes
+    handle = ctypes.windll.kernel32.CreateMutexW(None, False, "WizardModeMacEngine")
+    if not handle or ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        return None
+    return handle
+
+
 async def main():
     questing_module.spiral_door_with_quest = refuse_other_world
     Quester.new_world_doors = refuse_other_world
+    state["mutex"] = single_instance()
+    if state["mutex"] is None:
+        state["stop"] = "another engine is already attached to the game"
+        emit("engine_error", error=state["stop"])
+        state["phase"] = "stopped"
+        write_status()
+        return
+    state["phase"] = "waiting for the game"
+    while not utils.get_all_wizard_handles():
+        write_status()
+        if os.path.exists(args.stop):
+            state["stop"] = "stop file"
+            write_status()
+            return
+        await asyncio.sleep(1)
     override_wiz_install_using_handle()
     client = Client(utils.get_all_wizard_handles()[0])
     state["clients"] = [client]
     tasks = []
     try:
+        state["phase"] = "attaching"
+        write_status()
         await client.activate_hooks(wait_for_ready=True, timeout=20)
         await init_client_attrs(client)
+        state["phase"] = "running"
         emit("engine_start", zone=await client.zone_name(), objective=await read_objective(client), level=client.character_level,
              health=await client.stats.current_hitpoints(), mana=await client.stats.current_mana(), foreground=client.is_foreground,
-             questing=args.questing, combat=args.combat, dialogue=args.dialogue)
+             **flags)
         tasks.append(asyncio.create_task(in_combat_loop(client)))
-        if args.combat:
-            tasks.append(asyncio.create_task(combat_loop(client)))
-        if args.dialogue:
-            tasks.append(asyncio.create_task(dialogue_loop(client, not args.no_side_quests)))
-        if args.questing:
-            tasks.append(asyncio.create_task(questing_loop(client)))
+        tasks.append(asyncio.create_task(combat_loop(client)))
+        tasks.append(asyncio.create_task(dialogue_loop(client)))
+        tasks.append(asyncio.create_task(questing_loop(client)))
         guard = asyncio.create_task(watchdog(client))
         while not guard.done():
             for task in tasks:
@@ -222,17 +390,25 @@ async def main():
         await guard
         # Never leave the wizard mid-duel with nobody choosing cards, or with a
         # dialogue box half read. The combat and dialogue loops are still running here.
-        if args.combat:
+        state["phase"] = "stopping"
+        write_status()
+        client.questing_status = False
+        if flags["combat"]:
             waited = time.time()
             while await client.in_battle() and time.time() - waited < 600:
                 await asyncio.sleep(1)
-        if args.dialogue:
+        if flags["dialogue"]:
             waited = quiet = time.time()
             while time.time() - quiet < 3 and time.time() - waited < 90:
                 if await is_visible_by_path(client, advance_dialog_path):
                     quiet = time.time()
                 await asyncio.sleep(0.2)
             emit("dialogue_settled", seconds=round(time.time() - waited, 1))
+    except Exception as exc:
+        # Most often: the wizard is not in the world yet, or the game closed.
+        emit("engine_error", error=repr(exc)[:300], trace=traceback.format_exc()[-1800:])
+        if state["stop"] is None:
+            state["stop"] = f"engine error: {type(exc).__name__}"
     finally:
         for task in tasks:
             task.cancel()
@@ -243,6 +419,8 @@ async def main():
                  health=await client.stats.current_hitpoints())
         await client.close()
         emit("closed", game_running=client.is_running())
+        state["phase"] = "stopped"
+        write_status()
 
 
 logger.remove()

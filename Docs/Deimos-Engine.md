@@ -9,11 +9,12 @@
 | Piece | What it is |
 | --- | --- |
 | `Tools/DeimosRuntime/build.py` | Unpacks the Windows CPython 3.13 runtime and third-party packages from the upstream `Deimos.exe` release bundle into `.build/deimos-runtime`, and builds a 3 KB launcher. Nothing is downloaded. Deimos, wizwalker and wizsprinter bytecode from the bundle is deleted so only the pinned source text runs. |
-| `.build/deimos-src` | `git archive` of the pinned commit `99194d7` (`libs/wizwalker`, `libs/wizsprinter`, `src`, `locale`). |
+| `Tools/DeimosRuntime/prepare.sh` | Runs `build.py` on the pinned release and `git archive`s the pinned commit `99194d7` (`libs/wizwalker`, `libs/wizsprinter`, `src`, `locale`) into `.build/deimos-src`. |
 | `Tools/DeimosRuntime/run-engine.sh` | Runs a script with that interpreter in the game's own bottle (`wine --bottle wizard101`). No CrossOver install is used. |
 | `Engine/bootstrap.py` | Puts the pinned sources first on the import path. |
 | `Engine/mac_adapter.py` | Every behavioural difference from upstream, applied at import time. |
-| `Engine/engine.py` | Headless single-wizard Deimos: the combat, dialogue and questing loop bodies from `Deimos.py`, plus a watchdog. |
+| `Engine/engine.py` | Headless single-wizard Deimos: the combat, dialogue and questing loop bodies from `Deimos.py`, plus a watchdog, live toggles and a status file. |
+| `Sources/WizardModeCore/DeimosEngine.swift`, `Sources/WizardModeMac/EnginePanel.swift` | The app side: starts and stops the engine and shows the toggles and status. |
 | `Engine/park.py` | Finishes any duel and teleports to the current quest marker. Use it before leaving the wizard idle. |
 | `Engine/probe_*.py`, `Engine/console.py` | Live checks and a developer console used during bring-up. |
 | `Tools/Evidence/monitor.swift` | Records the frontmost app, pointer position and the game's duel log lines during a trial. |
@@ -25,18 +26,35 @@
 3. **Mouse-leave flag** pattern widened: the current client build uses different registers at that site.
 4. **Writes are split at page borders.** A cross-process write spanning two pages was refused although each page was writable.
 5. **CombatParticipant layout** (current client build, not Mac-specific): fields from `player_health` on moved eight bytes. Detected at runtime from `max_hand_size`.
-6. **Engine policy for this user:** one client, no speedhack, no potion buying, and questing stops instead of using a Spiral door or leaving Wizard City.
-7. **Collision teleport** falls back to upstream's navmap teleport because numpy and shapely are not in the release bundle.
+6. **Stuck modifier keys.** If the Mac user leaves the game while holding Option, Command, Control or Shift, the runtime never sees the key come up and the game ignores every key the engine sends (mouse still works). The engine releases a modifier that has looked held for two seconds with the game in the background.
+7. **Engine policy for this user:** one client, no speedhack, and questing stops instead of using a Spiral door or leaving Wizard City.
+8. **Health guard (not in Deimos).** Below 70% health the wizard stops questing, collects safe health wisps, and rests where health regenerates until 95%. If nothing heals where it stands, it uses the game's own dorm teleport button. Deimos alone sends a low-level wizard with no potions straight back into the fight. Toggle: "Recover health before fights".
+9. **Collision teleport** falls back to upstream's navmap teleport: the release bundle has no numpy, shapely or `xml.etree`.
 
-## Run
+Potions follow the Deimos defaults (use, and buy refills in the Commons from level 6).
+
+## Controlling it
+
+The app window has live toggles for **Questing**, **Combat** and **Dialogue**, plus "Accept side quests", "Use and buy potions" and "Recover health before fights". Start attaches the engine; Stop lets it finish the current duel or dialogue, restores every hook and detaches. The same controller works from a terminal:
 
 ```sh
-python3 Tools/DeimosRuntime/build.py
-mkdir -p .build/deimos-src && git -C ../../work/Deimos-Wizard101 archive 99194d7d053b011f2db36bcc2d2bf6635acb7d7e libs/wizwalker/wizwalker libs/wizsprinter/wizwalker src locale | tar -x -C .build/deimos-src
-Tools/DeimosRuntime/run-engine.sh Engine/engine.py --events "$PWD/.build/evidence/run.jsonl" --stop "$PWD/.build/evidence/stop" --questing --combat --dialogue --max-minutes 25
+WizardModeMac --engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off]
+WizardModeMac --engine-set questing=off
+WizardModeMac --engine-status
+WizardModeMac --engine-stop
 ```
 
-Create the stop file to end a run. The engine restores every hook on exit and waits for a duel to finish first. Only one engine script can be attached at a time. Output must go through a pipe (the launcher script does this): the bundled interpreter refuses a regular file as stdout.
+The app and the engine talk through three files in `~/Library/Application Support/WizardModeMac/run`: `control.json` (toggles, read by the engine twice a second), `status.json` (written by the engine) and `stop`. `events.jsonl` and `engine.log` in the same folder record each run. A second engine refuses to attach while one is running.
+
+## Build and run
+
+```sh
+Tools/DeimosRuntime/prepare.sh      # once: unpack the runtime and the pinned sources into .build
+./scripts/build-app.sh              # app with the engine inside: .build/WizardModeMac.app
+open .build/WizardModeMac.app
+```
+
+Never run `prepare.sh` or `build.py` while an engine is attached: they replace the interpreter it is running on. Output of the Windows interpreter must go through a pipe (the launcher script does this); it refuses a regular file as stdout.
 
 ## Live evidence, November 22, 2026 (local time)
 
@@ -89,10 +107,16 @@ Engine run 18:50:34 to 18:50:39, started from the parked position with the same 
 
 That run stopped itself on the objective change while a dialogue box was still open. A 6-second dialogue-only run at 18:50:54 finished it, and the tracked objective became "Talk to Lady Oriel in Unicorn Way". The engine now waits for dialogue to settle before it detaches. Monitor: Claude frontmost in all 165 samples.
 
+### Longer run, 18:53 to 18:59
+
+One engine run went through "Talk to Lady Oriel" (into the hedge maze and back), "Open Bone Cage", "Defeat Dark Fairy and Collect Fairy Dust (0 of 2)" to done, "Go To Lady Oriel", "Talk To Ceren Nightchant", "Search For Rattlebones" (into the tower) and "Defeat Rattlebones". Wizard entered the boss fight at 330 of 503 health, defeated Rattlebones at 18:59:02 and was then defeated by the remaining minion at 18:59:41. That loss is what the health guard is for.
+
 ### What went wrong on the way
 
 - The first automatic duel (18:27) was lost: combat-participant reads failed on the current client build, no card was chosen for five rounds, and the wizard was defeated and returned to the Commons. Difference 5 above fixes this.
 - A wizard left standing among mobs with no engine attached gets pulled into duels. Run `Engine/park.py` before stopping work.
 - Other players often share a Unicorn Way duel circle and can land the kill first.
+- After the Rattlebones loss the wizard would not move and long teleports did not stick. The cause was an Option key stuck down inside the runtime (difference 6), found by reading the runtime's key state.
+- Shell scripts that an engine is running from must not be edited in place; the launchers now read themselves fully before running anything.
 
 Raw evidence (`.build/evidence/*.jsonl`) stays on the Mac.

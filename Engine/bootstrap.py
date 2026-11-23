@@ -9,6 +9,9 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.environ.get("DEIMOS_SRC") or os.path.join(os.path.dirname(HERE), ".build", "deimos-src")
+if SRC.startswith("/"):
+    # The front end passes a Mac path; inside the runtime the Mac filesystem is drive Z.
+    SRC = "Z:" + SRC.replace("/", "\\")
 
 for path in (HERE, SRC, os.path.join(SRC, "libs", "wizwalker")):
     if path not in sys.path:

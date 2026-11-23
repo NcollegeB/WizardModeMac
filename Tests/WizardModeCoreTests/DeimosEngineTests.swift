@@ -1,0 +1,96 @@
+import XCTest
+@testable import WizardModeCore
+
+final class DeimosEngineTests: XCTestCase {
+    private func temporaryDirectory() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("engine tests " + UUID().uuidString)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
+    }
+
+    private func install(_ layout: EngineLayout) throws {
+        let files = FileManager.default
+        for file in [layout.runner, layout.script, layout.runtime.appendingPathComponent("pyrun.exe"),
+                     layout.source.appendingPathComponent("libs/wizwalker/wizwalker/__init__.py")] {
+            try files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            files.createFile(atPath: file.path, contents: Data())
+        }
+    }
+
+    func testLaunchArgumentsCarryTheStartingToggles() {
+        XCTAssertEqual(EngineFlags().launchArguments, ["--questing", "--combat", "--dialogue"])
+        XCTAssertEqual(EngineFlags(questing: false, combat: true, dialogue: false, sideQuests: false, potions: false, healthGuard: false).launchArguments,
+                       ["--combat", "--no-side-quests", "--no-potions", "--no-health-guard"])
+    }
+
+    func testControlFileUsesTheKeysTheEngineReads() throws {
+        let root = try temporaryDirectory()
+        let engine = DeimosEngine(layout: .checkout(root), runDirectory: root.appendingPathComponent("run"))
+        try engine.setFlags(EngineFlags(questing: true, combat: false, dialogue: true, sideQuests: false))
+        let object = try JSONSerialization.jsonObject(with: Data(contentsOf: engine.controlFile)) as? [String: Bool]
+        XCTAssertEqual(object, ["questing": true, "combat": false, "dialogue": true, "sideQuests": false, "potions": true, "healthGuard": true])
+        let older = try JSONDecoder().decode(EngineFlags.self, from: Data(#"{"questing": false, "combat": true, "dialogue": true, "sideQuests": true}"#.utf8))
+        XCTAssertEqual(older, EngineFlags(questing: false), "settings saved before the potion toggle existed still load")
+    }
+
+    func testStatusWrittenByTheEngineDecodes() throws {
+        let text = #"{"phase": "running", "stopReason": null, "updated": 1795400000.5, "pid": 812, "questing": true, "combat": true, "dialogue": true, "sideQuests": true, "zone": "WizardCity/WC_Streets/Interiors/WC_Unicorn_HedgeMaze", "objective": "Open Bone Cage in Unicorn Way <Yoffset;-8><image;GUI/QuestButtons/Art_HD_WC_BoneCage.dds;32;32;FFFFFFFF>", "battle": false, "health": 386, "maxHealth": 503, "mana": 19, "level": 3}"#
+        let status = try JSONDecoder().decode(EngineStatus.self, from: Data(text.utf8))
+        XCTAssertEqual(status.displayZone, "Wizard City · Unicorn Hedge Maze")
+        XCTAssertEqual(status.displayObjective, "Open Bone Cage in Unicorn Way")
+        XCTAssertEqual(status.health, 386)
+        XCTAssertTrue(status.isLive(now: Date(timeIntervalSince1970: 1795400003)))
+        XCTAssertFalse(status.isLive(now: Date(timeIntervalSince1970: 1795400030)), "a stale file is not a running engine")
+    }
+
+    func testStatusBeforeAttachHasNoGameFields() throws {
+        let status = try JSONDecoder().decode(EngineStatus.self, from: Data(#"{"phase": "waiting for the game", "stopReason": null, "updated": 10, "questing": true, "combat": true, "dialogue": true, "sideQuests": true}"#.utf8))
+        XCTAssertNil(status.displayZone); XCTAssertNil(status.displayObjective)
+        var stopped = status; stopped.phase = "stopped"
+        XCTAssertFalse(stopped.isLive(now: Date(timeIntervalSince1970: 10)))
+    }
+
+    func testLocatePrefersOverrideThenBundleThenCheckout() throws {
+        let root = try temporaryDirectory()
+        let checkout = root.appendingPathComponent("checkout"), resources = root.appendingPathComponent("App.app/Contents/Resources")
+        let executable = checkout.appendingPathComponent(".build/arm64-apple-macosx/debug/WizardModeMac")
+        XCTAssertNil(EngineLayout.locate(resources: resources, executable: executable, environment: [:]))
+        try install(.checkout(checkout))
+        XCTAssertEqual(EngineLayout.locate(resources: resources, executable: executable, environment: [:]), .checkout(checkout))
+        try install(.bundled(resources.appendingPathComponent("DeimosEngine")))
+        XCTAssertEqual(EngineLayout.locate(resources: resources, executable: executable, environment: [:]),
+                       .bundled(resources.appendingPathComponent("DeimosEngine")))
+        let other = root.appendingPathComponent("other"); try install(.checkout(other))
+        XCTAssertEqual(EngineLayout.locate(resources: resources, executable: executable, environment: ["WIZARDMODE_ENGINE_ROOT": other.path]),
+                       .checkout(other))
+    }
+
+    func testProcessArgumentsAndEnvironment() throws {
+        let root = try temporaryDirectory()
+        let layout = EngineLayout.bundled(root.appendingPathComponent("DeimosEngine"))
+        let engine = DeimosEngine(layout: layout, runDirectory: root.appendingPathComponent("run"),
+                                  gameApp: URL(fileURLWithPath: "/Applications/Wizard101.app"))
+        let arguments = engine.arguments(flags: EngineFlags(questing: true, combat: true, dialogue: false, sideQuests: true))
+        XCTAssertEqual(Array(arguments.prefix(2)), [layout.runner.path, layout.script.path])
+        XCTAssertEqual(arguments.suffix(4), ["--max-minutes", "0", "--questing", "--combat"])
+        for (flag, file) in [("--events", engine.eventsFile), ("--stop", engine.stopFile), ("--control", engine.controlFile), ("--status", engine.statusFile)] {
+            let index = try XCTUnwrap(arguments.firstIndex(of: flag))
+            XCTAssertEqual(arguments[index + 1], file.path)
+        }
+        let environment = engine.environment(base: ["PATH": "/usr/bin"])
+        XCTAssertEqual(environment["DEIMOS_RUNTIME"], layout.runtime.path)
+        XCTAssertEqual(environment["DEIMOS_SRC"], layout.source.path)
+        XCTAssertEqual(environment["WIZARD101_APP"], "/Applications/Wizard101.app")
+        XCTAssertEqual(environment["PATH"], "/usr/bin")
+    }
+
+    func testStartRefusesWithoutEngineFilesAndStopOnlyWritesAFile() throws {
+        let root = try temporaryDirectory()
+        let engine = DeimosEngine(layout: .checkout(root), runDirectory: root.appendingPathComponent("run"))
+        XCTAssertThrowsError(try engine.start(flags: EngineFlags())) { XCTAssertEqual($0 as? EngineError, .notInstalled) }
+        XCTAssertFalse(engine.isRunning)
+        engine.requestStop()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: engine.stopFile.path))
+    }
+}

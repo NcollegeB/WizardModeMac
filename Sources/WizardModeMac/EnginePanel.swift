@@ -1,0 +1,112 @@
+import SwiftUI
+import WizardModeCore
+
+/// Front end for the Deimos engine: three live toggles and a status readout.
+@MainActor
+final class EngineSession: ObservableObject {
+    @Published var flags: EngineFlags { didSet { if flags != oldValue { flagsChanged() } } }
+    @Published private(set) var status: EngineStatus?
+    @Published private(set) var running = false
+    @Published private(set) var message = ""
+    private let engine: DeimosEngine?
+    private var stopping = false
+    private static let defaultsKey = "engineFlags"
+
+    init() {
+        if let data = UserDefaults.standard.data(forKey: Self.defaultsKey),
+           let saved = try? JSONDecoder().decode(EngineFlags.self, from: data) { flags = saved }
+        else { flags = EngineFlags() }
+        engine = EngineLayout.locate().map { DeimosEngine(layout: $0) }
+        if engine == nil { message = EngineError.notInstalled.localizedDescription }
+    }
+
+    var canStart: Bool { engine != nil && !running }
+
+    func start() {
+        guard let engine else { return }
+        do {
+            try engine.start(flags: flags)
+            stopping = false; running = true; message = "Starting the engine…"
+        } catch { message = error.localizedDescription }
+    }
+
+    func stop() {
+        guard let engine, running else { return }
+        engine.requestStop()
+        stopping = true
+        message = status?.battle == true ? "Finishing the current duel, then detaching…" : "Detaching from the game…"
+    }
+
+    func poll() async {
+        while !Task.isCancelled {
+            refresh()
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+    }
+
+    private func refresh() {
+        guard let engine else { return }
+        let latest = engine.status()
+        let alive = engine.isRunning
+        if alive { status = latest }
+        if alive, !running { running = true }  // an engine started earlier is still attached
+        if !alive, running {
+            running = false; stopping = false
+            message = latest?.stopReason.map { "Stopped: \($0)" } ?? "Stopped"
+        }
+        guard alive, !stopping, let latest else { return }
+        switch latest.phase {
+        case "waiting for the game": message = "Waiting for Wizard101. Open the game and enter the world."
+        case "attaching": message = "Attaching to the game…"
+        case "running":
+            message = latest.battle == true ? "In a duel"
+                : latest.recovering == true ? "Recovering health before the next fight" : "Running in the background"
+        case "stopping": message = "Detaching from the game…"
+        default: break
+        }
+    }
+
+    private func flagsChanged() {
+        if let data = try? JSONEncoder().encode(flags) { UserDefaults.standard.set(data, forKey: Self.defaultsKey) }
+        guard running, let engine else { return }
+        do { try engine.setFlags(flags) } catch { message = error.localizedDescription }
+    }
+}
+
+struct EnginePanel: View {
+    @ObservedObject var session: EngineSession
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("WizardModeMac", systemImage: "wand.and.stars").font(.title2.bold())
+            VStack(alignment: .leading, spacing: 4) {
+                Text(session.status?.displayZone ?? "Not attached").font(.callout.monospaced())
+                if let objective = session.status?.displayObjective {
+                    Text(objective).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                }
+                if let health = session.status?.health, let maximum = session.status?.maxHealth {
+                    Text("Health \(health)/\(maximum)" + (session.status?.mana.map { " · Mana \($0)" } ?? "")
+                         + (session.status?.level.map { " · Level \($0)" } ?? ""))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Divider()
+            Toggle("Questing", isOn: $session.flags.questing)
+            Toggle("Combat", isOn: $session.flags.combat)
+            Toggle("Dialogue", isOn: $session.flags.dialogue)
+            Toggle("Accept side quests", isOn: $session.flags.sideQuests).disabled(!session.flags.dialogue).padding(.leading, 20)
+            Toggle("Use and buy potions", isOn: $session.flags.potions)
+            Toggle("Recover health before fights", isOn: $session.flags.healthGuard)
+            Divider()
+            Text(session.message).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            HStack {
+                Spacer()
+                if session.running { Button("Stop") { session.stop() }.keyboardShortcut(.cancelAction) }
+                else { Button("Start") { session.start() }.keyboardShortcut(.defaultAction).disabled(!session.canStart) }
+            }
+            Text("Runs Deimos in the background on the official game. Toggles apply immediately. Stays in Wizard City, one wizard, no speed changes. It hooks the game client, which can get an account banned.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(22).frame(width: 380)
+        .task { await session.poll() }
+    }
+}

@@ -1,5 +1,4 @@
 import AppKit
-import ApplicationServices
 import SwiftUI
 import WizardModeCore
 
@@ -35,58 +34,83 @@ struct WizardModeMain {
             } catch { print("Observation unavailable: \(error.localizedDescription)") }
             return
         }
+        if let command = CommandLine.arguments.first(where: { $0.hasPrefix("--engine-") }) {
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            exit(await EngineCommand.run(command, arguments: CommandLine.arguments))
+        }
         WizardModeApplication.main()
     }
 }
 
-struct WizardModeApplication: App {
-    @StateObject private var session = Session()
-    var body: some Scene {
-        Window("WizardModeMac", id: "main") {
-            ControlPanel(session: session)
-                .task { await session.runLoop() }
-                .onDisappear { session.stop() }
-        }.windowResizability(.contentSize)
+/// The same engine control as the window, for a terminal:
+/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off]`, `--engine-set <name>=on|off ...`,
+/// `--engine-status`, `--engine-stop`.
+enum EngineCommand {
+    static func flags(from arguments: [String], base: EngineFlags) -> EngineFlags {
+        var flags = base
+        for argument in arguments {
+            let parts = argument.split(separator: "=").map(String.init)
+            guard parts.count == 2, ["on", "off"].contains(parts[1]) else { continue }
+            let value = parts[1] == "on"
+            switch parts[0] {
+            case "questing": flags.questing = value
+            case "combat": flags.combat = value
+            case "dialogue": flags.dialogue = value
+            case "sideQuests": flags.sideQuests = value
+            case "potions": flags.potions = value
+            case "healthGuard": flags.healthGuard = value
+            default: break
+            }
+        }
+        return flags
+    }
+
+    static func describe(_ status: EngineStatus?) -> String {
+        guard let status else { return "No engine status yet" }
+        func mark(_ value: Bool?) -> String { value == true ? "on" : "off" }
+        var lines = ["Engine: \(status.phase)" + (status.recovering == true ? ", recovering health" : "") + (status.stopReason.map { " (\($0))" } ?? "") + (status.isLive() ? "" : " [not running]")]
+        lines.append("Questing \(mark(status.questing)) · Combat \(mark(status.combat)) · Dialogue \(mark(status.dialogue)) · Side quests \(mark(status.sideQuests)) · Potions \(mark(status.potions))")
+        if let zone = status.displayZone { lines.append("Zone: \(zone)") }
+        if let objective = status.displayObjective { lines.append("Objective: \(objective)") }
+        if let health = status.health, let maximum = status.maxHealth { lines.append("Health \(health)/\(maximum)" + (status.battle == true ? " · in a duel" : "")) }
+        return lines.joined(separator: "\n")
+    }
+
+    static func run(_ command: String, arguments: [String]) async -> Int32 {
+        guard let layout = EngineLayout.locate() else { print(EngineError.notInstalled.localizedDescription); return 1 }
+        let engine = DeimosEngine(layout: layout)
+        do {
+            switch command {
+            case "--engine-start":
+                try engine.start(flags: flags(from: arguments, base: EngineFlags()))
+                // Detach: the engine keeps running after this command returns and stops on --engine-stop.
+                for _ in 0..<40 where engine.status()?.phase != "running" && engine.status()?.phase != "stopped" {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
+            case "--engine-set":
+                guard engine.isRunning, let status = engine.status() else { print("The engine is not running"); return 1 }
+                let current = EngineFlags(questing: status.questing ?? false, combat: status.combat ?? false,
+                                          dialogue: status.dialogue ?? false, sideQuests: status.sideQuests ?? true,
+                                          potions: status.potions ?? true, healthGuard: status.healthGuard ?? true)
+                try engine.setFlags(flags(from: arguments, base: current))
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            case "--engine-stop":
+                engine.requestStop()
+                for _ in 0..<1300 where engine.isRunning { try? await Task.sleep(nanoseconds: 500_000_000) }
+            case "--engine-status": break
+            default: print("Unknown command \(command)"); return 2
+            }
+        } catch { print(error.localizedDescription); return 1 }
+        print(describe(engine.status()))
+        return 0
     }
 }
 
-struct ControlPanel: View {
-    @ObservedObject var session: Session
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Label("Wizard City", systemImage: "wand.and.stars").font(.title2.bold())
-            Text(session.location).font(.callout.monospaced()).textSelection(.enabled)
-            if !session.objective.isEmpty { Text(session.objective).font(.callout) }
-            Divider()
-            Toggle("Approach and talk to nearby quest NPCs", isOn: $session.quest).disabled(session.running)
-            Toggle("Auto Combat (experimental)", isOn: $session.combat).disabled(session.running)
-            TextField("Enemy (automatic for one opponent)", text: $session.enemyName).disabled(session.running || !session.combat)
-            Toggle("Advance NPC dialogue", isOn: $session.dialogue).disabled(session.running)
-            if session.dialogue { Toggle("Accept side quests", isOn: $session.acceptSideQuests).disabled(session.running) }
-            Divider()
-            if !session.recommendation.isEmpty {
-                Text(session.recommendation).font(.callout).fixedSize(horizontal:false, vertical:true).textSelection(.enabled)
-            }
-            Text(session.status).font(.callout).fixedSize(horizontal:false, vertical:true).textSelection(.enabled)
-            if !session.lastSelection.isEmpty { Text("Game selection · \(session.lastSelection)").font(.caption).foregroundStyle(.secondary) }
-            HStack {
-                Button("Inspect Game") { Task { await session.inspect() } }.disabled(session.running)
-                Spacer()
-                if session.running { Button("Stop") { session.stop() }.keyboardShortcut(.cancelAction) }
-                else { Button("Start Actions") { session.start() }.keyboardShortcut(.defaultAction).disabled(!session.canStart) }
-            }
-            if !CGPreflightScreenCaptureAccess() {
-                Button("Allow Screen Recording") { _ = CGRequestScreenCaptureAccess() }
-            }
-            DisclosureGroup("Mac permissions") {
-                VStack(alignment:.leading, spacing: 6) {
-                    Text("Screen Recording reads the game window. Accessibility allows actions on supported controls.").font(.caption)
-                    HStack {
-                        Button("Screen Recording") { _ = CGRequestScreenCaptureAccess() }
-                        Button("Accessibility") { let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String; _ = AXIsProcessTrustedWithOptions([key:true] as CFDictionary) }
-                    }
-                }.padding(.top, 4)
-            }.font(.caption)
-        }.padding(22).frame(width:410)
+struct WizardModeApplication: App {
+    @StateObject private var session = EngineSession()
+    var body: some Scene {
+        Window("WizardModeMac", id: "main") {
+            EnginePanel(session: session)
+        }.windowResizability(.contentSize)
     }
 }

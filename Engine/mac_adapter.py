@@ -199,3 +199,38 @@ for _name in (
     "read_hashset_basic",
 ):
     setattr(CombatParticipant, _name, _remap_offset(getattr(CombatParticipant, _name)))
+
+# --- 6. modifier keys stuck down in the runtime --------------------------------
+#
+# When the Mac user switches away from the game while holding Option, Command,
+# Control or Shift, the runtime never sees the key come back up. The game then
+# reads every key the engine sends as a modifier combination and ignores it:
+# no movement, no X, no Space, no Esc, while mouse clicks still work. Windows
+# does not have this problem. The engine calls this regularly; it releases a
+# modifier only after it has looked held for a while with the game in the
+# background, so a person really playing is not interrupted.
+
+import ctypes
+import time
+
+_MODIFIERS = (0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5)
+_KEYEVENTF_KEYUP = 0x0002
+_modifier_down_since = {}
+
+
+def release_stuck_modifiers(game_is_foreground: bool, background_seconds: float = 2.0, foreground_seconds: float = 30.0) -> list:
+    """Release modifier keys that have been down too long. Returns the virtual keys released."""
+    user32 = ctypes.windll.user32
+    now = time.monotonic()
+    released = []
+    for key in _MODIFIERS:
+        if user32.GetAsyncKeyState(key) & 0x8000:
+            since = _modifier_down_since.setdefault(key, now)
+            if now - since >= (foreground_seconds if game_is_foreground else background_seconds):
+                # Affects only programs inside the game's runtime, never the Mac keyboard.
+                user32.keybd_event(key, user32.MapVirtualKeyW(key, 0), _KEYEVENTF_KEYUP, 0)
+                released.append(key)
+                _modifier_down_since.pop(key, None)
+        else:
+            _modifier_down_since.pop(key, None)
+    return released

@@ -1,0 +1,252 @@
+import Foundation
+
+/// The three Deimos toggles, plus its side-quest and potion settings. Written to the engine's control file.
+public struct EngineFlags: Codable, Equatable, Sendable {
+    public var questing: Bool
+    public var combat: Bool
+    public var dialogue: Bool
+    public var sideQuests: Bool
+    /// Deimos default: drink a potion when health or mana is low and buy refills in the Commons.
+    public var potions: Bool
+    /// Not in Deimos: below 70% health, stop questing, collect wisps and rest until back at 95%.
+    public var healthGuard: Bool
+
+    public init(questing: Bool = true, combat: Bool = true, dialogue: Bool = true, sideQuests: Bool = true,
+                potions: Bool = true, healthGuard: Bool = true) {
+        self.questing = questing; self.combat = combat; self.dialogue = dialogue; self.sideQuests = sideQuests
+        self.potions = potions; self.healthGuard = healthGuard
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        questing = try values.decodeIfPresent(Bool.self, forKey: .questing) ?? true
+        combat = try values.decodeIfPresent(Bool.self, forKey: .combat) ?? true
+        dialogue = try values.decodeIfPresent(Bool.self, forKey: .dialogue) ?? true
+        sideQuests = try values.decodeIfPresent(Bool.self, forKey: .sideQuests) ?? true
+        potions = try values.decodeIfPresent(Bool.self, forKey: .potions) ?? true
+        healthGuard = try values.decodeIfPresent(Bool.self, forKey: .healthGuard) ?? true
+    }
+
+    /// Starting values for `Engine/engine.py`. The control file carries later changes.
+    public var launchArguments: [String] {
+        (questing ? ["--questing"] : []) + (combat ? ["--combat"] : []) + (dialogue ? ["--dialogue"] : [])
+            + (sideQuests ? [] : ["--no-side-quests"]) + (potions ? [] : ["--no-potions"])
+            + (healthGuard ? [] : ["--no-health-guard"])
+    }
+}
+
+/// What `Engine/engine.py` reports about twice a second.
+public struct EngineStatus: Codable, Equatable, Sendable {
+    public var phase: String
+    public var stopReason: String?
+    public var updated: Double
+    public var zone: String?
+    public var objective: String?
+    public var battle: Bool?
+    public var health: Int?
+    public var maxHealth: Int?
+    public var mana: Int?
+    public var level: Int?
+    public var questing: Bool?
+    public var combat: Bool?
+    public var dialogue: Bool?
+    public var sideQuests: Bool?
+    public var potions: Bool?
+    public var healthGuard: Bool?
+    /// True while the health guard is holding questing.
+    public var recovering: Bool?
+
+    /// A status file left behind by an engine that has exited or died is not "running".
+    public func isLive(now: Date = Date(), tolerance: TimeInterval = 6) -> Bool {
+        phase != "stopped" && now.timeIntervalSince1970 - updated < tolerance
+    }
+
+    /// "WizardCity/WC_Streets/WC_Unicorn" reads better as "Wizard City · Unicorn".
+    public var displayZone: String? {
+        guard let zone, !zone.isEmpty else { return nil }
+        let parts = zone.split(separator: "/").map(String.init)
+        func words(_ raw: String) -> String {
+            var name = raw
+            for prefix in ["WC_", "WC-"] where name.hasPrefix(prefix) { name.removeFirst(prefix.count) }
+            name = name.replacingOccurrences(of: "_", with: " ")
+            var out = ""
+            for character in name {
+                if character.isUppercase, let last = out.last, last.isLowercase { out.append(" ") }
+                out.append(character)
+            }
+            return out
+        }
+        guard let first = parts.first, let last = parts.last else { return nil }
+        return parts.count == 1 ? words(first) : "\(words(first)) · \(words(last))"
+    }
+
+    /// The tracker text carries layout tags such as `<Yoffset;-8><image;...>`.
+    public var displayObjective: String? {
+        guard let objective else { return nil }
+        var text = "", depth = 0
+        for character in objective {
+            if character == "<" { depth += 1 } else if character == ">" { depth = max(0, depth - 1) } else if depth == 0 { text.append(character) }
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+}
+
+/// Where the engine files are: inside the app bundle, or in a source checkout during development.
+public struct EngineLayout: Equatable, Sendable {
+    public let runner: URL
+    public let script: URL
+    public let runtime: URL
+    public let source: URL
+
+    public init(runner: URL, script: URL, runtime: URL, source: URL) {
+        self.runner = runner; self.script = script; self.runtime = runtime; self.source = source
+    }
+
+    /// `Resources/DeimosEngine` as assembled by `scripts/build-app.sh`.
+    public static func bundled(_ root: URL) -> EngineLayout {
+        EngineLayout(runner: root.appendingPathComponent("Tools/DeimosRuntime/run-engine.sh"),
+                     script: root.appendingPathComponent("Engine/engine.py"),
+                     runtime: root.appendingPathComponent("runtime"),
+                     source: root.appendingPathComponent("src"))
+    }
+
+    /// A repository checkout after `Tools/DeimosRuntime/build.py`.
+    public static func checkout(_ root: URL) -> EngineLayout {
+        EngineLayout(runner: root.appendingPathComponent("Tools/DeimosRuntime/run-engine.sh"),
+                     script: root.appendingPathComponent("Engine/engine.py"),
+                     runtime: root.appendingPathComponent(".build/deimos-runtime"),
+                     source: root.appendingPathComponent(".build/deimos-src"))
+    }
+
+    public var isComplete: Bool {
+        let files = FileManager.default
+        return files.fileExists(atPath: runner.path) && files.fileExists(atPath: script.path)
+            && files.fileExists(atPath: runtime.appendingPathComponent("pyrun.exe").path)
+            && files.fileExists(atPath: source.appendingPathComponent("libs/wizwalker/wizwalker/__init__.py").path)
+    }
+
+    public static func candidates(resources: URL?, executable: URL?, environment: [String: String]) -> [EngineLayout] {
+        var found: [EngineLayout] = []
+        if let override = environment["WIZARDMODE_ENGINE_ROOT"], !override.isEmpty {
+            found.append(.checkout(URL(fileURLWithPath: override)))
+        }
+        if let resources { found.append(.bundled(resources.appendingPathComponent("DeimosEngine"))) }
+        // `swift run` puts the binary in <checkout>/.build/<triple>/<config>/.
+        var directory = executable?.resolvingSymlinksInPath().deletingLastPathComponent()
+        for _ in 0..<6 {
+            guard let current = directory, current.path != "/" else { break }
+            found.append(.checkout(current))
+            directory = current.deletingLastPathComponent()
+        }
+        return found
+    }
+
+    public static func locate(resources: URL? = Bundle.main.resourceURL,
+                              executable: URL? = Bundle.main.executableURL,
+                              environment: [String: String] = ProcessInfo.processInfo.environment) -> EngineLayout? {
+        candidates(resources: resources, executable: executable, environment: environment).first(where: \.isComplete)
+    }
+}
+
+public enum EngineError: LocalizedError, Equatable {
+    case notInstalled
+    case gameMissing
+    case alreadyRunning
+
+    public var errorDescription: String? {
+        switch self {
+        case .notInstalled: return "The Deimos engine files are missing. Rebuild the app with scripts/build-app.sh."
+        case .gameMissing: return "The official Wizard101 app is not installed."
+        case .alreadyRunning: return "The engine is already running."
+        }
+    }
+}
+
+/// Starts, steers and stops `Engine/engine.py`, which runs the pinned Deimos code inside the
+/// official game's own runtime. All communication is three small files in `runDirectory`.
+public final class DeimosEngine: @unchecked Sendable {
+    public let layout: EngineLayout
+    public let runDirectory: URL
+    public let gameApp: URL
+    private let lock = NSLock()
+    private var process: Process?
+
+    public static var defaultRunDirectory: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("WizardModeMac/run", isDirectory: true)
+    }
+
+    public init(layout: EngineLayout, runDirectory: URL = DeimosEngine.defaultRunDirectory,
+                gameApp: URL = URL(fileURLWithPath: "/Applications/Wizard101.app")) {
+        self.layout = layout; self.runDirectory = runDirectory; self.gameApp = gameApp
+    }
+
+    public var controlFile: URL { runDirectory.appendingPathComponent("control.json") }
+    public var statusFile: URL { runDirectory.appendingPathComponent("status.json") }
+    public var stopFile: URL { runDirectory.appendingPathComponent("stop") }
+    public var eventsFile: URL { runDirectory.appendingPathComponent("events.jsonl") }
+    public var logFile: URL { runDirectory.appendingPathComponent("engine.log") }
+
+    public func arguments(flags: EngineFlags) -> [String] {
+        [layout.runner.path, layout.script.path,
+         "--events", eventsFile.path, "--stop", stopFile.path,
+         "--control", controlFile.path, "--status", statusFile.path,
+         "--max-minutes", "0"] + flags.launchArguments
+    }
+
+    public func environment(base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
+        var environment = base
+        environment["DEIMOS_RUNTIME"] = layout.runtime.path
+        environment["DEIMOS_SRC"] = layout.source.path
+        environment["WIZARD101_APP"] = gameApp.path
+        return environment
+    }
+
+    /// True while a process we started is alive, or another instance's engine is still reporting.
+    public var isRunning: Bool {
+        lock.lock(); let ours = process?.isRunning == true; lock.unlock()
+        return ours || status()?.isLive() == true
+    }
+
+    public func status() -> EngineStatus? {
+        guard let data = try? Data(contentsOf: statusFile) else { return nil }
+        return try? JSONDecoder().decode(EngineStatus.self, from: data)
+    }
+
+    public func setFlags(_ flags: EngineFlags) throws {
+        try FileManager.default.createDirectory(at: runDirectory, withIntermediateDirectories: true)
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode(flags).write(to: controlFile, options: .atomic)
+    }
+
+    public func start(flags: EngineFlags) throws {
+        guard layout.isComplete else { throw EngineError.notInstalled }
+        guard FileManager.default.isExecutableFile(atPath: gameApp.appendingPathComponent("Contents/SharedSupport/wizard101/Wizard101/wine").path)
+        else { throw EngineError.gameMissing }
+        guard !isRunning else { throw EngineError.alreadyRunning }
+        let files = FileManager.default
+        try files.createDirectory(at: runDirectory, withIntermediateDirectories: true)
+        try? files.removeItem(at: stopFile)
+        try? files.removeItem(at: statusFile)
+        try setFlags(flags)
+        files.createFile(atPath: logFile.path, contents: nil)
+        let launch = Process()
+        launch.executableURL = URL(fileURLWithPath: "/bin/sh")
+        launch.arguments = arguments(flags: flags)
+        launch.environment = environment()
+        launch.standardInput = FileHandle.nullDevice
+        let log = try FileHandle(forWritingTo: logFile)
+        launch.standardOutput = log; launch.standardError = log
+        launch.terminationHandler = { _ in try? log.close() }
+        try launch.run()
+        lock.lock(); process = launch; lock.unlock()
+    }
+
+    /// Asks the engine to finish its duel or dialogue, restore every hook and exit.
+    /// It is never killed: a killed engine would leave its hooks in the game client.
+    public func requestStop() {
+        try? FileManager.default.createDirectory(at: runDirectory, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: stopFile.path, contents: nil)
+    }
+}
