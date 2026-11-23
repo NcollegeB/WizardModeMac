@@ -61,6 +61,12 @@ def status() -> dict:
 
 def _emit(kind, **data):
     _engine["emit"](kind, **data)
+    # One short line in the engine's action trail (run/actions.log), so the keys, clicks and
+    # teleports of a visit can be told apart from questing's when a client loss is looked into.
+    if kind in ("spell_training_visit", "spell_training_done", "spell_trainer_menu", "spell_trainer_selection", "spell_learned"):
+        with contextlib.suppress(Exception):
+            import mac_adapter
+            mac_adapter.trail(kind, **{key: data[key] for key in ("trainer", "spell", "chosen", "why", "dryRun") if data.get(key) is not None})
 
 
 def _note(text):
