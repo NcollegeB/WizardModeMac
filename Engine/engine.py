@@ -320,12 +320,22 @@ Quester.auto_collect_rewrite = guarded_auto_collect_rewrite
 POTION_TRIP_SECONDS = 120
 POTION_RETRY_SECONDS = 20 * 60
 HUB = "WizardCity/WC_Hub"
+POTION_GOLD_STEP = 100
+POTION_MEMORY = os.path.join(os.path.dirname(os.path.abspath(args.events)), "potion-backoff.json")
 _refill_potions = deimos_utils.refill_potions
 
 
 async def bounded_refill_potions(client, mark=False, recall=True, original_zone=None):
     if time.time() < state.get("potions_retry_at", 0):
         return
+    # A trip that failed for lack of gold is not repeated until there is clearly more gold.
+    # The amount is kept in a file so a restart of the engine does not forget it.
+    with contextlib.suppress(Exception):
+        with open(POTION_MEMORY, encoding="utf-8") as f:
+            short_at = json.load(f).get("gold")
+        if short_at is not None and await client.stats.current_gold() < short_at + POTION_GOLD_STEP:
+            state["potions_retry_at"] = time.time() + 60
+            return
     before = await client.stats.potion_charge()
     if await client.zone_name() == HUB:
         recall = False  # as Deimos's own auto_potions_force_buy does: there is nowhere to recall to
@@ -334,6 +344,8 @@ async def bounded_refill_potions(client, mark=False, recall=True, original_zone=
         await asyncio.wait_for(_refill_potions(client, mark=mark, recall=recall, original_zone=original_zone),
                                POTION_TRIP_SECONDS)
         emit("potion_trip_done", potions=await client.stats.potion_charge())
+        with contextlib.suppress(OSError):
+            os.remove(POTION_MEMORY)
         return
     except (asyncio.TimeoutError, KeyboardInterrupt) as exc:
         # buy_potions turns every failure, a cancellation included, into KeyboardInterrupt.
@@ -352,7 +364,11 @@ async def bounded_refill_potions(client, mark=False, recall=True, original_zone=
             seen["shop_windows"] = [await child.name() for child in await shop.children()][:30]
     with contextlib.suppress(Exception):
         await asyncio.wait_for(exit_menus(client, [potion_exit_path]), 10)
-    emit("potion_trip_gave_up", retry_in_minutes=POTION_RETRY_SECONDS // 60, **seen)
+    if seen.get("potions", 1) < 1 and "gold" in seen:
+        with contextlib.suppress(OSError):
+            with open(POTION_MEMORY, "w", encoding="utf-8") as f:
+                json.dump({"gold": seen["gold"]}, f)
+    emit("potion_trip_gave_up", retry_in_minutes=POTION_RETRY_SECONDS // 60, needs_gold_above=seen.get("gold", 0) + POTION_GOLD_STEP, **seen)
 
 
 POTION_BUY_SECONDS = 30  # at the vendor; the walk there is covered by the trip limit
