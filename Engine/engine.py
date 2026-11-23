@@ -249,15 +249,29 @@ async def leave_dorm(client) -> bool:
     """
     if not await is_free(client):
         return False
-    emit("leaving_dorm")
+    dorm_fails = state.get("dorm_fails", 0)
+    emit("leaving_dorm", earlier_failures=dorm_fails)
+    # Start from where the game puts a wizard who arrives in the dorm. Walking to the door
+    # from anywhere else can end outside the room (2026-11-23: he stood in the sky past the
+    # floor edge and every retry backed him further out).
+    await client.teleport(XYZ(29.56, 4.14, 0.0))
+    await asyncio.sleep(1)
+    if dorm_fails >= 2:
+        # Still inside after two tries: arrive afresh with the game's own dorm teleport.
+        state["dorm_fails"] = 0
+        await click_window_by_path(client, DORM_BUTTON, True)
+        await asyncio.sleep(6)
     await client.goto(70.15016174316406, 9.419374465942383)
     started = time.time()
     while not await client.is_loading() and await client.zone_name() == DORM and time.time() - started < 20:
         await client.send_key(Keycode.S, 0.1)
     for _ in range(40):
         if await client.zone_name() not in (DORM, None) and not await client.is_loading():
+            state["dorm_fails"] = 0
             return True
         await asyncio.sleep(0.5)
+    state["dorm_fails"] = dorm_fails + 1
+    emit("leaving_dorm_failed", failures=state["dorm_fails"])
     return False
 
 
