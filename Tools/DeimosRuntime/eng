@@ -1,0 +1,9 @@
+#!/bin/sh
+# Send a snippet (stdin) to a running Engine/console.py and print its output.
+DIR="${ENGINE_CONSOLE_DIR:-$(cd "$(dirname "$0")/../.." && pwd)/.build/console2}"
+id="$(date +%s)-$$"
+cat > "$DIR/$id.tmp" && mv "$DIR/$id.tmp" "$DIR/$id.py"
+i=0
+while [ ! -f "$DIR/$id.out" ] && [ $i -lt 1300 ]; do sleep 0.1; i=$((i+1)); done
+cat "$DIR/$id.out" 2>/dev/null || echo "(no reply)"
+rm -f "$DIR/$id.out"
