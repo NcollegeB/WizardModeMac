@@ -292,12 +292,17 @@ Quester.auto_quest_solo = guarded_auto_quest_solo
 # Objectives that always have an arrow do not start that search.
 ARROW_QUEST_PREFIXES = ("talk ", "go to ", "leave ", "enter ")
 _auto_collect_rewrite = Quester.auto_collect_rewrite
+# Off: all three client losses whose last actions are known (2026-11-22 Olivia Dawnwillow,
+# 2026-11-23 22:22Z Triton Avenue, 22:41Z Dark Cave) happened inside this search, a second
+# or two after one of its grid teleports. Until that is understood the wizard does not do
+# it; a quest that truly needs it shows up as a stall instead of a dead client.
+ZONE_SEARCH = os.environ.get("ENGINE_ZONE_SEARCH") == "1"
 
 
 async def guarded_auto_collect_rewrite(self, client):
     objective = (await read_objective(client) or "").lower()
     plain_defeat = objective.startswith("defeat ") and " collect " not in objective
-    if objective.startswith(ARROW_QUEST_PREFIXES) or plain_defeat:
+    if objective.startswith(ARROW_QUEST_PREFIXES) or plain_defeat or not ZONE_SEARCH:
         emit("zone_search_skipped", objective=objective)
         await asyncio.sleep(2)
         return
@@ -438,6 +443,24 @@ stuck = {"text": None, "failed": False, "at": 0.0, "count": 0, "objective": None
 def notify(text):
     """A line for the front end to show as a macOS notification."""
     state["notice"] = {"id": time.time(), "text": text}
+
+
+GAME_LOG = r"C:\ProgramData\KingsIsle Entertainment\Wizard101\Bin\WizardClient.log"
+
+
+def keep_game_log():
+    """The game starts a new log at every launch, so the end of a dead client's log is saved first."""
+    try:
+        with open(GAME_LOG, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 400_000))
+            tail = f.read()
+        name = "lost-" + time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + ".log"
+        with open(os.path.join(os.path.dirname(os.path.abspath(args.events)), name), "wb") as out:
+            out.write(tail)
+        return name
+    except OSError:
+        return None
 
 
 def request_stop(reason):
@@ -975,7 +998,7 @@ async def session(credentials) -> str:
                 gone_since = gone_since or time.time()
                 if time.time() - gone_since > 5:
                     lost = True
-                    emit("client_lost", last_actions=mac_adapter.last_actions())
+                    emit("client_lost", last_actions=mac_adapter.last_actions(), game_log_kept=keep_game_log())
                     guard.cancel()
                     break
             else:
