@@ -489,7 +489,7 @@ TEAM_UP_CONFIRM = ["WorldView", "TeamUpConfirmationWindow", "TeamUpConfirmationB
 TEAM_UP_WAIT = 300
 TEAM_UP_ARMED_FOR = 45 * 60
 TEAM_UP_JOIN_FIGHT_FOR = 180
-team_up = {"armed": None, "waiting": False, "status": None, "instance": None}
+team_up = {"armed": None, "waiting": False, "status": None, "instance": None, "task": None}
 
 
 def in_team_up_instance(zone) -> bool:
@@ -511,7 +511,6 @@ async def join_team_fight(client):
     team_up["status"] = "Going to the Team Up fight"
     started = time.time()
     attempt = 0
-    await asyncio.sleep(2)
     while time.time() - started < TEAM_UP_JOIN_FIGHT_FOR and state["stop"] is None and flags["questing"]:
         if await client.in_battle():
             emit("team_up_fight_joined", seconds=round(time.time() - started), attempts=attempt)
@@ -600,41 +599,63 @@ async def leave_team_up_queue(client):
     return None
 
 
-async def try_team_up(client) -> bool:
-    """Queue through the sigil's Team Up button. True once the team has loaded into the instance."""
+async def start_team_up(client, original_send_key) -> bool:
+    """Press the sigil's Team Up button and hand the wait to a background task.
+
+    Returns at once, like the X press it replaces. Deimos's sigil step presses X and then
+    waits for a loading screen; in the live test of 2026-11-23 the X press was held until
+    the team had already loaded in, so that wait never ended and questing hung (Wizard
+    stood in the instance until the user walked him to the fight). Now the loading screen
+    comes while Deimos is watching for it, whether a team forms or he enters alone.
+    """
     zone = await client.zone_name()
     objective = team_up["armed"]["objective"]
+    await click_window_by_path(client, TEAM_UP_BUTTON, True)
+    await asyncio.sleep(0.5)
+    if await is_visible_by_path(client, TEAM_UP_CONFIRM):
+        await click_window_by_path(client, TEAM_UP_CONFIRM, True)
     team_up["armed"] = None  # one try per loss: if it fails he enters alone, and a second loss arms it again
     team_up.update(waiting=True, status="Waiting for a Team Up")
     notify("Your wizard lost to this boss, so he joined Team Up for the rematch. He goes in alone if no team forms in 5 minutes.")
-    emit("team_up_queue", zone=zone, objective=objective)
+    emit("team_up_queue", zone=zone, objective=objective, windows=await team_up_windows(client))
+    team_up["task"] = asyncio.create_task(contained(team_up_wait(client, zone, original_send_key)), name="team_up_wait")
+    return True
+
+
+async def team_up_wait(client, zone, original_send_key):
+    """Wait for the team to load in, then make sure he reaches the fight; or give up and enter alone."""
+    started = time.time()
     try:
-        await click_window_by_path(client, TEAM_UP_BUTTON, True)
-        await asyncio.sleep(0.5)
-        if await is_visible_by_path(client, TEAM_UP_CONFIRM):
-            await click_window_by_path(client, TEAM_UP_CONFIRM, True)
-        emit("team_up_windows", names=await team_up_windows(client))
-        started = time.time()
         while time.time() - started < TEAM_UP_WAIT:
             if state["stop"] is not None or not flags["questing"] or not flags["teamUpAfterLoss"]:
-                break
+                left = await leave_team_up_queue(client)
+                emit("team_up_cancelled", waited=round(time.time() - started), left_with=left)
+                return
             if await client.is_loading() or await client.zone_name() not in (zone, None):
                 while await client.is_loading():
                     await asyncio.sleep(0.2)
                 team_up["instance"] = await client.zone_name()
                 emit("team_up_joined", zone=team_up["instance"], waited=round(time.time() - started),
                      health=await client.stats.current_hitpoints())
+                # Questing carries on from Deimos's own wait and normally heads for the boss.
+                # If he is still not in a duel after that, take him to the team's fight.
+                for _ in range(30):
+                    if await client.in_battle():
+                        emit("team_up_fight_joined", by="questing")
+                        return
+                    await asyncio.sleep(0.5)
                 await join_team_fight(client)
-                return True
+                return
             await asyncio.sleep(0.5)
         left = await leave_team_up_queue(client)
         emit("team_up_gave_up", waited=round(time.time() - started), left_with=left,
              windows=await team_up_windows(client))
         notify("No Team Up formed, so your wizard is going in alone.")
         await asyncio.sleep(1)
-        return False
+        if await client.zone_name() == zone and await is_free(client):
+            await original_send_key(Keycode.X, 0.1)  # the solo entry Deimos is still waiting for
     finally:
-        team_up.update(waiting=False, status=None)
+        team_up.update(waiting=False, status=None, task=None)
 
 
 def install_team_up(client):
@@ -649,8 +670,10 @@ def install_team_up(client):
             with contextlib.suppress(Exception):
                 if (team_up_armed_for(await read_objective(client))
                         and await is_visible_by_path(client, TEAM_UP_BUTTON) and await is_free(client)):
-                    if await try_team_up(client):
+                    if await start_team_up(client, original):
                         return None
+        if key == Keycode.X and team_up["waiting"]:
+            return None  # queued: a second X would enter the sigil alone
         return await original(*a, **kw)
 
     client.send_key = send_key
@@ -1135,7 +1158,7 @@ async def session(credentials) -> str:
         # Whatever happened above, the hooks come out of the client. BaseException on
         # purpose: a cancellation arriving here must not skip the detach.
         try:
-            await cancel_all(tasks)
+            await cancel_all(tasks + ([team_up["task"]] if team_up.get("task") else []))
         except BaseException as exc:  # noqa: BLE001
             emit("shutdown_interrupted", error=repr(exc)[:200])
         try:
