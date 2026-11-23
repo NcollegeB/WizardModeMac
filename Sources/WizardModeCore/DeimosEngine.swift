@@ -43,6 +43,13 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     }
 }
 
+/// A line the engine wants shown as a macOS notification. `id` changes with every new one.
+public struct EngineNotice: Codable, Equatable, Sendable {
+    public var id: Double
+    public var text: String
+    public init(id: Double, text: String) { self.id = id; self.text = text }
+}
+
 /// What `Engine/engine.py` reports about twice a second.
 public struct EngineStatus: Codable, Equatable, Sendable {
     public var phase: String
@@ -65,6 +72,9 @@ public struct EngineStatus: Codable, Equatable, Sendable {
     public var recovering: Bool?
     /// True when this engine was given a login and will restart the game by itself.
     public var autoLogin: Bool?
+    /// Set while the engine has found the wizard stuck and is restarting its loops.
+    public var stuck: String?
+    public var notice: EngineNotice?
     public var spellTraining: Bool?
     public var spellTrainingDryRun: Bool?
     /// The last thing spell training did or found, for display.
@@ -164,10 +174,24 @@ public struct EngineLayout: Equatable, Sendable {
         return found
     }
 
+    /// A one-line file naming a source checkout. With it, engine changes in the checkout apply
+    /// without rebuilding the app, and a rebuild is what makes macOS forget the saved login.
+    public static var pinnedRootFile: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("WizardModeMac/engine-root")
+    }
+
     public static func locate(resources: URL? = Bundle.main.resourceURL,
                               executable: URL? = Bundle.main.executableURL,
-                              environment: [String: String] = ProcessInfo.processInfo.environment) -> EngineLayout? {
-        candidates(resources: resources, executable: executable, environment: environment).first(where: \.isComplete)
+                              environment: [String: String] = ProcessInfo.processInfo.environment,
+                              pinnedRootFile: URL? = EngineLayout.pinnedRootFile) -> EngineLayout? {
+        var environment = environment
+        if (environment["WIZARDMODE_ENGINE_ROOT"] ?? "").isEmpty, let pinnedRootFile,
+           let pinned = try? String(contentsOf: pinnedRootFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           !pinned.isEmpty {
+            environment["WIZARDMODE_ENGINE_ROOT"] = pinned
+        }
+        return candidates(resources: resources, executable: executable, environment: environment).first(where: \.isComplete)
     }
 }
 

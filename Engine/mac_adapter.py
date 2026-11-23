@@ -78,6 +78,7 @@ _GETCURSORPOS_PREFIX = bytes.fromhex("488da42400000000 4883ec28 ba07000000 e8")
 _GETCURSORPOS_TAIL = bytes.fromhex("4883c428 c3")
 _SETCURSORPOS_PREFIX = bytes.fromhex("488da42400000000 ff25")
 _Mouse = hooks.MouselessCursorMoveHook
+PARKED = -100
 
 
 async def _mouse_hook(self):
@@ -87,12 +88,28 @@ async def _mouse_hook(self):
     if not (original.startswith(_GETCURSORPOS_PREFIX) and original.endswith(_GETCURSORPOS_TAIL)):
         raise RuntimeError("GetCursorPos in this runtime is not the expected code; refusing to patch")
     await self.set_mouse_pos_addr()
-    body = (
+    # The engine's pointer position is used only while the engine is clicking. wizwalker
+    # parks it at (-100, -100) after every click; while it is parked the real GetCursorPos
+    # runs, so the player's own mouse keeps working in the game. (With the position always
+    # substituted, the backpack and quest book could not be clicked while the engine was on.)
+    await self.write_bytes(self.mouse_pos_addr, struct.pack("<ii", PARKED, PARKED))
+    inner = address + 22 + struct.unpack("<i", original[18:22])[0]
+    cave = await self.allocate(64)
+    await self.write_bytes(cave, (
         b"\x48\xA1" + struct.pack("<Q", self.mouse_pos_addr) +  # mov rax, [mouse_pos]
+        b"\x3D" + struct.pack("<i", PARKED) +  # cmp eax, PARKED
+        b"\x74\x09"  # je real
         b"\x48\x89\x01"  # mov [rcx], rax
         b"\xB8\x01\x00\x00\x00"  # mov eax, TRUE
         b"\xC3"  # ret
-    )
+        b"\x48\x83\xEC\x28"  # real: sub rsp, 28h
+        b"\xBA\x07\x00\x00\x00"  # mov edx, 7
+        b"\x48\xB8" + struct.pack("<Q", inner) +  # mov rax, win32u entry
+        b"\xFF\xD0"  # call rax
+        b"\x48\x83\xC4\x28"  # add rsp, 28h
+        b"\xC3"  # ret
+    ))
+    body = b"\x48\xB8" + struct.pack("<Q", cave) + b"\xFF\xE0"  # mov rax, cave; jmp rax
     # The original epilogue after the inner call stays intact for a thread that
     # is inside that call while the bytes change.
     assert len(body) <= 22
@@ -274,7 +291,33 @@ async def _zone_vertices(client):
     return zone, _nav_vertices[zone]
 
 
+ZONE_SETTLE_SECONDS = 3.0
+TELEPORT_GAP_SECONDS = 0.5
+_settle = {"zone": None, "since": 0.0, "last": 0.0}
+
+
+async def _wait_until_settled(client):
+    """No teleport while a zone loads, in its first seconds, or right on the heels of another.
+
+    Unproven as a cause, but several client deaths on 2026-11-22 came within seconds of
+    entering a zone with teleports already going.
+    """
+    for _ in range(120):
+        if not await client.is_loading():
+            break
+        await asyncio.sleep(0.25)
+    zone = await client.zone_name()
+    if zone != _settle["zone"]:
+        _settle.update(zone=zone, since=time.time())
+    wait = max(_settle["since"] + ZONE_SETTLE_SECONDS, _settle["last"] + TELEPORT_GAP_SECONDS) - time.time()
+    if wait > 0:
+        await asyncio.sleep(wait)
+    _settle["last"] = time.time()
+
+
 async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
+    with contextlib.suppress(Exception):
+        await _wait_until_settled(self)
     try:
         current = await self.body.position()
         if current.distance(xyz) > MAX_TELEPORT_HOP:
@@ -545,7 +588,16 @@ _user32.SendMessageTimeoutW.argtypes = [_wintypes.HWND, _wintypes.UINT, _wintype
 _user32.SendMessageTimeoutW.restype = ctypes.c_size_t
 
 
+_WM_KEYDOWN = 0x0100
+
+
 def _send_message_with_timeout(window, message, wparam, lparam):
+    if message == _WM_KEYDOWN and _user32.GetForegroundWindow() != window:
+        # A modifier stuck down in the runtime turns this key into a combination the game
+        # ignores. Deimos often presses a key once and then waits for its effect (teleport
+        # home, then wait for the loading screen), so one swallowed key strands the wizard.
+        # Clear it now rather than at the watchdog's next look.
+        release_stuck_modifiers(False, background_seconds=0.0)
     result = ctypes.c_size_t(0)
     _user32.SendMessageTimeoutW(window, message, wparam, lparam, _SMTO_ABORTIFHUNG, 2000, ctypes.byref(result))
     return result.value

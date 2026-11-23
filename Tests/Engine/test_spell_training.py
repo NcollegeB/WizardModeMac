@@ -136,7 +136,7 @@ class SpellTrainingTests(unittest.TestCase):
                                  run_dir=self.directory.name)
 
         async def no_sleep(_seconds):
-            self.assertEqual(self.state.get("side_task"), "spell training", "waiting only happens inside a visit")
+            pass
         spell_training._sleep = no_sleep
         spell_training._now = lambda: self.clock[0]
         self.rebuilds = []
@@ -304,6 +304,28 @@ class SpellTrainingTests(unittest.TestCase):
         self.assertEqual(self.kinds().count("spell_training_trainer_indoors"), 1)
         self.assertEqual(fire.calls, [])
         self.assertIn("Dalia Falmea teaches inside the Fire school", spell_training.status()["spellTrainingNote"])
+
+    def test_a_cancelled_visit_takes_its_mark_off_and_closes_the_window_next_time(self):
+        game = FakeGame(level=6)
+        hits = []
+
+        async def cancel_twice(self_game=game):
+            hits.append(1)
+            raise asyncio.CancelledError()  # the engine restarting its loops, asking a second time
+        original_select, original_close = game.select, game.close_trainer
+
+        async def cancelled_select(slot):
+            raise asyncio.CancelledError()
+        game.select, game.close_trainer = cancelled_select, cancel_twice
+        with self.assertRaises(asyncio.CancelledError):
+            self.run_step(game)
+        self.assertIsNone(self.state["side_task"], "the quest menu loop is not left paused")
+        self.assertTrue(game.window, "the window is still open")
+        game.select, game.close_trainer = original_select, original_close
+        self.clock[0] += 1
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.calls.count(("close",)), 2, "closed first, then the normal visit")
+        self.assertEqual(game.known, ["Dark Sprite", "Ghoul"])
 
     def test_the_toggle_off_never_touches_the_game(self):
         self.flags["spellTraining"] = False

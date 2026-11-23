@@ -37,12 +37,12 @@ DORM = "WizardCity/Interiors/WC_Housing_Dorm_Interior"
 CHECK_EVERY = 10.0      # seconds between looks at level and plan
 RETRY_AFTER = 600.0     # after a visit that went wrong
 MAX_FAILURES = 3        # per wizard level
-VISIT_SECONDS = 240.0
+VISIT_SECONDS = 150.0   # under the engine's 180 s "nothing changed" limit, so a visit is never taken for a stall
 RECORD_FILE = "spell-training.json"
 
 _engine = {"emit": lambda kind, **data: None, "state": {}, "flags": {}, "run_dir": None,
            "go_to_dorm": None, "leave_dorm": None}
-_run = {"checked": 0.0, "note": "", "said": set(), "failures": {}}
+_run = {"checked": 0.0, "note": "", "said": set(), "failures": {}, "left_open": False}
 _sleep = asyncio.sleep
 _now = time.time
 
@@ -51,7 +51,7 @@ def configure(emit, state, flags, run_dir, go_to_dorm=None, leave_dorm=None):
     """Called once by engine.py. `go_to_dorm(client, health)` and `leave_dorm(client)` are the
     engine's own way into Ravenwood (the game's dorm button, then out of the door)."""
     _engine.update(emit=emit, state=state, flags=flags, run_dir=run_dir, go_to_dorm=go_to_dorm, leave_dorm=leave_dorm)
-    _run.update(checked=0.0, note="", said=set(), failures={})
+    _run.update(checked=0.0, note="", said=set(), failures={}, left_open=False)
 
 
 def status() -> dict:
@@ -133,6 +133,11 @@ async def step(client) -> bool:
 
 async def _step(game) -> bool:
     flags = _engine["flags"]
+    if _run["left_open"]:
+        # The last visit was cut short (the engine restarts its loops when it thinks the
+        # wizard is stuck) before the trainer window could be closed.
+        with contextlib.suppress(Exception):
+            _run["left_open"] = not await asyncio.wait_for(game.close_trainer(), 15)
     if not await game.free():
         return False
     zone = await game.zone()
@@ -174,9 +179,15 @@ async def _step(game) -> bool:
     except Exception as exc:  # a failed read mid-visit must not take the questing loop down
         outcome["why"] = f"error: {exc!r}"[:200]
     finally:
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(game.close_trainer(), 15)
-        _engine["state"]["side_task"] = None
+        # A cancellation can arrive here a second time, in the middle of closing the window.
+        # Whatever happens, the side-task mark comes off, or the quest menu loop stays paused.
+        _run["left_open"] = True
+        try:
+            _run["left_open"] = not await asyncio.wait_for(game.close_trainer(), 15)
+        except Exception:
+            pass
+        finally:
+            _engine["state"]["side_task"] = None
     _settle(records, key, record, plan, level, dry_run, outcome)
     return True
 
