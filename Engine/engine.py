@@ -280,6 +280,9 @@ async def guarded_auto_quest_solo(self, *args_, **kwargs):
         return
     # Inside a Team Up instance the team is waiting on him and the dorm is not an option:
     # resting there left him standing still after the live test, so the guard stands aside.
+    if team_up["joining"]:  # walking to the team's fight; Deimos would teleport him there
+        await asyncio.sleep(1)
+        return
     if not in_team_up_instance(await self.client.zone_name()) and await health_guard(self.client):
         return
     return await _auto_quest_solo(self, *args_, **kwargs)
@@ -491,7 +494,8 @@ TEAM_UP_CONFIRM = ["WorldView", "TeamUpConfirmationWindow", "TeamUpConfirmationB
 TEAM_UP_WAIT = 300
 TEAM_UP_ARMED_FOR = 45 * 60
 TEAM_UP_JOIN_FIGHT_FOR = 180
-team_up = {"armed": None, "waiting": False, "status": None, "instance": None, "task": None}
+team_up = {"armed": None, "waiting": False, "status": None, "instance": None, "task": None,
+           "joining": False, "largest_team": None}
 
 
 def in_team_up_instance(zone) -> bool:
@@ -502,15 +506,20 @@ def in_team_up_instance(zone) -> bool:
     return bool(team_up["instance"]) and zone == team_up["instance"]
 
 
-async def join_team_fight(client):
-    """After a Team Up loads in, go to the fight instead of waiting for the team.
+async def join_team_fight(client, teammates):
+    """After a Team Up loads in, go to the fight instead of waiting at the entrance.
 
     Live test 2026-11-23: the team loaded into Bastilla Gravewynd's instance and Wizard stood
     at the entrance until the user walked him in. Teammates usually start the duel at the
-    boss; touching that duel circle joins it. Try the nearest mob first (Deimos's Auto Sigil
-    does the same after entering), then the quest marker, which points at the boss.
+    boss; touching that duel circle joins it. The target is the nearest mob (Deimos's Auto
+    Sigil does the same after entering), then the quest marker, which points at the boss.
+
+    With other wizards in the team (the Team Up count was 2/4 or more), he walks there, as
+    the user asked: teleporting in front of real players gives the bot away. Teleport is the
+    fallback when walking has not got him into the duel after two tries, and the normal way
+    when he is alone.
     """
-    team_up["status"] = "Going to the Team Up fight"
+    team_up["status"] = "Walking to the Team Up fight" if teammates else "Going to the fight"
     started = time.time()
     attempt = 0
     while time.time() - started < TEAM_UP_JOIN_FIGHT_FOR and state["stop"] is None and flags["questing"]:
@@ -521,15 +530,25 @@ async def join_team_fight(client):
             await asyncio.sleep(0.5)
             continue
         attempt += 1
-        moved = False
+        walk = teammates and attempt <= 2
+        target, via = None, "closest mob"
         with contextlib.suppress(Exception):
-            if attempt % 2 == 1:
-                moved = await SprintyClient(client).tp_to_closest_mob()
-            else:
-                await client.teleport(await client.quest_position.position())
+            sprinter = SprintyClient(client)
+            mob = await sprinter.find_closest_of_entities(await sprinter.get_mobs())
+            target = await mob.location() if mob else None
+        if target is None or attempt % 3 == 0:
+            with contextlib.suppress(Exception):
+                target, via = await client.quest_position.position(), "quest marker"
+        moved = False
+        if target is not None:
+            with contextlib.suppress(Exception):
+                if walk:
+                    await asyncio.wait_for(client.goto(target.x, target.y), timeout=25)
+                else:
+                    await client.teleport(target)
                 moved = True
-        emit("team_up_go_to_fight", attempt=attempt, via="closest mob" if attempt % 2 == 1 else "quest marker", moved=moved)
-        for _ in range(6):  # step around so the circle notices him
+        emit("team_up_go_to_fight", attempt=attempt, via=via, how="walk" if walk else "teleport", moved=moved)
+        for _ in range(6):  # step forward so the duel circle takes him in
             if await client.in_battle():
                 break
             await client.send_key(Keycode.W, 0.1)
@@ -661,10 +680,13 @@ async def team_up_wait(client, zone, original_send_key):
     """Wait for the team to load in, then make sure he reaches the fight; or give up and enter alone."""
     started = time.time()
     last_count, texts_logged = None, False
+    team_up["largest_team"] = None
     try:
         while time.time() - started < TEAM_UP_WAIT:
             # The tracker in the app shows how full the team is (user, 2026-11-23: "1/4").
             count = await team_up_count(client)
+            if count:
+                team_up["largest_team"] = max(team_up.get("largest_team") or 0, count[0])
             if count != last_count:
                 last_count = count
                 emit("team_up_count", joined=count[0] if count else None, size=count[1] if count else None)
@@ -684,14 +706,15 @@ async def team_up_wait(client, zone, original_send_key):
                 team_up["instance"] = await client.zone_name()
                 emit("team_up_joined", zone=team_up["instance"], waited=round(time.time() - started),
                      health=await client.stats.current_hitpoints())
-                # Questing carries on from Deimos's own wait and normally heads for the boss.
-                # If he is still not in a duel after that, take him to the team's fight.
-                for _ in range(30):
-                    if await client.in_battle():
-                        emit("team_up_fight_joined", by="questing")
-                        return
-                    await asyncio.sleep(0.5)
-                await join_team_fight(client)
+                # A Team Up only loads once others have joined, so the team is at least two
+                # even when the count was never read. With teammates, questing is held (it
+                # would teleport) and he walks to their fight.
+                teammates = (team_up.get("largest_team") or 2) >= 2
+                team_up["joining"] = teammates
+                try:
+                    await join_team_fight(client, teammates)
+                finally:
+                    team_up["joining"] = False
                 return
             await asyncio.sleep(0.5)
         left = await leave_team_up_queue(client)
