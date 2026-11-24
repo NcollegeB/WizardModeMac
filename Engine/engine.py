@@ -365,8 +365,15 @@ async def collect_by_name(quester, client, walker):
             try:
                 from src.paths import npc_range_path
                 for attempt in range(3):
-                    await walker.walk_to(where)
-                    await walker.leg(where.x, where.y)
+                    waited = time.time()
+                    while not await is_free(client) and time.time() - waited < 300:
+                        await asyncio.sleep(0.5)
+                    here = await client.body.position()
+                    if here.distance(where) > 250:
+                        # One jump straight to it. Walking there proved unreliable (ledges,
+                        # long graph edges); a single jump is the small risk worth taking.
+                        await type(client).teleport(client, where)
+                        await asyncio.sleep(1.5)
                     for _ in range(20):
                         if await is_visible_by_path(client, npc_range_path):
                             break
@@ -577,6 +584,7 @@ async def guarded_auto_collect_rewrite(self, client):
     walker.on_arrival = lambda: collect_by_name(self, client, walker)
     client.teleport = walker.walk_to
     try:
+        await collect_by_name(self, client, walker)  # it may already be in sight
         return await _auto_collect_rewrite(self, client)
     except CollectibleTaken:
         return
