@@ -197,6 +197,7 @@ struct EnginePanel: View {
                                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                         }
                     }
+                    DeckSection(engineRunning: session.running)
                     loginCard
                     Text("Runs in the background on the official game. Changes apply at once. Stays in Wizard City, one wizard, no speed changes. It hooks the game client, which can get an account banned.")
                         .font(Theme.body(11, .medium)).foregroundStyle(Theme.starlight.opacity(0.6))
