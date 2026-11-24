@@ -3,7 +3,7 @@ import Security
 import SwiftUI
 import WizardModeCore
 
-/// Front end for the Deimos engine: three live toggles and a status readout.
+/// Front end for the Deimos engine: live On/Off toggles, a status readout and the live activity log.
 @MainActor
 final class EngineSession: ObservableObject {
     @Published var flags: EngineFlags { didSet { if flags != oldValue { flagsChanged() } } }
@@ -206,74 +206,186 @@ final class EngineSession: ObservableObject {
 
 struct EnginePanel: View {
     @ObservedObject var session: EngineSession
+    @StateObject private var activity = ActivityModel()
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Label("WizardModeMac", systemImage: "wand.and.stars").font(.title2.bold())
-            VStack(alignment: .leading, spacing: 4) {
-                Text(session.status?.displayZone ?? "Not attached").font(.callout.monospaced())
-                if let objective = session.status?.displayObjective {
-                    Text(objective).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                }
-                if let health = session.status?.health, let maximum = session.status?.maxHealth {
-                    Text("Health \(health)/\(maximum)" + (session.status?.mana.map { " · Mana \($0)" } ?? "")
-                         + (session.status?.level.map { " · Level \($0)" } ?? ""))
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            Divider()
-            Toggle("Questing", isOn: $session.flags.questing)
-            Toggle("Combat", isOn: $session.flags.combat)
-            Toggle("Dialogue", isOn: $session.flags.dialogue)
-            Toggle("Accept side quests", isOn: $session.flags.sideQuests).disabled(!session.flags.dialogue).padding(.leading, 20)
-            Toggle("Use and buy potions", isOn: $session.flags.potions)
-            Toggle("Recover health before fights", isOn: $session.flags.healthGuard)
-            Toggle("Watch the screen for pop-ups and freezes", isOn: $session.screenWatch)
-            Toggle("Restart the game if it freezes or dies", isOn: $session.flags.restartFrozenGame)
-                .disabled(!session.screenWatch || !session.autoLogin).padding(.leading, 20)
-                .help("Needs automatic login. After three minutes of a still screen and no progress, or when the game has died but left its window, the game is closed and started again.")
-            Toggle("Learn school spells from the trainer", isOn: $session.flags.spellTraining)
-            Toggle("Dry run: only report what it would learn", isOn: $session.flags.spellTrainingDryRun)
-                .disabled(!session.flags.spellTraining).padding(.leading, 20)
-            if session.flags.spellTraining, let note = session.status?.spellTrainingNote, !note.isEmpty {
-                Text(note).font(.caption).foregroundStyle(.secondary).padding(.leading, 20)
-                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-            }
-            DisclosureGroup("Automatic login") {
-                VStack(alignment: .leading, spacing: 8) {
-                    Toggle("Start the game, log in and recover after a crash", isOn: $session.autoLogin)
-                        .disabled(session.savedUsername == nil || session.running)
-                    if let saved = session.savedUsername {
-                        HStack {
-                            Text("Saved in Keychain for \(saved)").font(.caption).foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Forget") { session.forgetLogin() }.disabled(session.running)
+        HStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    header
+                    statusCard
+                    Card(title: "Automation", systemImage: nil) {
+                        Toggle(isOn: $session.flags.questing) {
+                            OptionLabel(title: "Questing", detail: "Teleports to each quest goal", systemImage: "map.fill", school: .myth)
+                        }
+                        Toggle(isOn: $session.flags.combat) {
+                            OptionLabel(title: "Combat", detail: "Plays every duel by itself", systemImage: "flame.fill", school: .fire)
+                        }
+                        Toggle(isOn: $session.flags.dialogue) {
+                            OptionLabel(title: "Dialogue", detail: "Clicks through NPC talk", systemImage: "text.bubble.fill", school: .ice)
+                        }
+                        Toggle(isOn: $session.flags.sideQuests) {
+                            Text("Accept side quests").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
+                        }
+                        .disabled(!session.flags.dialogue).padding(.leading, 38)
+                    }
+                    Card(title: "Health", systemImage: nil) {
+                        Toggle(isOn: $session.flags.potions) {
+                            OptionLabel(title: "Potions", detail: "Drinks and buys potions", systemImage: "drop.fill", school: .storm)
+                        }
+                        Toggle(isOn: $session.flags.healthGuard) {
+                            OptionLabel(title: "Recover before fights", detail: "Wisps and rest below 70% health",
+                                        systemImage: "heart.fill", school: .life)
                         }
                     }
+                    Card(title: "Spell training", systemImage: nil) {
+                        Toggle(isOn: $session.flags.spellTraining) {
+                            OptionLabel(title: "Learn school spells", detail: "Visits the trainer when a new spell opens up",
+                                        systemImage: "book.closed.fill", school: .death)
+                        }
+                        Toggle(isOn: $session.flags.spellTrainingDryRun) {
+                            Text("Dry run: only report what it would learn").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
+                        }
+                        .disabled(!session.flags.spellTraining).padding(.leading, 38)
+                        if session.flags.spellTraining, let note = session.status?.spellTrainingNote, !note.isEmpty {
+                            Label(note, systemImage: "sparkles")
+                                .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.inkSoft)
+                                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                        }
+                    }
+                    Card(title: "Screen watch", systemImage: nil) {
+                        Toggle(isOn: $session.screenWatch) {
+                            OptionLabel(title: "Watch the screen", detail: "Closes pop-ups and spots a frozen game",
+                                        systemImage: "eye.fill", school: .balance)
+                        }
+                        Toggle(isOn: $session.flags.restartFrozenGame) {
+                            Text("Restart the game if it freezes or dies").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
+                        }
+                        .disabled(!session.screenWatch || !session.autoLogin).padding(.leading, 38)
+                        .help("Needs automatic login. After three minutes of a still screen and no progress, or when the game has died but left its window, the game is closed and started again.")
+                        if !session.screenLine.isEmpty {
+                            Label(session.screenLine, systemImage: "eye")
+                                .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.inkSoft)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    loginCard
+                    Text("Runs in the background on the official game. Changes apply at once. Stays in Wizard City, one wizard, no speed changes. It hooks the game client, which can get an account banned.")
+                        .font(Theme.body(11, .medium)).foregroundStyle(Theme.starlight.opacity(0.6))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 6)
+                }
+                .padding(18)
+            }
+            .scrollIndicators(.never)
+            .frame(width: 370)
+            Rectangle().fill(Theme.goldTrim).frame(width: 2).opacity(0.7)
+            ActivityLogView(model: activity, engineLive: session.running)
+                .frame(minWidth: 480)
+        }
+        .background(NightSky())
+        .environment(\.colorScheme, .dark)
+        .toggleStyle(OnOffToggleStyle())
+        .tint(Theme.gold)
+        .frame(minWidth: 920, minHeight: 640)
+        .task { await session.poll() }
+        .task { await activity.run() }
+        .task { await session.watchScreen() }
+    }
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                Circle().fill(RadialGradient(colors: [Theme.hex(0x6C7BEA), Theme.hex(0x3A2A93), Theme.hex(0x1A1450)],
+                                             center: .topLeading, startRadius: 2, endRadius: 40))
+                Image(systemName: "wand.and.stars")
+                    .font(.system(size: 21, weight: .bold))
+                    .foregroundStyle(Theme.goldTrim)
+                    .shadow(color: Theme.goldLight.opacity(0.7), radius: 4)
+            }
+            .frame(width: 50, height: 50)
+            .overlay(Circle().strokeBorder(Theme.goldTrim, lineWidth: 3))
+            .overlay(Circle().strokeBorder(Theme.goldDark.opacity(0.6), lineWidth: 1).padding(4))
+            .shadow(color: .black.opacity(0.5), radius: 5, y: 3)
+            VStack(alignment: .leading, spacing: 0) {
+                Text("WizardModeMac")
+                    .font(Theme.title(21))
+                    .foregroundStyle(Theme.goldTrim)
+                    .shadow(color: .black.opacity(0.6), radius: 0, y: 1.5)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                Text("Deimos for the Mac game").font(Theme.body(11.5, .medium)).foregroundStyle(Theme.starlight.opacity(0.75))
+            }
+            Spacer(minLength: 4)
+            StatusPill(state: RunState(running: session.running, status: session.status))
+        }
+    }
+
+    private var statusCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 3) {
+                Label(session.status?.displayZone ?? "Not attached", systemImage: "mappin.and.ellipse")
+                    .font(Theme.body(14.5, .bold)).foregroundStyle(Theme.ink)
+                if let objective = session.status?.displayObjective {
+                    Label(objective, systemImage: "scroll.fill")
+                        .font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.School.myth.deep)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                }
+            }
+            if let health = session.status?.health, let maximum = session.status?.maxHealth {
+                MeterBar(label: "Health", value: health, maximum: maximum, systemImage: "heart.fill", school: .fire)
+            }
+            if session.status?.level != nil || session.status?.mana != nil {
+                HStack(spacing: 6) {
+                    if let level = session.status?.level { Chip(text: "Level \(level)", systemImage: "star.fill", school: .myth) }
+                    if let mana = session.status?.mana { Chip(text: "Mana \(mana)", systemImage: "drop.fill", school: .ice) }
+                }
+            }
+            if !session.message.isEmpty {
+                Label(session.message, systemImage: "sparkles")
+                    .font(Theme.body(12.5, .medium)).foregroundStyle(Theme.ink)
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
+            if session.running {
+                Button { session.stop() } label: { Label("Stop", systemImage: "stop.fill") }
+                    .buttonStyle(GemButtonStyle(school: .fire))
+                    .keyboardShortcut(.cancelAction)
+            } else {
+                Button { session.start() } label: { Label("Start", systemImage: "play.fill") }
+                    .buttonStyle(GemButtonStyle(school: .life))
+                    .keyboardShortcut(.defaultAction).disabled(!session.canStart)
+            }
+        }
+    }
+
+    private var loginCard: some View {
+        Card(title: "Automatic login", systemImage: nil) {
+            Toggle(isOn: $session.autoLogin) {
+                OptionLabel(title: "Log in by itself", detail: "Starts the game and recovers after a crash",
+                            systemImage: "key.fill", school: .balance)
+            }
+            .disabled(session.savedUsername == nil || session.running)
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 8) {
                     TextField("Username", text: $session.usernameField).textContentType(.username)
                     SecureField("Password", text: $session.passwordField).textContentType(.password)
                     HStack {
+                        if session.savedUsername != nil {
+                            Button("Forget") { session.forgetLogin() }.disabled(session.running)
+                        }
                         Spacer()
                         Button("Save in Keychain") { session.saveLogin() }.disabled(session.passwordField.isEmpty)
                     }
                     Text("The password is stored only in your macOS Keychain and handed straight to the game. Starting the game this way skips the launcher's update step.")
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }.padding(.top, 6)
+                        .font(Theme.body(11, .medium)).foregroundStyle(Theme.inkSoft).fixedSize(horizontal: false, vertical: true)
+                }
+                .textFieldStyle(.roundedBorder)
+                .font(Theme.body(12.5, .medium))
+                .padding(.top, 6)
+            } label: {
+                Text(session.savedUsername.map { "Saved in Keychain for \($0)" } ?? "Save a login")
+                    .font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
             }
-            Divider()
-            Text(session.message).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-            if !session.screenLine.isEmpty {
-                Text(session.screenLine).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-            HStack {
-                Spacer()
-                if session.running { Button("Stop") { session.stop() }.keyboardShortcut(.cancelAction) }
-                else { Button("Start") { session.start() }.keyboardShortcut(.defaultAction).disabled(!session.canStart) }
-            }
-            Text("Runs in the background on the official game. Toggles apply immediately. Stays in Wizard City, one wizard, no speed changes. It hooks the game client, which can get an account banned.")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            .tint(Theme.goldDark)
         }
-        .padding(22).frame(width: 380)
-        .task { await session.poll() }
-        .task { await session.watchScreen() }
     }
 }
