@@ -314,7 +314,7 @@ _auto_collect_rewrite = Quester.auto_collect_rewrite
 # it; a quest that truly needs it shows up as a stall instead of a dead client.
 ZONE_SEARCH = os.environ.get("ENGINE_ZONE_SEARCH", "slow") != "off"  # ground points only, in the quest's own zone, paused after each jump
 SEARCH_JUMP_PAUSE = 2.0
-SEARCH_ON_FOOT = os.environ.get("ENGINE_SEARCH_ON_FOOT") == "1"  # the fallback if jumping proves unsafe again
+SEARCH_ON_FOOT = os.environ.get("ENGINE_SEARCH_ON_FOOT", "1") == "1"  # runs of teleports are what kills the client
 
 
 class NavWalker:
@@ -1167,6 +1167,23 @@ async def session(credentials) -> str:
                     break
             else:
                 gone_since = None
+            # A zone change that never finishes (the server dropped the connection) shows a
+            # loading screen for good. Nothing recovers that client; end it so it is relaunched.
+            with contextlib.suppress(Exception):
+                if await client.is_loading():
+                    state.setdefault("loading_since", time.time())
+                    if time.time() - state["loading_since"] > LOADING_LIMIT_SECONDS:
+                        state.pop("loading_since", None)
+                        emit("stuck_on_loading_screen", seconds=LOADING_LIMIT_SECONDS, game_log_kept=keep_game_log())
+                        notify("The game was stuck on a loading screen. Restarting it.")
+                        kernel32 = ctypes.windll.kernel32
+                        kernel32.OpenProcess.restype = ctypes.c_void_p
+                        handle = kernel32.OpenProcess(0x0001, False, client.process_id)
+                        if handle:
+                            kernel32.TerminateProcess(ctypes.c_void_p(handle), 1)
+                            kernel32.CloseHandle(ctypes.c_void_p(handle))
+                else:
+                    state.pop("loading_since", None)
             restart = state.pop("restart_loops", None)
             for task in tasks:
                 if task.done() and not task.cancelled() and task.exception() is not None:
@@ -1242,6 +1259,7 @@ async def session(credentials) -> str:
 
 MAX_RELAUNCHES_PER_HOUR = 3
 MAX_LOOP_FAILURES = 5  # in ten minutes
+LOADING_LIMIT_SECONDS = 90
 
 
 async def main():

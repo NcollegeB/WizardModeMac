@@ -635,7 +635,11 @@ async def _teleport_object_by_stepping(self, object_address, xyz, wait_on_inuse=
 # value; there are evidently more). So the wizard is no longer moved through the hook at
 # all: his position is written directly and one ordinary walk step follows, with every
 # check in the client running as it does for a player. The step reports the new place.
-PLACE_DIRECTLY = os.environ.get("ENGINE_TELEPORT", "place") != "hook"
+# ...and that was withdrawn the same night: after direct placements the zone server closed
+# the connection on the next zone change, twice in a row, leaving the game on its loading
+# screen for good. The server evidently only takes a far move from the hooked step. So the
+# hook teleport is the default again and direct placement is opt-in for experiments.
+PLACE_DIRECTLY = os.environ.get("ENGINE_TELEPORT", "hook") == "place"
 
 
 async def _teleport_object_by_placing(self, object_address, xyz, *args, **kwargs):
@@ -771,6 +775,12 @@ _plain_send_key = Client.send_key
 
 
 async def _send_key_recorded(self, key, seconds: float = 0):
+    # No keys into a loading screen. wizsprinter's navigator pressed its go-home key every
+    # 0.65 s straight through one, and that zone change never completed (2026-11-24).
+    with contextlib.suppress(Exception):
+        waited = time.time()
+        while await self.is_loading() and time.time() - waited < 60:
+            await asyncio.sleep(0.25)
     trail("key", key=getattr(key, "name", key), seconds=seconds)
     return await _plain_send_key(self, key, seconds)
 
