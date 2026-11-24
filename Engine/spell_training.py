@@ -306,21 +306,35 @@ def _ancestors(plan, spell) -> list:
     return out
 
 
+def _is_trainers_prompt(near, plan) -> bool:
+    return bool(near.get("prompt")) and plan["trainer"].casefold() in clean(near.get("title")).casefold()
+
+
 async def _open_trainer(game, plan):
-    """Stand at the trainer, press X, and get through a greeting or a menu to the trainer window."""
+    """Stand at the trainer, press X, and get through a greeting or a menu to the trainer window.
+
+    While the NPC's menu or the trainer window is open the game holds the wizard still, and a
+    teleport is refused. Refused teleports in a row are what the client died of on 2026-11-23,
+    so nothing here teleports while either is open, or when the trainer's prompt is already up.
+    """
     why = "no interact prompt at the trainer"
-    for attempt in range(4):
-        near = await game.approach(plan, attempt)
-        _emit("spell_trainer_approach", attempt=attempt, trainer=plan["trainer"], **near)
+    for attempt in range(3):
         if await game.trainer_window_open():
             return True, None
-        if not near.get("prompt"):
-            continue
-        title = clean(near.get("title"))
-        if title and plan["trainer"].casefold() not in title.casefold():
-            why = f"the prompt there is for {title}"
-            continue
-        await game.interact()
+        if await game.npc_menu_options() is None:
+            near = await game.prompt()
+            if not _is_trainers_prompt(near, plan):
+                near = await game.approach(plan, attempt)
+            _emit("spell_trainer_approach", attempt=attempt, trainer=plan["trainer"], **near)
+            if await game.trainer_window_open():
+                return True, None
+            if await game.npc_menu_options() is None:
+                if not near.get("prompt"):
+                    continue
+                if not _is_trainers_prompt(near, plan) and clean(near.get("title")):
+                    why = f"the prompt there is for {clean(near.get('title'))}"
+                    continue
+                await game.interact()
         quiet = 0
         for _ in range(60):
             await _sleep(0.3)
@@ -581,6 +595,14 @@ class Game:
         return {"prompt": bool(prompt), "title": clean(title), "foundInZone": placed,
                 "position": [round(position[0] + dx, 1), round(position[1] + dy, 1), round(position[2], 1)]}
 
+    async def prompt(self) -> dict:
+        """The interact prompt as it is, without moving."""
+        from src.paths import npc_range_path, popup_title_path
+        from src.utils import get_window_from_path, is_visible_by_path
+        shown = await is_visible_by_path(self.client, npc_range_path)
+        title = await _text(await get_window_from_path(self.client.root_window, popup_title_path) or None) if shown else ""
+        return {"prompt": bool(shown), "title": clean(title), "foundInZone": None, "position": None}
+
     async def interact(self):
         from wizwalker import Keycode
         await self.client.send_key(Keycode.X, 0.1)
@@ -616,11 +638,14 @@ class Game:
     async def choose_npc_menu(self, index):
         await self.client.mouse_handler.click_window(self._menu_buttons[index][0])
 
-    async def close_npc_menu(self):
+    async def close_npc_menu(self) -> bool:
+        """Press the NPC menu's Exit if the menu is up. True when it was pressed."""
         from src.paths import cancel_multiple_quest_menu_path
         from src.utils import click_window_by_path, is_visible_by_path
-        if await is_visible_by_path(self.client, cancel_multiple_quest_menu_path):
+        if await is_visible_by_path(self.client, NPC_MENU) and await is_visible_by_path(self.client, cancel_multiple_quest_menu_path):
             await click_window_by_path(self.client, cancel_multiple_quest_menu_path, True)
+            return True
+        return False
 
     async def dialogue_open(self) -> bool:
         from src.paths import advance_dialog_path
@@ -798,6 +823,16 @@ class Game:
             from wizwalker import Keycode
             await self.client.send_key(Keycode.ESC)
             await _sleep(0.8)
-        with contextlib.suppress(Exception):
-            await self.close_npc_menu()
+        # A trainer reached through his menu hands the wizard back to that menu a moment after
+        # the trainer window closes, and the menu holds him still until its Exit is pressed
+        # (seen live: a minute of refused teleports). So the menu is waited for, and closed.
+        quiet = 0
+        for _ in range(12):
+            await _sleep(0.4)
+            pressed = False
+            with contextlib.suppress(Exception):
+                pressed = await self.close_npc_menu()
+            quiet = 0 if pressed else quiet + 1
+            if quiet >= 4:
+                break
         return await self._trainer() is None

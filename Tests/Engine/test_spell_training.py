@@ -36,6 +36,8 @@ class FakeGame:
         self.charge_on_train = 0        # training points the "game" takes although the row said Free
         self.is_free = True
         self.dorm_button_works, self.home_key_works = True, True
+        self.at_trainer = False         # the trainer's interact prompt is already showing
+        self.menu_already_open = False  # the NPC's menu was left open by an earlier visit
         self.window = self.box = False
         self.selected = None
         self.calls = []
@@ -77,6 +79,9 @@ class FakeGame:
         self.calls.append(("approach", plan["trainer"], attempt))
         return {"prompt": True, "title": plan["trainer"], "foundInZone": True, "position": list(plan["position"])}
 
+    async def prompt(self):
+        return {"prompt": self.at_trainer, "title": "Malorn Ashthorn" if self.at_trainer else "", "foundInZone": None, "position": None}
+
     async def interact(self):
         self.x_presses += 1
         if self.greetings:
@@ -85,7 +90,9 @@ class FakeGame:
             self.window = True
 
     async def trainer_window_open(self): return self.window
-    async def npc_menu_options(self): return self.menu if self.menu is not None and not self.window and not self.greetings and self.x_presses else None
+    async def npc_menu_options(self):
+        shown = self.menu is not None and not self.window and not self.greetings and (self.x_presses or self.menu_already_open)
+        return self.menu if shown else None
 
     async def choose_npc_menu(self, index):
         self.calls.append(("menu", self.menu[index]))
@@ -292,6 +299,22 @@ class SpellTrainingTests(unittest.TestCase):
         game.menu = ["The Buried Truth", ""]
         self.assertTrue(self.run_step(game))
         self.assertEqual(game.did("menu"), [("menu", "")])
+        self.assertEqual(game.known, ["Dark Sprite", "Ghoul", "Dream Shield"])
+
+    def test_a_menu_left_open_is_used_without_teleporting_or_pressing_x(self):
+        game = FakeGame(level=8, known=("Dark Sprite", "Ghoul"), zone=RAVENWOOD)
+        game.menu, game.menu_already_open = ["The Buried Truth", ""], True
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.did("approach"), [], "the game holds the wizard while the menu is up: no teleport")
+        self.assertEqual(game.x_presses, 0)
+        self.assertEqual(game.known, ["Dark Sprite", "Ghoul", "Dream Shield"])
+
+    def test_no_teleport_when_the_trainers_prompt_is_already_showing(self):
+        game = FakeGame(level=8, known=("Dark Sprite", "Ghoul"), zone=RAVENWOOD)
+        game.at_trainer = True
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.did("approach"), [])
+        self.assertEqual(game.x_presses, 1)
         self.assertEqual(game.known, ["Dark Sprite", "Ghoul", "Dream Shield"])
 
     def test_a_menu_without_training_is_closed(self):
