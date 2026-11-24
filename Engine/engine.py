@@ -262,6 +262,11 @@ async def leave_dorm(client) -> bool:
         await click_window_by_path(client, DORM_BUTTON, True)
         await asyncio.sleep(6)
     await client.goto(70.15016174316406, 9.419374465942383)
+    # Deimos then walks backwards, which only leads out of the door if he faces the way he
+    # would after walking here from the arrival point. Coming from anywhere else he backs
+    # into a wall, so the facing is set, not assumed.
+    with contextlib.suppress(Exception):
+        await client.body.write_yaw(utils.calculate_perfect_yaw(XYZ(29.56, 4.14, 0.0), XYZ(70.15, 9.42, 0.0)))
     started = time.time()
     while not await client.is_loading() and await client.zone_name() == DORM and time.time() - started < 20:
         await client.send_key(Keycode.S, 0.1)
@@ -302,7 +307,7 @@ _auto_collect_rewrite = Quester.auto_collect_rewrite
 # 2026-11-23 22:22Z Triton Avenue, 22:41Z Dark Cave) happened inside this search, a second
 # or two after one of its grid teleports. Until that is understood the wizard does not do
 # it; a quest that truly needs it shows up as a stall instead of a dead client.
-ZONE_SEARCH = os.environ.get("ENGINE_ZONE_SEARCH", "ground") != "off"  # the search now visits real ground only
+ZONE_SEARCH = os.environ.get("ENGINE_ZONE_SEARCH") == "1"  # still off: a loss at 23:23Z happened in the ground-only search too
 
 
 async def guarded_auto_collect_rewrite(self, client):
