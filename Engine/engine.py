@@ -1236,6 +1236,16 @@ async def start_team_up(client, original_send_key) -> bool:
     stood in the instance until the user walked him to the fight). Now the loading screen
     comes while Deimos is watching for it, whether a team forms or he enters alone.
     """
+    if team_up["waiting"] or team_up.get("starting"):
+        return True  # live run 8: the button watcher and the walk-up both pressed it at once
+    team_up["starting"] = True  # set before the first await, so a second caller sees it
+    try:
+        return await _start_team_up(client, original_send_key)
+    finally:
+        team_up["starting"] = False
+
+
+async def _start_team_up(client, original_send_key) -> bool:
     zone = await client.zone_name()
     objective = team_up["armed"]["objective"]
     await click_window_by_path(client, TEAM_UP_BUTTON, True)
@@ -1280,10 +1290,11 @@ async def team_up_wait(client, zone, original_send_key):
                 team_up["instance"] = await client.zone_name()
                 emit("team_up_joined", zone=team_up["instance"], waited=round(time.time() - started),
                      health=await client.stats.current_hitpoints())
-                # A Team Up only loads once others have joined, so the team is at least two
-                # even when the count was never read. With teammates, questing is held (it
-                # would teleport) and he walks to their fight.
-                teammates = (team_up.get("largest_team") or 2) >= 2
+                # A Team Up only loads once others have joined, so there are always teammates.
+                # The count read in the queue is not the team size (live run 8 showed 1/3,
+                # then 1/2, and he still loaded in with a team), so it is not used here.
+                # With teammates, questing is held (it would teleport) and he walks to their fight.
+                teammates = True
                 team_up["joining"] = teammates
                 try:
                     await join_team_fight(client, teammates)
