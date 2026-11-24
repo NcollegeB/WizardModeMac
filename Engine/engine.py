@@ -322,6 +322,52 @@ SEARCH_JUMP_PAUSE = 2.0
 SEARCH_ON_FOOT = os.environ.get("ENGINE_SEARCH_ON_FOOT", "1") == "1"  # runs of teleports are what kills the client
 
 
+COLLECTIBLES_FILE = os.path.join(os.path.dirname(os.path.abspath(args.events)), "collectibles.json")
+
+
+def known_collectibles():
+    try:
+        with open(COLLECTIBLES_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def remember_collectible(zone, wanted, where):
+    known = known_collectibles()
+    spots = known.setdefault(f"{zone}|{wanted}", [])
+    if all(abs(x - where.x) + abs(y - where.y) > 200 for x, y, _ in spots):
+        spots.append([round(where.x, 1), round(where.y, 1), round(where.z, 1)])
+        with contextlib.suppress(OSError):
+            with open(COLLECTIBLES_FILE, "w", encoding="utf-8") as f:
+                json.dump(known, f)
+
+
+async def visit_known_collectibles(quester, client, walker):
+    """Go straight to places where this quest's item has been seen before.
+
+    A search from the zone entrance kept ending in the first duel circle, far from the
+    items (2026-11-24: cogs 18,000 units up the street, four trips, none got there).
+    """
+    wanted = (await quester.get_collect_quest_object_name() or "").strip().lower()
+    spots = known_collectibles().get(f"{await client.zone_name()}|{wanted}", [])
+    here = await client.body.position()
+    for x, y, z in sorted(spots, key=lambda p: (p[0] - here.x) ** 2 + (p[1] - here.y) ** 2):
+        if walker.tried.get((round(x / 100), round(y / 100)), 0) > 3:
+            continue
+        waited = time.time()
+        while not await is_free(client) and time.time() - waited < 300:
+            await asyncio.sleep(0.5)
+        emit("visiting_known_collectible", wanted=wanted, at=[x, y, z])
+        mac_adapter.walk_last_stretch = True
+        try:
+            await type(client).teleport(client, XYZ(x, y, z))
+        finally:
+            mac_adapter.walk_last_stretch = False
+        await asyncio.sleep(3)
+        await collect_by_name(quester, client, walker)
+
+
 class CollectibleTaken(Exception):
     """Ends a zone search early: the item was found by name and picked up."""
 
@@ -352,6 +398,7 @@ async def collect_by_name(quester, client, walker):
         if wanted in text.replace("_", " ").replace("-", " ") or wanted in text:
             where = await entity.location()
             emit("collectible_found", wanted=wanted, names=names, at=str(where))
+            remember_collectible(await client.zone_name(), wanted, where)
             spot = (round(where.x / 100), round(where.y / 100))
             walker.tried[spot] = walker.tried.get(spot, 0) + 1
             if walker.tried[spot] > 3:
@@ -610,6 +657,7 @@ async def guarded_auto_collect_rewrite(self, client):
     client.teleport = walker.walk_to
     try:
         await collect_by_name(self, client, walker)  # it may already be in sight
+        await visit_known_collectibles(self, client, walker)
         return await _auto_collect_rewrite(self, client)
     except CollectibleTaken:
         return
