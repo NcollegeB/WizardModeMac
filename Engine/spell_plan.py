@@ -1,12 +1,24 @@
-"""Which spells a wizard's own school trainer teaches, and the checks before one is bought.
+"""Which spells each school's trainers teach, the way to each trainer, and the checks before a spell is bought.
 
 Plain data and pure functions: nothing here reads the game, so `Tests/Engine` runs it with any
 Python. `spell_training.py` does the travelling and clicking.
 
-The lists are the game's own. `Tools/GameData/trainers.py` reads them from the installed
-client's files (WizTrainingBehavior of each trainer, client build V_r814353); run it again
-after a game update and compare. They stop at level 16 because this engine stays in Wizard
-City, and they leave out the starter spell and every spell the game puts behind a quest.
+The table is the game's own. `Tools/GameData/trainers.py` reads it from the installed client's
+files (each trainer's WizTrainingBehavior, the zones' placed objects and door volumes; last
+compared on client build r814545). Run it again after a game update and compare.
+
+A school has one or more trainers inside Wizard City, visited in order. A wizard only ever goes
+to the trainers of his own school:
+- Fire, Ice, Storm, Myth and Life: the professor, inside the school building in Ravenwood.
+- Death: Malorn Ashthorn outdoors in Ravenwood up to Vampire, then Dworgyn in the Death School
+  in Nightside (through the Commons and behind its waterfall).
+- Balance: Arthur Wethersfield outdoors in Ravenwood. Its professor is in another world.
+A trainer's "route" is the doors from Ravenwood to the zone he stands in, as (zone, the spot
+to step on); "exit" is the spot inside that leads back out.
+
+Left out of every list: the starter spell, every spell the game puts behind a quest, spells
+above level 33 (from 40 on the game makes the wizard choose between two), and any spell whose
+prerequisite is not itself on the list.
 
 The rule that keeps a training point from being spent by mistake: a row in the trainer window
 is only ever chosen when it is on this list for the wizard's own school, the game shows it
@@ -26,51 +38,114 @@ SCHOOL_IDS = {2343174: "Fire", 72777: "Ice", 83375795: "Storm", 2448141: "Myth",
 
 # Output of Tools/GameData/trainers.py. "name" is what the trainer window shows.
 PLANS = {
-    "Fire": {"trainer": "Dalia Falmea", "object": "WC-RAV-NPC04", "zone": "WizardCity/Interiors/WC_SchoolFire",
-             "position": (787.0, 9.5, 99.8),
-             "spells": [{"name": "Fire Elf", "level": 5, "requires": "Fire Cat"},
-                        {"name": "Glacial Shield", "level": 8, "requires": "Fire Elf"},
-                        {"name": "Sunbird", "level": 10, "requires": "Glacial Shield"},
-                        {"name": "Fire Trap", "level": 16, "requires": "Sunbird"}]},
-    "Ice": {"trainer": "Lydia Greyrose", "object": "WC-RAV-NPC03", "zone": "WizardCity/Interiors/WC_SchoolFrost",
-            "position": (761.5, 20.7, 147.8),
-            "spells": [{"name": "Snow Serpent", "level": 5, "requires": "Frost Beetle"},
-                       {"name": "Volcanic Shield", "level": 8, "requires": "Snow Serpent"},
-                       {"name": "Evil Snowman", "level": 10, "requires": "Volcanic Shield"},
-                       {"name": "Tower Shield", "level": 16, "requires": "Evil Snowman"}]},
-    "Storm": {"trainer": "Halston Balestrom", "object": "WC-RAV-NPC05", "zone": "WizardCity/Interiors/WC_SchoolStorm",
-              "position": (938.9, -1.2, 202.1),
-              "spells": [{"name": "Lightning Bats", "level": 5, "requires": "Thunder Snake"},
-                         {"name": "Thermic Shield", "level": 8, "requires": "Lightning Bats"},
-                         {"name": "Storm Shark", "level": 10, "requires": "Thermic Shield"},
-                         {"name": "Storm Trap", "level": 16, "requires": "Storm Shark"}]},
-    "Myth": {"trainer": "Cyrus Drake", "object": "WC-RAV-NPC02", "zone": "WizardCity/Interiors/WC_SchoolMyth",
-             "position": (807.5, 13.8, 100.0),
-             "spells": [{"name": "Troll", "level": 5, "requires": "Bloodbat"},
-                        {"name": "Myth Trap", "level": 8, "requires": "Troll"},
-                        {"name": "Cyclops", "level": 10, "requires": "Myth Trap"},
-                        {"name": "Ether Shield", "level": 16, "requires": "Cyclops"}]},
-    "Life": {"trainer": "Moolinda Wu", "object": "WC-RAV-NPC01", "zone": "WizardCity/Interiors/WC_SchoolLife",
-             "position": (760.2, 15.5, 100.0),
-             "spells": [{"name": "Leprechaun", "level": 5, "requires": "Imp"},
-                        {"name": "Legend Shield", "level": 8, "requires": "Leprechaun"},
-                        {"name": "Sprite", "level": 10, "requires": "Legend Shield"},
-                        {"name": "Spirit Armor", "level": 16, "requires": "Sprite"}]},
-    # The Death school is gone from Ravenwood. Its professor, Dworgyn, teaches in Nightside; the
-    # student Malorn Ashthorn teaches the same first five spells where the school stood.
-    "Death": {"trainer": "Malorn Ashthorn", "object": "WC-RAV-NPC08", "zone": RAVENWOOD,
-              "position": (229.3, 6034.8, -30.5),
-              "after": "Later Death spells come from Dworgyn in Nightside, from level 18, and from quests.",
-              "spells": [{"name": "Ghoul", "level": 5, "requires": "Dark Sprite"},
-                         {"name": "Dream Shield", "level": 8, "requires": "Ghoul"},
-                         {"name": "Banshee", "level": 10, "requires": "Dream Shield"},
-                         {"name": "Vampire", "level": 16, "requires": "Banshee"}]},
-    "Balance": {"trainer": "Arthur Wethersfield", "object": "WC-RAV-NPC09", "zone": RAVENWOOD,
-                "position": (558.6, 445.0, 7.2),
-                "spells": [{"name": "Scorpion", "level": 5, "requires": "Scarab"},
-                           {"name": "Weakness", "level": 8, "requires": "Scorpion"},
-                           {"name": "Locust Swarm", "level": 10, "requires": "Weakness"},
-                           {"name": "Sandstorm", "level": 16, "requires": "Locust Swarm"}]},
+    "Fire": [
+        {"trainer": "Dalia Falmea", "object": "WC-RAV-NPC04", "zone": "WizardCity/Interiors/WC_SchoolFire", "position": (787.0, 9.5, 99.8),
+         "route": [("WizardCity/WC_Ravenwood", (1762.3, 6211.4, 19.1))], "exit": (-347.9, -12.2, 34.1),
+         "spells": [
+             {"name": "Fire Elf", "level": 5, "requires": "Fire Cat"},
+             {"name": "Glacial Shield", "level": 8, "requires": "Fire Elf"},
+             {"name": "Sunbird", "level": 10, "requires": "Glacial Shield"},
+             {"name": "Fire Trap", "level": 16, "requires": "Sunbird"},
+             {"name": "Glacial Golem", "level": 20, "requires": "Glacial Shield"},
+             {"name": "Meteor Strike", "level": 22, "requires": "Fire Trap"},
+             {"name": "Wyldfire", "level": 26, "requires": "Meteor Strike"},
+             {"name": "Phoenix", "level": 33, "requires": "Wyldfire"},
+         ]},
+    ],
+    "Ice": [
+        {"trainer": "Lydia Greyrose", "object": "WC-RAV-NPC03", "zone": "WizardCity/Interiors/WC_SchoolFrost", "position": (761.5, 20.7, 147.8),
+         "route": [("WizardCity/WC_Ravenwood", (3605.0, 3662.4, 17.6))], "exit": (-356.0, -12.2, 34.1),
+         "spells": [
+             {"name": "Snow Serpent", "level": 5, "requires": "Frost Beetle"},
+             {"name": "Volcanic Shield", "level": 8, "requires": "Snow Serpent"},
+             {"name": "Evil Snowman", "level": 10, "requires": "Volcanic Shield"},
+             {"name": "Tower Shield", "level": 16, "requires": "Evil Snowman"},
+             {"name": "Volcanic Golem", "level": 20, "requires": "Volcanic Shield"},
+             {"name": "Ice Wyvern", "level": 22, "requires": "Tower Shield"},
+             {"name": "Blizzard", "level": 26, "requires": "Ice Wyvern"},
+             {"name": "Balefrost", "level": 30, "requires": "Blizzard"},
+             {"name": "Blight Hound", "level": 33, "requires": "Balefrost"},
+         ]},
+    ],
+    "Storm": [
+        {"trainer": "Halston Balestrom", "object": "WC-RAV-NPC05", "zone": "WizardCity/Interiors/WC_SchoolStorm", "position": (938.9, -1.2, 202.1),
+         "route": [("WizardCity/WC_Ravenwood", (2909.5, 677.0, 41.3))], "exit": (-352.9, -12.2, 34.1),
+         "spells": [
+             {"name": "Lightning Bats", "level": 5, "requires": "Thunder Snake"},
+             {"name": "Thermic Shield", "level": 8, "requires": "Lightning Bats"},
+             {"name": "Storm Shark", "level": 10, "requires": "Thermic Shield"},
+             {"name": "Storm Trap", "level": 16, "requires": "Storm Shark"},
+             {"name": "Thermic Golem", "level": 20, "requires": "Thermic Shield"},
+             {"name": "Kraken", "level": 22, "requires": "Storm Trap"},
+             {"name": "Windstorm", "level": 26, "requires": "Kraken"},
+             {"name": "Darkwind", "level": 30, "requires": "Windstorm"},
+             {"name": "Stormzilla", "level": 33, "requires": "Darkwind"},
+         ]},
+    ],
+    "Myth": [
+        {"trainer": "Cyrus Drake", "object": "WC-RAV-NPC02", "zone": "WizardCity/Interiors/WC_SchoolMyth", "position": (807.5, 13.8, 100.0),
+         "route": [("WizardCity/WC_Ravenwood", (-3581.6, 3938.3, 39.1))], "exit": (-351.8, -12.2, 34.1),
+         "spells": [
+             {"name": "Troll", "level": 5, "requires": "Blood Bat"},
+             {"name": "Myth Trap", "level": 8, "requires": "Troll"},
+             {"name": "Cyclops", "level": 10, "requires": "Myth Trap"},
+             {"name": "Ether Shield", "level": 16, "requires": "Cyclops"},
+             {"name": "Ether Golem", "level": 20, "requires": "Ether Shield"},
+             {"name": "Humongofrog", "level": 22, "requires": "Ether Shield"},
+             {"name": "Time of Legend", "level": 26, "requires": "Humongofrog"},
+             {"name": "Minotaur", "level": 33, "requires": "Time of Legend"},
+         ]},
+    ],
+    "Life": [
+        {"trainer": "Moolinda Wu", "object": "WC-RAV-NPC01", "zone": "WizardCity/Interiors/WC_SchoolLife", "position": (760.2, 15.5, 100.0),
+         "route": [("WizardCity/WC_Ravenwood", (-2904.7, 624.5, -0.0))], "exit": (-359.5, -12.2, 34.1),
+         "spells": [
+             {"name": "Leprechaun", "level": 5, "requires": "Imp"},
+             {"name": "Legend Shield", "level": 8, "requires": "Leprechaun"},
+             {"name": "Sprite", "level": 10, "requires": "Legend Shield"},
+             {"name": "Spirit Armor", "level": 16, "requires": "Sprite"},
+             {"name": "Legend Golem", "level": 20, "requires": "Legend Shield"},
+             {"name": "Seraph", "level": 22, "requires": "Spirit Armor"},
+             {"name": "Satyr", "level": 26, "requires": "Seraph"},
+             {"name": "Hunting Wyrm", "level": 28, "requires": "Satyr"},
+             {"name": "Earth Walker", "level": 33, "requires": "Satyr"},
+         ]},
+    ],
+    "Death": [
+        {"trainer": "Malorn Ashthorn", "object": "WC-RAV-NPC08", "zone": "WizardCity/WC_Ravenwood", "position": (229.3, 6034.8, -30.5),
+         "spells": [
+             {"name": "Ghoul", "level": 5, "requires": "Dark Sprite"},
+             {"name": "Dream Shield", "level": 8, "requires": "Ghoul"},
+             {"name": "Banshee", "level": 10, "requires": "Dream Shield"},
+             {"name": "Vampire", "level": 16, "requires": "Banshee"},
+         ]},
+        {"trainer": "Dworgyn", "object": "WC-NIS-NPC01", "zone": "WizardCity/Interiors/WC_SchoolDeath", "position": (748.5, 8.4, 104.0),
+         "route": [("WizardCity/WC_Ravenwood", (21.6, -2170.2, -105.0)), ("WizardCity/WC_Hub", (2578.3, 5078.9, -0.1)), ("WizardCity/WC_NightSide", (455.3, 46.7, 34.2))], "exit": (-351.4, -12.2, 34.1),
+         "spells": [
+             {"name": "Dream Golem", "level": 20, "requires": "Dream Shield"},
+             {"name": "Feint", "level": 22, "requires": "Vampire"},
+             {"name": "Skeletal Pirate", "level": 26, "requires": "Feint"},
+             {"name": "Doom and Gloom", "level": 33, "requires": "Skeletal Pirate"},
+             {"name": "Deadzone", "level": 33, "requires": "Skeletal Pirate"},
+         ]},
+    ],
+    "Balance": [
+        {"trainer": "Arthur Wethersfield", "object": "WC-RAV-NPC09", "zone": "WizardCity/WC_Ravenwood", "position": (558.6, 445.0, 7.2),
+         "spells": [
+             {"name": "Scorpion", "level": 5, "requires": "Scarab"},
+             {"name": "Weakness", "level": 8, "requires": "Scorpion"},
+             {"name": "Locust Swarm", "level": 10, "requires": "Weakness"},
+             {"name": "Sandstorm", "level": 16, "requires": "Locust Swarm"},
+             {"name": "Elemental Golem", "level": 20, "requires": "Sandstorm"},
+             {"name": "Gearhead Destroyer", "level": 20, "requires": "Sandstorm"},
+             {"name": "Balance of Power", "level": 22, "requires": "Gearhead Destroyer"},
+         ]},
+    ],
+}
+
+# What to say once a school's last trainer in Wizard City has nothing left.
+AFTERWARDS = {
+    "Balance": "The Balance professor teaches in Krokotopia, outside Wizard City.",
 }
 
 _TAG = re.compile(r"<[^>]*>")
@@ -113,23 +188,34 @@ class Row:
     cost_text: str = ""
 
 
-def plan_for(school: Optional[str]) -> Optional[dict]:
-    return PLANS.get(school) if school else None
+def stages_for(school: Optional[str]) -> list:
+    """The school's trainers inside Wizard City, in the order its wizards visit them."""
+    return PLANS.get(school, []) if school else []
 
 
-def finished(plan: dict, learned=()) -> bool:
-    """True once every spell on the list is known: this trainer has nothing left to teach."""
+def finished(stages, learned=()) -> bool:
+    """True once every spell of every trainer on the school's list is known."""
     known = {name.casefold() for name in learned}
-    return all(spell["name"].casefold() in known for spell in plan["spells"])
+    return all(spell["name"].casefold() in known for stage in stages for spell in stage["spells"])
 
 
-def what_comes_after(plan: dict) -> str:
-    return plan.get("after", f"Higher spells come from {plan['trainer']} and from quests; this list stops at level 16.")
+def what_comes_after(school: str) -> str:
+    return AFTERWARDS.get(school, "Higher spells are not on this list (it stops at level 33), and some come from quests.")
 
 
-def reachable(plan: dict) -> bool:
-    """Trainers standing outdoors in Ravenwood. Going into a school building is not built."""
-    return plan["zone"] == RAVENWOOD
+def reachable(stage: dict) -> bool:
+    """A trainer outdoors in Ravenwood, or one with a known way through the doors."""
+    return stage["zone"] == RAVENWOOD or bool(stage.get("route"))
+
+
+def next_visit(stages, level: int, learned=(), settled=None, dry_run: bool = False):
+    """(trainer to visit, the spells to ask for), or (None, []). Trainers are taken in order,
+    so a wizard is sent to a later one only when the earlier ones have nothing due."""
+    for stage in stages:
+        wanted = due(stage, level, learned, settled, dry_run)
+        if wanted:
+            return stage, wanted
+    return None, []
 
 
 def due(plan: dict, level: int, learned=(), settled=None, dry_run: bool = False) -> list:

@@ -1,10 +1,15 @@
-"""Automatic spell training at the wizard's own school trainer (not in Deimos).
+"""Automatic spell training at the trainers of the wizard's own school (not in Deimos).
 
-When the wizard's level allows a spell on the fixed list in `spell_plan.py`, the engine takes
-him to his school's trainer in Ravenwood, opens the trainer window and buys that spell, then
+When the wizard's level allows a spell on his school's list in `spell_plan.py`, the engine
+takes him to the trainer who teaches it, opens the trainer window and buys that spell, then
 asks the deck updater to rebuild the deck. It runs as one step of the questing loop
 (`engine.guarded_auto_quest_solo`), so questing, a deck rebuild and a trainer visit never
 overlap, and only while Questing is on.
+
+Each school has its own trainers, taken in order: a Fire wizard goes into the Fire school in
+Ravenwood, a Death wizard to Malorn Ashthorn and, once he has nothing left, on to Dworgyn in
+Nightside. The way is always home to the dorm, out into Ravenwood, and then through the
+doors the plan lists; afterwards the wizard steps back out of the building.
 
 What keeps a training point from being spent by mistake:
 - only spells on the list for the wizard's own school, at the trainer listed for it;
@@ -162,9 +167,11 @@ async def _step(game) -> bool:
     zone = await game.zone()
     if not zone or not zone.startswith("WizardCity/"):
         return False
+    if await _route_check(game):
+        return True
     school_id, school = await game.school()
-    plan = spell_plan.plan_for(school)
-    if plan is None:
+    stages = spell_plan.stages_for(school)  # only ever the wizard's own school
+    if not stages:
         _say_once(("school", school_id), "spell_training_unknown_school", school_id=school_id,
                   note="Spell training is off: the wizard's school could not be read.")
         return False
@@ -173,17 +180,18 @@ async def _step(game) -> bool:
     records = _load_records()
     record = _record(records, key)
     dry_run = bool(flags.get("spellTrainingDryRun", True))
-    wanted = spell_plan.due(plan, level, record["learned"], record["settled"], dry_run)
-    if not wanted:
-        if spell_plan.finished(plan, record["learned"]):
-            _say_once(("finished", key), "spell_training_finished", school=school, trainer=plan["trainer"], learned=record["learned"],
-                      note=f"{plan['trainer']} has nothing more to teach. {spell_plan.what_comes_after(plan)}")
+    plan, wanted = spell_plan.next_visit(stages, level, record["learned"], record["settled"], dry_run)
+    if plan is None:
+        if spell_plan.finished(stages, record["learned"]):
+            last = stages[-1]["trainer"]
+            _say_once(("finished", key), "spell_training_finished", school=school, trainer=last, learned=record["learned"],
+                      note=f"{last} has nothing more to teach. {spell_plan.what_comes_after(school)}")
         return False
     if not spell_plan.reachable(plan):
-        _say_once(("indoors", school), "spell_training_trainer_indoors", school=school, trainer=plan["trainer"], zone=plan["zone"],
-                  note=f"{plan['trainer']} teaches inside the {school} school. Going into a school building is not built yet.")
+        _say_once(("no way", plan["trainer"]), "spell_training_no_route", school=school, trainer=plan["trainer"], zone=plan["zone"],
+                  note=f"No way to {plan['trainer']} is known.")
         return False
-    if zone != DORM and "Interior" in zone:
+    if zone not in (DORM, plan["zone"]) and "Interior" in zone:
         return False  # never walk out of a tower or a shop in the middle of a quest step
     failure = _run["failures"].get(key)
     if failure and failure["level"] == level and (failure["count"] >= MAX_FAILURES or _now() - failure["at"] < RETRY_AFTER):
@@ -195,7 +203,7 @@ async def _step(game) -> bool:
     _engine["state"]["side_task"] = "spell training"
     outcome = {"opened": False, "why": "the visit took too long", "results": []}
     try:
-        outcome = await asyncio.wait_for(_visit(game, plan, level, record, dry_run), VISIT_SECONDS)
+        outcome = await asyncio.wait_for(_visit(game, plan, stages, level, record, dry_run), _time_allowed(plan))
     except asyncio.TimeoutError:
         pass
     except Exception as exc:  # a failed read mid-visit must not take the questing loop down
@@ -211,7 +219,31 @@ async def _step(game) -> bool:
         finally:
             _engine["state"]["side_task"] = None
     _settle(records, key, record, plan, level, dry_run, outcome)
+    await _leave(game, plan)
     return True
+
+
+def _time_allowed(plan) -> float:
+    """The window part of a visit stays under the engine's stall limit; getting there is on top:
+    home and out of the dorm (that walk alone took 50 s once), then a zone change per door."""
+    return VISIT_SECONDS + 100 + 45 * len(plan.get("route", ()))
+
+
+async def _leave(game, plan):
+    """Back out of a trainer's building, so questing starts from a zone it knows."""
+    spot = plan.get("exit")
+    if not spot:
+        return
+    _engine["state"]["side_task"] = "spell training"
+    try:
+        here = await game.zone()
+        if here == plan["zone"] and not _run["left_open"]:
+            arrived = await asyncio.wait_for(game.through_door(spot, here), 40)
+            _emit("spell_training_left", trainer=plan["trainer"], zone=arrived)
+    except Exception:
+        pass
+    finally:
+        _engine["state"]["side_task"] = None
 
 
 def _settle(records, key, record, plan, level, dry_run, outcome):
@@ -252,21 +284,29 @@ def _settle(records, key, record, plan, level, dry_run, outcome):
 
 # --- one visit --------------------------------------------------------------------------------
 
-async def _visit(game, plan, level, record, dry_run) -> dict:
+async def _visit(game, plan, stages, level, record, dry_run) -> dict:
     outcome = {"opened": False, "why": None, "results": [], "known": []}
     released = await game.prepare()
     if released:
         _emit("spell_training_released_keys", keys=released)
-    if not await _travel(game, plan["zone"]):
-        outcome["why"] = "could not get to Ravenwood"
+    arrived, why = await _travel(game, plan)
+    if not arrived:
+        outcome["why"] = why
         return outcome
+    known = {name.casefold() for name in record["learned"]}
+    candidates = [spell for spell in plan["spells"] if spell["level"] <= level and spell["name"].casefold() not in known]
     opened, why = await _open_trainer(game, plan)
+    if opened and await game.visible_rows() == 0:
+        # A trainer whose window opens with an empty list has nothing for this wizard: he knows
+        # those spells already (a wizard who trained by hand, or a lost record). That is an
+        # answer, not a failure, and the next trainer in line gets his turn.
+        outcome.update(opened=True, results=[{"spell": spell["name"], "result": "not offered"} for spell in candidates])
+        _emit("spell_trainer_nothing_listed", trainer=plan["trainer"], reason=NOTHING_LISTED)
+        return outcome
     if not opened:
         outcome["why"] = why
         return outcome
     outcome["opened"] = True
-    known = {name.casefold() for name in record["learned"]}
-    candidates = [spell for spell in plan["spells"] if spell["level"] <= level and spell["name"].casefold() not in known]
     for spell in candidates:
         if _engine["state"].get("stop"):
             break
@@ -274,7 +314,7 @@ async def _visit(game, plan, level, record, dry_run) -> dict:
         outcome["results"].append(result)
         if result["result"] in ("learned", "would train"):
             # The game only enables a spell once the one before it is known.
-            outcome["known"] += _ancestors(plan, spell)
+            outcome["known"] += _ancestors(stages, spell)
         if result["result"] in ("failed", "would train"):
             break  # after a surprise nothing more is clicked; a dry run stops where a real one would buy
     return outcome
@@ -285,13 +325,50 @@ async def _visit(game, plan, level, record, dry_run) -> dict:
 # own Home key (what Deimos's navigate_to_ravenwood presses), then the button once more, and
 # what happened is written down each time.
 WAYS_HOME = ("dorm button", "home key", "dorm button")
+NOTHING_LISTED = "the trainer's list is empty"
+NO_TRAINING_ENTRY = "the trainer's menu has no training entry"
+PLACES = {"WC_Ravenwood": "Ravenwood", "WC_Hub": "the Commons", "WC_NightSide": "Nightside", "WC_SchoolFire": "the Fire school",
+          "WC_SchoolFrost": "the Ice school", "WC_SchoolStorm": "the Storm school", "WC_SchoolMyth": "the Myth school",
+          "WC_SchoolLife": "the Life school", "WC_SchoolDeath": "the Death school"}
 
 
-async def _travel(game, zone) -> bool:
-    """Into Ravenwood: home to the dorm, then out of its door."""
+def _place(zone) -> str:
+    return PLACES.get((zone or "").split("/")[-1], zone or "nowhere")
+
+
+async def _travel(game, plan):
+    """To the trainer's zone. (True, None), or (False, what stopped it).
+
+    Every way starts in Ravenwood, reached by going home to the dorm and out of its door. A
+    trainer outdoors in Ravenwood is there. For the others the plan lists the doors: a spot to
+    step on in each zone, and the zone that must come next. A wizard already somewhere along
+    the way goes on from there.
+    """
+    route = list(plan.get("route", ()))
+    along = [zone for zone, _spot in route]
     here = await game.zone()
-    if here == zone:
-        return True
+    if here == plan["zone"]:
+        return True, None
+    if here not in along and here != spell_plan.RAVENWOOD:
+        if not await _to_ravenwood(game, here):
+            return False, "could not get to Ravenwood"
+        here = spell_plan.RAVENWOOD
+    if not route:
+        return here == plan["zone"], None if here == plan["zone"] else "could not get to Ravenwood"
+    for index in range(along.index(here) if here in along else 0, len(route)):
+        zone, spot = route[index]
+        expected = route[index + 1][0] if index + 1 < len(route) else plan["zone"]
+        arrived = await game.through_door(spot, zone)
+        _emit("spell_training_door", trainer=plan["trainer"], zone=zone, spot=list(spot), arrived=arrived, expected=expected)
+        if arrived != expected:
+            _emit("spell_training_travel_blocked", zone=arrived, windows=await game.visible_windows())
+            return False, f"could not get from {_place(zone)} into {_place(expected)}"
+    return True, None
+
+
+async def _to_ravenwood(game, here) -> bool:
+    """Home to the dorm, then out of its door."""
+    zone = spell_plan.RAVENWOOD
     for attempt, how in enumerate(WAYS_HOME):
         if here == DORM:
             break
@@ -313,13 +390,52 @@ async def _travel(game, zone) -> bool:
     return False
 
 
-def _ancestors(plan, spell) -> list:
-    by_name = {entry["name"]: entry for entry in plan["spells"]}
+def _ancestors(stages, spell) -> list:
+    by_name = {entry["name"]: entry for stage in stages for entry in stage["spells"]}
     out, current = [], by_name.get(spell.get("requires"))
     while current is not None and current["name"] not in out:
         out.append(current["name"])
         current = by_name.get(current.get("requires"))
     return out
+
+
+ROUTE_CHECK_FILE = "trainer-route-check.txt"
+
+
+async def _route_check(game) -> bool:
+    """A test of the ways, asked for by a file in the run folder that names schools.
+
+    For each named school the wizard walks to each of its trainers and the interact prompt is
+    read. X is not pressed and nothing is bought, so it can be run with a wizard of any school.
+    The file is removed first, so it runs once.
+    """
+    path = os.path.join(_engine["run_dir"], ROUTE_CHECK_FILE) if _engine["run_dir"] else None
+    if not path or not os.path.exists(path):
+        return False
+    with contextlib.suppress(OSError):
+        with open(path, encoding="utf-8") as f:
+            asked = f.read().replace(",", " ").split()
+        os.remove(path)
+    schools = [school for school in spell_plan.PLANS if school.casefold() in {name.casefold() for name in asked}]
+    if not schools:
+        return False
+    _engine["state"]["side_task"] = "spell training"
+    try:
+        for school in schools:
+            for stage in spell_plan.stages_for(school):
+                arrived, why = await asyncio.wait_for(_travel(game, stage), _time_allowed(stage))
+                near = await game.approach(stage, 0) if arrived else {}
+                _emit("spell_trainer_route_check", school=school, trainer=stage["trainer"], arrived=arrived, why=why, zone=await game.zone(),
+                      prompt=near.get("prompt"), title=near.get("title"), ok=bool(arrived and _is_trainers_prompt(near, stage)))
+                if arrived and stage.get("exit"):
+                    left = await asyncio.wait_for(game.through_door(stage["exit"], stage["zone"]), 40)
+                    _emit("spell_training_left", trainer=stage["trainer"], zone=left)
+        _note("Checked the way to the trainers of " + ", ".join(schools))
+    except Exception as exc:
+        _emit("spell_trainer_route_check", error=repr(exc)[:200])
+    finally:
+        _engine["state"]["side_task"] = None
+    return True
 
 
 def _is_trainers_prompt(near, plan) -> bool:
@@ -362,7 +478,7 @@ async def _open_trainer(game, plan):
                 _emit("spell_trainer_menu", options=options, chosen=index)
                 if index is None:
                     await game.close_npc_menu()
-                    return False, "the trainer's menu has no training entry"
+                    return False, NO_TRAINING_ENTRY
                 await game.choose_npc_menu(index)
                 await _sleep(1.0)
                 quiet = 0
@@ -605,6 +721,19 @@ class Game:
     async def leave_dorm(self):
         await _engine["leave_dorm"](self.client)
 
+    async def through_door(self, spot, zone_before) -> str:
+        """Step onto a door's spot and return the zone the wizard is in afterwards. The game
+        moves him on by itself once he stands there; if it does not, the step is made once more."""
+        from wizwalker import XYZ
+        here = zone_before
+        for _ in range(2):
+            await self.client.teleport(XYZ(float(spot[0]), float(spot[1]), float(spot[2])))
+            here = await self.wait_for_zone_change(zone_before, 12)
+            if here != zone_before:
+                await _sleep(2)  # let the new zone settle before anything else moves the wizard
+                break
+        return here
+
     async def visible_windows(self) -> list:
         """Names of the visible top-level windows, to see what is in the way when a click does nothing."""
         out = []
@@ -725,6 +854,11 @@ class Game:
         if len(parts) == 2 and parts[0].strip().isdigit() and parts[1].strip().isdigit():
             return int(parts[0]), int(parts[1])
         return 1, 1
+
+    async def visible_rows(self) -> int:
+        """How many rows the open trainer window shows, readable or not."""
+        gui = await self._trainer()
+        return len(await self._options(gui)) if gui else 0
 
     async def read_rows(self) -> list:
         gui = await self._trainer()

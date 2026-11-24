@@ -3,10 +3,15 @@
 
 usage: trainers.py [--all] [--game-data DIR]
 
-Prints, as JSON, what each Wizard City school trainer teaches: the spell's internal name, the
-name the trainer window shows, the level the game asks for and the spell that must be known
-first, plus where the trainer stands. `Engine/spell_plan.py` holds the output of this script
-for the levels a wizard reaches in Wizard City; run it again after a game update and compare.
+Prints, as JSON, each school's trainers in the order a wizard of that school visits them, and
+for each one: the spells it teaches (the name the trainer window shows, the level the game
+asks for, the spell that must be known first), where the trainer stands, and the doors on the
+way there from Ravenwood. `Engine/spell_plan.py` holds the output of this script; run it again
+after a game update and compare.
+
+Left out unless --all is given: the starter spell, every spell the game puts behind a quest,
+spells above level 33 (from 40 on the game makes the wizard choose between two), and any
+spell whose prerequisite is not itself on the list.
 
 Nothing here touches the running game. It only reads files under
 ~/Library/Application Support/Wizard101/Bottles/wizard101/drive_c/ProgramData/KingsIsle Entertainment/Wizard101/Data/GameData.
@@ -20,6 +25,8 @@ File formats, as far as this script needs them:
   border. No type list is needed to walk the tree; the handful of property hashes used below
   were identified by their values.
 - gamedata.bin in a zone's wad: the placed objects, each ending in "<template> instance".
+- volumes.xml in a zone's wad: named volumes with a centre. The ones a wizard steps into to
+  change zone are the doors used for the routes below.
 """
 import argparse
 import json
@@ -46,19 +53,34 @@ P_TEMPLATE_NAME = 0x665CD49C    # SpellTemplate m_name
 P_OBJECT_NAME = 0x8071C6F3
 P_TEMPLATE_ID = 0x4CB232F6
 
-# One trainer per school. The Death school building is gone from Ravenwood: its professor,
-# Dworgyn, teaches in Nightside, and the student Malorn Ashthorn teaches the first Death
-# spells in Ravenwood where the school stood.
+RAVENWOOD, COMMONS, NIGHTSIDE = "WizardCity-WC_Ravenwood", "WizardCity-WC_Hub", "WizardCity-WC_NightSide"
+MAX_LEVEL = 33
+
+# Each school's trainers inside Wizard City, in the order its wizards visit them:
+# (NPC template, the zone it stands in, the doors from Ravenwood as (zone, volume name)).
+# Five professors teach inside their school buildings in
+# Ravenwood. The Death school building is gone from Ravenwood: the student Malorn Ashthorn
+# teaches the first Death spells where it stood, and the professor, Dworgyn, teaches the rest
+# in the Death School in Nightside, behind the waterfall in the Commons. Balance has no
+# building in Wizard City; Arthur Wethersfield teaches outdoors in Ravenwood.
+def _school_door(name):
+    return [(RAVENWOOD, f"TeleportVol_Teleport location (to {name}School)")]
+
+
 TRAINERS = {
-    "Fire": ("WC-RAV-NPC04", "WizardCity-Interiors-WC_SchoolFire"),
-    "Ice": ("WC-RAV-NPC03", "WizardCity-Interiors-WC_SchoolFrost"),
-    "Storm": ("WC-RAV-NPC05", "WizardCity-Interiors-WC_SchoolStorm"),
-    "Myth": ("WC-RAV-NPC02", "WizardCity-Interiors-WC_SchoolMyth"),
-    "Life": ("WC-RAV-NPC01", "WizardCity-Interiors-WC_SchoolLife"),
-    "Death": ("WC-RAV-NPC08", "WizardCity-WC_Ravenwood"),
-    "Balance": ("WC-RAV-NPC09", "WizardCity-WC_Ravenwood"),
+    "Fire": [("WC-RAV-NPC04", "WizardCity-Interiors-WC_SchoolFire", _school_door("Fire"))],
+    "Ice": [("WC-RAV-NPC03", "WizardCity-Interiors-WC_SchoolFrost", _school_door("Ice"))],
+    "Storm": [("WC-RAV-NPC05", "WizardCity-Interiors-WC_SchoolStorm", _school_door("Storm"))],
+    "Myth": [("WC-RAV-NPC02", "WizardCity-Interiors-WC_SchoolMyth", _school_door("Myth"))],
+    # The Life school's door volume has no telling name; it is the one inside the "School of Life" area.
+    "Life": [("WC-RAV-NPC01", "WizardCity-Interiors-WC_SchoolLife", [(RAVENWOOD, "Activator Volume")])],
+    "Death": [("WC-RAV-NPC08", RAVENWOOD, []),
+              ("WC-NIS-NPC01", "WizardCity-Interiors-WC_SchoolDeath",
+               [(RAVENWOOD, "TeleportVol_Teleport location (to Commons)"), (COMMONS, "Activator Volume 0 (2)"),
+                (NIGHTSIDE, "TeleportVol_Teleport location (Nightside DeathSchool Entrance)")])],
+    "Balance": [("WC-RAV-NPC09", RAVENWOOD, [])],
 }
-ALSO = {"Death (Nightside)": ("WC-NIS-NPC01", "WizardCity-Interiors-WC_SchoolDeath")}
+V_X, V_Y, V_Z = 0x7DB3F828, 0x7DB3F829, 0x7DB3F82A
 
 
 class Wad:
@@ -228,31 +250,63 @@ def placed_objects(game_data, wad_name):
     return out
 
 
-def trainer(game_data, root, spells, cache, npc, zone_wad, wizard_city_only):
+def volume_centres(game_data, wad_name):
+    """{volume name: (x, y, z)} from a zone's volumes.xml."""
+    def as_float(value):
+        return round(struct.unpack("<f", struct.pack("<i", value))[0], 1) if isinstance(value, int) and not isinstance(value, bool) else 0.0
+    out = {}
+    for obj in walk(load_object(Wad(os.path.join(game_data, wad_name + ".wad")).read("volumes.xml"))):
+        fields = props(obj)
+        names = [v for _k, v in obj["props"] if isinstance(v, str) and v and v not in ("STATIC_CLIENT_SERVER", "Sphere", "Box", "Cylinder")]
+        if names and V_X in fields:
+            out.setdefault(names[0], (as_float(fields.get(V_X)), as_float(fields.get(V_Y)), as_float(fields.get(V_Z))))
+    return out
+
+
+def zone_name(wad_name):
+    return wad_name.replace("-", "/")
+
+
+def trainer(game_data, root, spells, cache, npc, zone_wad, doors, everything, taught_before):
     template = props(load_object(root.read(f"ObjectData/WC/{npc}.xml")))
     training = next(props(b) for b in template[P_BEHAVIORS] if props(b).get(P_BEHAVIOR_NAME) == "WizTrainingBehavior")
-    entries = []
+    listed = []
     for item in training[P_TRAINING_LIST]:
         entry = props(item)
         level = entry.get(P_LEVEL) if isinstance(entry.get(P_LEVEL), int) else 0
         requirements = [props(r) for r in walk(entry.get(P_REQUIREMENTS) or [])]
         needs = [r[P_SPELL_NAME] for r in requirements if isinstance(r.get(P_SPELL_NAME), str)]
         quests = [r[P_QUEST_REQUIREMENT] for r in requirements if isinstance(r.get(P_QUEST_REQUIREMENT), str)]
-        if wizard_city_only and (level < 1 or level > 16 or quests):
-            continue  # the starter spell, spells behind a quest, and levels past Wizard City
         spell_file = spells.get(entry[P_SPELL_NAME])
         shown = shown_name(root, cache, props(load_object(root.read(spell_file))).get(P_DISPLAY_KEY)) if spell_file else None
-        entries.append({"name": shown or entry[P_SPELL_NAME], "template": entry[P_SPELL_NAME], "level": level,
-                        "requires": needs[0] if needs else None, **({"quests": quests} if quests else {})})
-    zone = zone_wad.replace("-", "/")
-    return {"trainer": shown_name(root, cache, template.get(P_DISPLAY_KEY)) or npc, "object": template.get(P_OBJECT_NAME, npc),
-            "templateId": template.get(P_TEMPLATE_ID), "zone": zone,
-            "position": placed_objects(game_data, zone_wad).get(npc), "spells": entries}
+        listed.append({"name": shown or entry[P_SPELL_NAME], "template": entry[P_SPELL_NAME], "level": level,
+                       "requires": needs[0] if needs else None, **({"quests": quests} if quests else {})})
+    shown_as = {entry["template"]: entry["name"] for entry in listed}
+    entries, have = [], set(taught_before)
+    for entry in sorted(listed, key=lambda e: e["level"]):
+        if not everything:
+            plain = all(ch.isalnum() or ch in " '-" for ch in entry["name"])
+            starter = entry["level"] < 1
+            if starter:
+                have.add(entry["template"])  # every wizard starts with it
+            needed = entry["requires"]
+            if starter or entry["template"] in taught_before or entry.get("quests") or entry["level"] > MAX_LEVEL or not plain \
+                    or (needed and needed not in have):
+                continue
+            have.add(entry["template"])
+        entries.append({"name": entry["name"], "level": entry["level"], "requires": shown_as.get(entry["requires"], entry["requires"]),
+                        **({"template": entry["template"], "quests": entry.get("quests", [])} if everything else {})})
+    out = {"trainer": shown_name(root, cache, template.get(P_DISPLAY_KEY)) or npc, "object": template.get(P_OBJECT_NAME, npc),
+           "zone": zone_name(zone_wad), "position": placed_objects(game_data, zone_wad).get(npc),
+           "route": [[zone_name(wad), volume_centres(game_data, wad).get(volume)] for wad, volume in doors], "spells": entries}
+    if doors:  # indoors: the volume that leads back out
+        out["exit"] = next((centre for name, centre in volume_centres(game_data, zone_wad).items() if name.endswith(" Exit)")), None)
+    return out, have
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--all", action="store_true", help="every spell each trainer lists, not only levels 1 to 16 without a quest")
+    parser.add_argument("--all", action="store_true", help="every spell each trainer lists, with its internal name and quests")
     parser.add_argument("--game-data", default=GAME_DATA)
     args = parser.parse_args()
     root = Wad(os.path.join(args.game_data, "Root.wad"))
@@ -264,9 +318,12 @@ def main():
                 with_name = props(load_object(data)).get(P_TEMPLATE_NAME)
                 if isinstance(with_name, str):
                     spells.setdefault(with_name, name)
-    cache = {}
-    wanted = dict(TRAINERS, **ALSO) if args.all else TRAINERS
-    out = {school: trainer(args.game_data, root, spells, cache, npc, zone, not args.all) for school, (npc, zone) in wanted.items()}
+    cache, out = {}, {}
+    for school, chain in TRAINERS.items():
+        out[school], taught = [], set()
+        for npc, zone, doors in chain:
+            stage, taught = trainer(args.game_data, root, spells, cache, npc, zone, doors, args.all, taught)
+            out[school].append(stage)
     json.dump(out, sys.stdout, indent=2)
     print()
 

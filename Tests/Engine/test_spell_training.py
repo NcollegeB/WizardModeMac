@@ -10,6 +10,7 @@ import sys
 import tempfile
 import types
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "Engine"))
 import spell_plan  # noqa: E402
@@ -20,8 +21,15 @@ DEATH, FIRE = 78318724, 2343174
 RAVENWOOD = "WizardCity/WC_Ravenwood"
 
 
+STARTERS = {"Fire": "Fire Cat", "Ice": "Frost Beetle", "Storm": "Thunder Snake", "Myth": "Blood Bat", "Life": "Imp",
+            "Death": "Dark Sprite", "Balance": "Scarab"}
+COMMONS, NIGHTSIDE = "WizardCity/WC_Hub", "WizardCity/WC_NightSide"
+DEATH_SCHOOL, FIRE_SCHOOL = "WizardCity/Interiors/WC_SchoolDeath", "WizardCity/Interiors/WC_SchoolFire"
+
+
 class FakeGame:
-    """A Death wizard and Malorn Ashthorn's window. `known` are the spells he has."""
+    """A wizard (Death unless told otherwise), the doors of Wizard City, and the window of
+    whichever trainer of his school stands in the zone he is in. `known` are the spells he has."""
 
     def __init__(self, level=6, known=("Dark Sprite",), zone="WizardCity/WC_Streets/WC_Unicorn", school_id=DEATH):
         self.level_now, self.known, self.zone_now, self.school_id = level, list(known), zone, school_id
@@ -43,6 +51,17 @@ class FakeGame:
         self.selected = None
         self.calls = []
         self.x_presses = 0
+        self.closed_doors = set()       # zones whose door does not let the wizard through
+        self.unreadable_rows = 0        # rows the window shows whose text does not read
+        # Every door spot in the table: where it stands and where it leads.
+        self.doors = {}
+        for stages in PLANS.values():
+            for stage in stages:
+                route = stage.get("route", [])
+                for index, (zone, spot) in enumerate(route):
+                    self.doors[(zone, spot)] = route[index + 1][0] if index + 1 < len(route) else stage["zone"]
+                if stage.get("exit"):
+                    self.doors[(stage["zone"], stage["exit"])] = route[-1][0]
 
     # --- what the engine reads
     async def free(self): return self.is_free
@@ -74,6 +93,13 @@ class FakeGame:
         self.calls.append(("leave dorm",))
         self.zone_now = RAVENWOOD
 
+    async def through_door(self, spot, zone_before):
+        self.calls.append(("door", zone_before, tuple(spot)))
+        leads_to = self.doors.get((self.zone_now, tuple(spot)))
+        if leads_to and self.zone_now not in self.closed_doors:
+            self.zone_now = leads_to
+        return self.zone_now
+
     async def visible_windows(self): return ["WorldView", "WorldView/windowHUD", "WorldView/SomePopup"]
 
     async def approach(self, plan, attempt):
@@ -83,9 +109,14 @@ class FakeGame:
     async def prompt(self):
         return {"prompt": self.at_trainer, "title": "Malorn Ashthorn" if self.at_trainer else "", "foundInZone": None, "position": None}
 
+    def _trainer_here(self):
+        """The trainer of the wizard's own school standing in this zone, if any."""
+        school = spell_plan.SCHOOL_IDS.get(self.school_id)
+        return next((stage for stage in PLANS.get(school, []) if stage["zone"] == self.zone_now), None)
+
     async def interact(self):
         self.x_presses += 1
-        if self.greetings:
+        if self.greetings or self._trainer_here() is None:
             return
         if self.menu is None and self.opens:
             self.window = True
@@ -105,7 +136,7 @@ class FakeGame:
 
     def _rows(self):
         rows = []
-        for spell in PLANS["Death"]["spells"]:
+        for spell in (self._trainer_here() or {"spells": []})["spells"]:
             if spell["name"] in self.known:
                 continue  # this stand-in hides learned spells
             cost = self.costs.get(spell["name"], "Free")
@@ -114,6 +145,7 @@ class FakeGame:
         return rows
 
     async def read_rows(self): return self._rows() if self.window else []
+    async def visible_rows(self): return len(self._rows()) + self.unreadable_rows if self.window else 0
     async def first_page(self): pass
     async def next_page(self): return False
 
@@ -175,6 +207,11 @@ class SpellTrainingTests(unittest.TestCase):
 
     def run_step(self, game):
         return asyncio.run(spell_training._step(game))
+
+    def remember(self, *learned, school="Death"):
+        """The record of an earlier run: these spells were seen to be learned."""
+        with open(os.path.join(self.directory.name, "spell-training.json"), "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "wizards": {f"{school}:42": {"learned": list(learned), "settled": {}}}}, f)
 
     def kinds(self): return [kind for kind, _data in self.events]
     def event(self, kind): return next(data for name, data in self.events if name == kind)
@@ -356,15 +393,99 @@ class SpellTrainingTests(unittest.TestCase):
         self.assertEqual(dorm.calls[0], ("leave dorm",))
         self.assertEqual(self.kinds().count("spell_training_visit"), 1)
 
-    def test_unknown_school_and_indoor_trainers_do_nothing(self):
+    def test_unknown_school_does_nothing(self):
         self.assertFalse(self.run_step(FakeGame(level=6, school_id=1)))
         self.assertEqual(self.event("spell_training_unknown_school"), {"school_id": 1})
-        fire = FakeGame(level=6, school_id=FIRE)
-        self.assertFalse(self.run_step(fire))
-        self.assertFalse(self.run_step(fire))
-        self.assertEqual(self.kinds().count("spell_training_trainer_indoors"), 1)
-        self.assertEqual(fire.calls, [])
-        self.assertIn("Dalia Falmea teaches inside the Fire school", spell_training.status()["spellTrainingNote"])
+
+    def test_a_fire_wizard_goes_into_the_fire_school_and_to_no_other_trainer(self):
+        fire = FakeGame(level=6, known=("Fire Cat",), school_id=FIRE)
+        self.assertTrue(self.run_step(fire))
+        door = PLANS["Fire"][0]["route"][0]
+        self.assertEqual(fire.calls[:4], [("dorm button",), ("leave dorm",), ("door", RAVENWOOD, door[1]), ("approach", "Dalia Falmea", 0)])
+        self.assertEqual(fire.known, ["Fire Cat", "Fire Elf"])
+        self.assertEqual(self.event("spell_training_visit")["trainer"], "Dalia Falmea")
+        self.assertEqual(fire.did("door")[-1], ("door", FIRE_SCHOOL, PLANS["Fire"][0]["exit"]), "and back out of the building")
+        self.assertEqual(fire.zone_now, RAVENWOOD)
+        self.assertEqual(self.event("spell_training_left"), {"trainer": "Dalia Falmea", "zone": RAVENWOOD})
+        self.assertEqual({call[1] for call in fire.did("approach")}, {"Dalia Falmea"})
+
+    def test_every_school_reaches_its_own_first_trainer(self):
+        for school_id, school in spell_plan.SCHOOL_IDS.items():
+            self.events.clear()
+            spell_training.configure(emit=lambda kind, **data: self.events.append((kind, data)), state=self.state, flags=self.flags,
+                                     run_dir=self.directory.name)
+            game = FakeGame(level=5, known=(STARTERS[school],), school_id=school_id)
+            self.assertTrue(self.run_step(game), school)
+            first = PLANS[school][0]
+            self.assertEqual(game.known, [STARTERS[school], first["spells"][0]["name"]], school)
+            self.assertEqual({call[1] for call in game.did("approach")}, {first["trainer"]}, school)
+            self.assertEqual(len(game.did("door")), 2 * len(first.get("route", [])), f"{school}: in through each door, out through one")
+
+    def test_a_death_wizard_moves_on_to_dworgyn_when_malorn_is_done(self):
+        game = FakeGame(level=22, known=("Dark Sprite", "Ghoul", "Dream Shield", "Banshee"))
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(self.event("spell_training_visit")["trainer"], "Malorn Ashthorn", "Vampire first, where he already goes")
+        self.assertEqual(game.known[-1], "Vampire")
+        self.assertEqual(game.did("door"), [])
+        self.events.clear()
+        self.assertTrue(self.run_step(game))
+        visit = self.event("spell_training_visit")
+        self.assertEqual((visit["trainer"], visit["wanted"]), ("Dworgyn", ["Dream Golem", "Feint"]))
+        route = PLANS["Death"][1]["route"]
+        self.assertEqual(game.did("door")[:3], [("door", zone, spot) for zone, spot in route])
+        self.assertEqual([zone for zone, _spot in route], [RAVENWOOD, COMMONS, NIGHTSIDE])
+        self.assertEqual(game.known[-2:], ["Dream Golem", "Feint"])
+        self.assertEqual(game.zone_now, NIGHTSIDE, "out of the Death School again")
+        self.assertEqual(spell_training.status()["spellTrainingNote"], "Learned Dream Golem, Feint from Dworgyn")
+
+    def test_a_wizard_already_on_the_way_goes_on_from_there(self):
+        self.remember("Ghoul", "Dream Shield", "Banshee", "Vampire")
+        game = FakeGame(level=22, known=("Dark Sprite", "Ghoul", "Dream Shield", "Banshee", "Vampire"), zone=COMMONS)
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.did("dorm button"), [], "no trip home from the Commons")
+        self.assertEqual([call[1] for call in game.did("door")[:2]], [COMMONS, NIGHTSIDE])
+        self.assertEqual(game.known[-1], "Feint")
+
+    def test_without_a_record_an_empty_list_sends_him_on_to_the_next_trainer(self):
+        game = FakeGame(level=22, known=("Dark Sprite", "Ghoul", "Dream Shield", "Banshee", "Vampire"))  # trained by hand
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(self.event("spell_training_visit")["trainer"], "Malorn Ashthorn")
+        self.assertEqual(self.event("spell_trainer_nothing_listed"), {"trainer": "Malorn Ashthorn", "reason": "the trainer's list is empty"})
+        self.assertEqual(spell_training.status()["spellTrainingNote"], "Nothing to learn from Malorn Ashthorn at level 22")
+        self.events.clear()
+        self.assertTrue(self.run_step(game), "no waiting: an empty list is an answer, not a failure")
+        self.assertEqual(self.event("spell_training_visit")["trainer"], "Dworgyn")
+        self.assertEqual(game.known[-2:], ["Dream Golem", "Feint"])
+
+    def test_rows_that_show_but_do_not_read_are_a_failure_not_an_empty_list(self):
+        game = FakeGame(level=22, known=("Dark Sprite", "Ghoul", "Dream Shield", "Banshee", "Vampire"))
+        game.unreadable_rows = 2
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(self.event("spell_training_done")["why"], "no rows could be read in the trainer window")
+        self.assertFalse(self.run_step(game), "he is not sent on to Dworgyn on a misread")
+
+    def test_a_door_that_stays_shut_ends_the_visit_and_says_which(self):
+        self.remember("Ghoul", "Dream Shield", "Banshee", "Vampire")
+        game = FakeGame(level=22, known=("Dark Sprite", "Ghoul", "Dream Shield", "Banshee", "Vampire"))
+        game.closed_doors.add(COMMONS)  # Nightside not opened to this wizard yet
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(self.event("spell_training_done")["why"], "could not get from the Commons into Nightside")
+        self.assertEqual(game.zone_now, COMMONS)
+        self.assertEqual(game.did("approach"), [])
+        self.assertEqual(spell_training.status()["spellTrainingNote"], "Spell training did not finish: could not get from the Commons into Nightside")
+        self.assertFalse(self.run_step(game), "not tried again straight away")
+
+    def test_a_route_check_walks_to_the_named_schools_trainers_and_buys_nothing(self):
+        with open(os.path.join(self.directory.name, spell_training.ROUTE_CHECK_FILE), "w", encoding="utf-8") as f:
+            f.write("Fire, death\n")
+        game = FakeGame(level=4, zone=RAVENWOOD)  # a Death wizard too low for any spell
+        self.assertTrue(self.run_step(game))
+        checks = [(d["school"], d["trainer"], d["ok"]) for kind, d in self.events if kind == "spell_trainer_route_check"]
+        self.assertEqual(checks, [("Fire", "Dalia Falmea", True), ("Death", "Malorn Ashthorn", True), ("Death", "Dworgyn", True)])
+        self.assertEqual((game.x_presses, game.did("select"), game.did("train")), (0, [], []))
+        self.assertFalse(os.path.exists(os.path.join(self.directory.name, spell_training.ROUTE_CHECK_FILE)), "runs once")
+        self.assertIsNone(self.state["side_task"])
+        self.assertFalse(self.run_step(game))
 
     def test_a_cancelled_visit_takes_its_mark_off_and_closes_the_window_next_time(self):
         game = FakeGame(level=6)
@@ -429,17 +550,30 @@ class SpellTrainingTests(unittest.TestCase):
                          "Are you sure you want to add this spell to your spellbook?")
         self.assertEqual(spell_training._plain(None), "")
 
-    def test_says_so_once_when_the_trainer_has_nothing_left(self):
+    def test_says_so_once_when_the_last_trainer_has_nothing_left(self):
         game = FakeGame(level=16)
         self.assertTrue(self.run_step(game))
         self.assertEqual(game.known, ["Dark Sprite", "Ghoul", "Dream Shield", "Banshee", "Vampire"])
-        game.level_now = 20
+        game.level_now = 18
+        self.assertFalse(self.run_step(game), "Malorn is done and Dworgyn has nothing before level 20")
+        self.assertNotIn("spell_training_finished", self.kinds())
+        game.level_now = 33
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.known[5:], ["Dream Golem", "Feint", "Skeletal Pirate", "Doom and Gloom", "Deadzone"])
+        game.level_now = 40
         self.assertFalse(self.run_step(game))
         self.assertFalse(self.run_step(game))
         self.assertEqual(self.kinds().count("spell_training_finished"), 1)
         self.assertEqual(spell_training.status()["spellTrainingNote"],
-                         "Malorn Ashthorn has nothing more to teach. Later Death spells come from Dworgyn in Nightside, from level 18, and from quests.")
-        self.assertEqual(len(game.did("leave dorm")), 1, "no further trips")
+                         "Dworgyn has nothing more to teach. Higher spells are not on this list (it stops at level 33), and some come from quests.")
+
+    def test_balance_ends_in_wizard_city_with_a_word_about_where_next(self):
+        game = FakeGame(level=33, known=("Scarab",), school_id=1027491821)
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(len(game.known), 8)
+        self.assertFalse(self.run_step(game))
+        self.assertEqual(spell_training.status()["spellTrainingNote"],
+                         "Arthur Wethersfield has nothing more to teach. The Balance professor teaches in Krokotopia, outside Wizard City.")
 
     def test_the_mark_stays_on_while_a_window_left_open_is_closed(self):
         game = FakeGame(level=4, zone=RAVENWOOD)
@@ -463,18 +597,69 @@ class SpellTrainingTests(unittest.TestCase):
 
 
 class SpellPlanTests(unittest.TestCase):
-    def test_every_list_is_a_chain_in_level_order(self):
+    def test_every_school_has_its_own_chain_in_level_order(self):
         self.assertEqual(sorted(PLANS), ["Balance", "Death", "Fire", "Ice", "Life", "Myth", "Storm"])
         self.assertEqual(sorted(spell_plan.SCHOOL_IDS.values()), sorted(PLANS))
-        for school, plan in PLANS.items():
-            levels = [spell["level"] for spell in plan["spells"]]
-            self.assertEqual(levels, [5, 8, 10, 16], school)
-            for before, after in zip(plan["spells"], plan["spells"][1:]):
-                self.assertEqual(after["requires"], before["name"], school)
-        self.assertEqual([s for s in PLANS if spell_plan.reachable(PLANS[s])], ["Death", "Balance"])
+        seen_spells, seen_trainers = set(), set()
+        for school, stages in PLANS.items():
+            known = {STARTERS[school]}
+            levels = []
+            for stage in stages:
+                self.assertTrue(spell_plan.reachable(stage), stage["trainer"])
+                self.assertNotIn(stage["trainer"], seen_trainers, "a trainer belongs to one school")
+                seen_trainers.add(stage["trainer"])
+                indoors = stage["zone"] != RAVENWOOD
+                self.assertEqual(bool(stage.get("route")), indoors, stage["trainer"])
+                self.assertEqual(bool(stage.get("exit")), indoors, stage["trainer"])
+                if indoors:
+                    self.assertEqual(stage["route"][0][0], RAVENWOOD, "every way starts in Ravenwood")
+                for spell in stage["spells"]:
+                    self.assertIn(spell["requires"], known, f"{school}: {spell['name']} needs a spell that is not taught before it")
+                    self.assertNotIn(spell["name"], seen_spells, "a spell is on one school's list only")
+                    known.add(spell["name"]); seen_spells.add(spell["name"]); levels.append(spell["level"])
+                    self.assertLessEqual(spell["level"], 33)
+            self.assertEqual(levels[:4], [5, 8, 10, 16], school)
+            self.assertEqual(levels, sorted(levels), school)
+        self.assertEqual([stage["trainer"] for stage in PLANS["Death"]], ["Malorn Ashthorn", "Dworgyn"])
+        self.assertEqual([len(stages) for school, stages in PLANS.items() if school != "Death"], [1] * 6)
+
+    def test_the_table_is_what_the_installed_game_says(self):
+        """Only where the game is installed: the table against Tools/GameData/trainers.py."""
+        tools = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "Tools", "GameData")
+        sys.path.insert(0, tools)
+        try:
+            import trainers
+        finally:
+            sys.path.remove(tools)
+        if not os.path.exists(os.path.join(trainers.GAME_DATA, "Root.wad")):
+            self.skipTest("the game is not installed here")
+        import io, contextlib as ctx
+        out = io.StringIO()
+        with ctx.redirect_stdout(out), unittest.mock.patch.object(sys, "argv", ["trainers.py"]):
+            trainers.main()
+        game = json.loads(out.getvalue())
+        def plain(value):
+            return json.loads(json.dumps(value))  # tuples become lists, as in the tool's output
+        for school, stages in PLANS.items():
+            for mine, theirs in zip(stages, game[school]):
+                for field in ("trainer", "object", "zone", "position", "spells"):
+                    self.assertEqual(plain(mine[field]), theirs[field], f"{school} {mine['trainer']} {field}")
+                self.assertEqual(plain(mine.get("route", [])), theirs["route"], f"{school} {mine['trainer']} route")
+                self.assertEqual(plain(mine.get("exit")), theirs.get("exit"), f"{school} {mine['trainer']} exit")
+            self.assertEqual(len(stages), len(game[school]), school)
+
+    def test_trainers_are_taken_in_order(self):
+        death = spell_plan.stages_for("Death")
+        stage, wanted = spell_plan.next_visit(death, 22, learned=["Ghoul", "Dream Shield", "Banshee"])
+        self.assertEqual((stage["trainer"], [s["name"] for s in wanted]), ("Malorn Ashthorn", ["Vampire"]))
+        stage, wanted = spell_plan.next_visit(death, 22, learned=["Ghoul", "Dream Shield", "Banshee", "Vampire"])
+        self.assertEqual((stage["trainer"], [s["name"] for s in wanted]), ("Dworgyn", ["Dream Golem", "Feint"]))
+        self.assertEqual(spell_plan.next_visit(death, 19, learned=["Ghoul", "Dream Shield", "Banshee", "Vampire"]), (None, []))
+        self.assertEqual(spell_plan.next_visit(spell_plan.stages_for("Necromancy"), 50), (None, []))
+        self.assertFalse(spell_plan.finished(death, ["Ghoul", "Dream Shield", "Banshee", "Vampire"]))
 
     def test_row_checks(self):
-        ghoul = PLANS["Death"]["spells"][0]
+        ghoul = PLANS["Death"][0]["spells"][0]
         ok = Row(1, "<center>Ghoul</center>", 5, 0, False)
         self.assertEqual(spell_plan.choose_row([ok], ghoul, 6), (ok, "ok"))
         self.assertEqual(spell_plan.choose_row([ok], ghoul, 4)[1], "needs level 5")

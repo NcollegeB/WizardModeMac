@@ -1,16 +1,16 @@
 # Automatic spell training
 
-Not in Deimos. When the wizard's level allows a new spell from his own school's trainer, the engine takes him to the trainer in Ravenwood, buys that spell, and asks the deck updater to rebuild the deck. Then questing goes on.
+Not in Deimos. When the wizard's level allows a new spell from a trainer of his own school, the engine takes him to that trainer, buys the spell, and asks the deck updater to rebuild the deck. Then questing goes on. Each school has its own trainers, taken in order: a Fire wizard goes into the Fire school, a Death wizard to Malorn Ashthorn and later on to Dworgyn in Nightside.
 
 **Status: works live.** The engine has bought two spells for a Death wizard, each for nothing and each confirmed by the spellbook growing by one with the training points unchanged: Dream Shield on November 23, 2026 (after a dry run and three live tries, each of which found something about this client), and Banshee on November 24 in one pass on client build r814545. What each run taught is under "Live runs" at the end. The spell lists and the window layout come from the installed game's own files, and the decision logic runs against a stand-in for the trainer window (`Tests/Engine`, 32 tests).
 
 ## What it does
 
 1. About every ten seconds, while Questing is on and the wizard is free and outdoors in Wizard City, it compares his level with the list for his school in `Engine/spell_plan.py`.
-2. If a listed spell is due, it goes home to the dorm (the game's dorm button, then the Home key if the button does nothing, then the button once more), walks out of the dorm into Ravenwood, and teleports to the trainer.
+2. If a listed spell is due, it goes home to the dorm (the game's dorm button, then the Home key if the button does nothing, then the button once more) and walks out of the dorm into Ravenwood. For a trainer who stands outdoors there, that is the trip. For the others it steps onto the door spots on his route, one zone change each, and checks after each that it arrived where the route says. Then it teleports to the trainer.
 3. It presses X, gets through a greeting or the NPC's menu, and reads the trainer window: each row's name, level, cost and whether the game has greyed it out, plus the training point counter.
 4. For each listed spell his level allows, in the game's order, it selects the row, checks the preview pane, presses Train, answers Yes to "Are you sure you want to add this spell to your spellbook?", and checks the result.
-5. It closes the window, records what it learned in `spell-training.json` in the run folder, and calls `deck_update.request_rebuild("spell learned: <name>")`.
+5. It closes the window, records what it learned in `spell-training.json` in the run folder, and calls `deck_update.request_rebuild("spell learned: <name>")`. If the trainer is inside a building, it steps back out through the exit.
 
 In **dry run** (the default) step 4 stops after selecting the row: it reports what it would buy and closes the window without pressing Train. The same dry run is not repeated until the wizard gains a level or dry run is turned off.
 
@@ -29,30 +29,37 @@ After Yes, the spellbook must hold exactly one more spell and the training point
 
 Anything unexpected ends the visit without pressing Train. A failed visit is retried after ten minutes, at most three times per wizard level. A visit is limited to 150 seconds, under the engine's 180 second stall limit; if the engine restarts its loops in the middle of one anyway, the window is closed at the next look.
 
-## The lists
+## The trainers and their lists
 
-`Tools/GameData/trainers.py` reads them from the installed client (it only reads files, the game can be running or not):
+`Tools/GameData/trainers.py` reads all of this from the installed client (it only reads files, the game can be running or not): what each trainer teaches, where he stands, and the doors on the way.
 
-| School | Trainer | Where | Level 5 | Level 8 | Level 10 | Level 16 |
-| --- | --- | --- | --- | --- | --- | --- |
-| Death | Malorn Ashthorn | Ravenwood, outdoors | Ghoul | Dream Shield | Banshee | Vampire |
-| Balance | Arthur Wethersfield | Ravenwood, outdoors | Scorpion | Weakness | Locust Swarm | Sandstorm |
-| Fire | Dalia Falmea | Fire school | Fire Elf | Glacial Shield | Sunbird | Fire Trap |
-| Ice | Lydia Greyrose | Ice school | Snow Serpent | Volcanic Shield | Evil Snowman | Tower Shield |
-| Storm | Halston Balestrom | Storm school | Lightning Bats | Thermic Shield | Storm Shark | Storm Trap |
-| Myth | Cyrus Drake | Myth school | Troll | Myth Trap | Cyclops | Ether Shield |
-| Life | Moolinda Wu | Life school | Leprechaun | Legend Shield | Sprite | Spirit Armor |
+| School | Trainer | Where | Spells (level) |
+| --- | --- | --- | --- |
+| Death | Malorn Ashthorn | Ravenwood, outdoors | Ghoul (5), Dream Shield (8), Banshee (10), Vampire (16) |
+| Death | Dworgyn | Death School in Nightside: Ravenwood, the Commons, behind the waterfall, the school door | Dream Golem (20), Feint (22), Skeletal Pirate (26), Doom and Gloom (33), Deadzone (33) |
+| Balance | Arthur Wethersfield | Ravenwood, outdoors | Scorpion (5), Weakness (8), Locust Swarm (10), Sandstorm (16), Elemental Golem (20), Gearhead Destroyer (20), Balance of Power (22) |
+| Fire | Dalia Falmea | Fire school in Ravenwood, through its door | Fire Elf (5), Glacial Shield (8), Sunbird (10), Fire Trap (16), Glacial Golem (20), Meteor Strike (22), Wyldfire (26), Phoenix (33) |
+| Ice | Lydia Greyrose | Ice school in Ravenwood, through its door | Snow Serpent (5), Volcanic Shield (8), Evil Snowman (10), Tower Shield (16), Volcanic Golem (20), Ice Wyvern (22), Blizzard (26), Balefrost (30), Blight Hound (33) |
+| Storm | Halston Balestrom | Storm school in Ravenwood, through its door | Lightning Bats (5), Thermic Shield (8), Storm Shark (10), Storm Trap (16), Thermic Golem (20), Kraken (22), Windstorm (26), Darkwind (30), Stormzilla (33) |
+| Myth | Cyrus Drake | Myth school in Ravenwood, through its door | Troll (5), Myth Trap (8), Cyclops (10), Ether Shield (16), Ether Golem (20), Humongofrog (22), Time of Legend (26), Minotaur (33) |
+| Life | Moolinda Wu | Life school in Ravenwood, through its door | Leprechaun (5), Legend Shield (8), Sprite (10), Spirit Armor (16), Legend Golem (20), Seraph (22), Satyr (26), Hunting Wyrm (28), Earth Walker (33) |
 
-Each spell needs the one before it, starting from the school's starter spell. The lists stop at level 16 because the engine stays in Wizard City, and leave out every spell the game puts behind a quest.
+A wizard only ever goes to the trainers of his own school, in the order shown. Each spell needs an earlier one on the same school's list, starting from the school's starter spell. Left out: the starter spell, every spell the game puts behind a quest, spells above level 33 (from 40 on the game makes the wizard choose between two), and any spell whose prerequisite is not itself on the list.
 
-The Death school building is gone from Ravenwood. Its professor, Dworgyn, teaches in Nightside; the student Malorn Ashthorn teaches the same first five Death spells where the school stood, so a Death wizard needs nothing beyond Ravenwood until level 18.
+The Death school building is gone from Ravenwood. The student Malorn Ashthorn teaches the first Death spells where it stood. The professor, Dworgyn, teaches the rest in the Death School in Nightside; his first spell without a quest is Dream Golem at level 20. Balance has no building in Wizard City and its professor is in Krokotopia, so its list ends with Arthur Wethersfield.
 
-Run the tool again after a game update and compare with `spell_plan.py`:
+When a trainer's window opens with an empty list, the wizard already knows those spells; that is taken as an answer and the next trainer in line gets his turn. When the last trainer has nothing left, the engine says so once and makes no more trips.
+
+Run the tool again after a game update. `Tests/Engine` compares the table with the installed game when the game is there:
 
 ```sh
-python3 Tools/GameData/trainers.py          # levels 1 to 16, no quest spells
-python3 Tools/GameData/trainers.py --all    # everything each trainer lists, and Dworgyn
+python3 Tools/GameData/trainers.py          # the table in spell_plan.py
+python3 Tools/GameData/trainers.py --all    # everything each trainer lists, with internal names and quests
 ```
+
+### Checking the ways without buying anything
+
+Put a file named `trainer-route-check.txt` in the run folder with school names in it (`Fire Ice Storm Myth Life Death`). The next time spell training looks, it walks the wizard to each trainer of those schools, reads the interact prompt, steps back out, and writes one `spell_trainer_route_check` event per trainer. X is not pressed, so it works with a wizard of any school. The file is removed first, so it runs once.
 
 ## Turning it on
 
@@ -74,6 +81,10 @@ It only acts while Questing is on, because it runs as a step of the questing loo
 | `spell_training_visit` | A visit starts: school, trainer, level, the spells it is after. |
 | `spell_training_travel` | Each try at going home: which way, whether the button was found, and the zone afterwards. |
 | `spell_training_travel_blocked` | It could not leave: the zone, and the names of the visible top-level windows, to see what was in the way. |
+| `spell_training_door` | A door on the route: the zone, the spot stepped on, where the wizard arrived and where the route said he should. |
+| `spell_training_left` | The zone after stepping back out of the trainer's building. |
+| `spell_trainer_route_check` | The route check's result for one trainer: arrived or not, and whose prompt showed. |
+| `spell_trainer_nothing_listed` | The trainer's window opened with an empty list. |
 | `spell_trainer_approach` | Where it stood, whether the interact prompt showed and whose it was. |
 | `spell_trainer_menu` | The NPC menu's entries, if one came up, and the one chosen. |
 | `spell_trainer_rows` | Every row as read: name, level, cost, greyed, the raw level and cost text, and the training points. |
@@ -85,9 +96,9 @@ It only acts while Questing is on, because it runs as a step of the questing loo
 
 ## Limits
 
-- Fire, Ice, Storm, Myth and Life professors teach inside their school buildings. Going through a school door is not built, so for those schools the engine only says so. Death and Balance work from Ravenwood.
-- Spells that come from quests are not covered.
-- Each list ends at level 16. When every spell on it is known the engine makes no more trips and says so once. For Death that is after Vampire: Malorn Ashthorn has nothing more, and the next Death spells come from Dworgyn in Nightside from level 18, which is not built.
+- **The doors have not been walked live yet.** The spots come from the zones' own volume files. Until the route check above has been run, only the two outdoor trainers in Ravenwood are proven, and of those only Malorn Ashthorn has sold a spell.
+- Nightside opens during Wizard City's main story. Before that, a Death wizard of level 20 or more is turned back at the waterfall; the visit ends with "could not get from the Commons into Nightside" and is tried three times per level.
+- Spells that come from quests are not covered, and the lists stop at level 33.
 - English client only: "Free", "Yes" and the confirmation text are matched as shown.
 
 ## What has been confirmed live
@@ -107,7 +118,7 @@ Two things about this client that the pinned wizwalker gets wrong, both handled 
 - **Short labels.** The client keeps a text of up to seven characters inside the string object and only longer ones behind a pointer. `maybe_text` always follows the pointer, so "Yes", "No" and "Train" read as nothing or as stray symbols. `_wide_string` reads both forms. The engine's own `quest_menu_loop` and `popup_loop` read labels with `maybe_text` and are affected the same way.
 - **The NPC's menu comes back.** A trainer reached through his menu hands the wizard back to that menu a moment after the trainer window closes, and the menu holds the wizard still until its Exit is pressed. `close_trainer` waits for it and closes it. While the menu or the trainer window is open nothing teleports: the game refuses, and refused teleports in a row are what the client died of that day.
 
-Not exercised live: the other six schools, more than one page of rows, and a spell that costs training points being refused (that is covered by the tests only).
+Not exercised live: any trainer but Malorn Ashthorn, the doors into the school buildings and into Nightside, more than one page of rows, and a spell that costs training points being refused (those are covered by the tests only).
 
 ## Live runs
 
