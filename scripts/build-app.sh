@@ -16,7 +16,7 @@ cp scripts/Info.plist "$app/Contents/Info.plist"
 # The Deimos engine: our adapter scripts, the pinned upstream sources and the Windows interpreter they run on.
 install -m 644 Engine/bootstrap.py Engine/mac_adapter.py Engine/autologin.py Engine/engine.py Engine/park.py "$engine/Engine/"
 install -m 755 Tools/DeimosRuntime/run-engine.sh Tools/DeimosRuntime/wine-run.sh "$engine/Tools/DeimosRuntime/"
-install -m 644 Engine/deck_chooser.py Engine/deck_update.py "$engine/Engine/"
+install -m 644 Engine/deck_chooser.py Engine/deck_update.py Engine/deck_adapter.py "$engine/Engine/"
 rsync -a --delete .build/deimos-runtime/ "$engine/runtime/"
 rsync -a --delete --exclude '__pycache__' .build/deimos-src/ "$engine/src/"
 install -m 644 LICENSE NOTICE.md "$app/Contents/Resources/"

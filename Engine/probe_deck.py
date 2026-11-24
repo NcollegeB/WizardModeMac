@@ -13,7 +13,7 @@ and prints what changed. It only does so if what it read passes a few checks: th
 is known, the cards counted on the deck page match the deck in memory, and the planned
 deck is mostly attacks.
 """
-import asyncio, contextlib, ctypes, json, os, sys, time
+import asyncio, contextlib, ctypes, json, os, struct, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bootstrap  # noqa
 import mac_adapter  # noqa
@@ -25,6 +25,7 @@ import deck_update
 
 BOOK = deck_update.DECK_WINDOW[-1]
 APPLY = "--apply" in sys.argv
+EXPECTED_COUNTS = []  # filled in from memory: trained spells, cards in the deck, distinct cards in the deck
 GAME_LOG = r"C:\ProgramData\KingsIsle Entertainment\Wizard101\Bin\WizardClient.log"
 
 
@@ -112,6 +113,58 @@ async def dump(window, budget, depth=6, indent=1):
                 await dump(child, budget, depth - 1, indent + 1)
 
 
+def _pointer(value) -> bool:
+    return 0x10000 < value < 0x7FFFFFFFFFFF
+
+
+async def spell_name_at(c, address):
+    """The name of the spell a GraphicalSpell at `address` shows, or None if that is not one."""
+    from wizwalker.memory.memory_objects.spell import DynamicGraphicalSpell
+    with contextlib.suppress(Exception):
+        if not _pointer(struct.unpack("<Q", await c.hook_handler.read_bytes(address + 120, 8))[0]):
+            return None
+        template = await DynamicGraphicalSpell(c.hook_handler, address).spell_template()
+        name = await template.name() if template else ""
+        if name and len(name) < 60 and all(32 <= ord(ch) < 127 for ch in name):
+            return name
+    return None
+
+
+async def explore_list(c, window, expect):
+    """Print the memory of a list control and look for where it keeps its cards.
+
+    The pinned wizwalker expects a vector of entries at +0x280. This prints everything from
+    +0x200 to +0x500, every begin/end/capacity triple in it, and for each one which offsets
+    inside its data point at a spell, so a moved layout can be read off the output."""
+    base = await window.read_base_address()
+    raw = await c.hook_handler.read_bytes(base + 0x200, 0x300)
+    words = struct.unpack(f"<{len(raw) // 8}Q", raw)
+    print(f"  memory at {base:#x}:")
+    for i in range(0, len(words), 4):
+        print(f"    +{0x200 + i * 8:03x}: " + " ".join(f"{v:016x}" for v in words[i:i + 4]))
+    for i in range(len(words) - 2):
+        begin, end, capacity = words[i:i + 3]
+        if not (_pointer(begin) and begin < end <= capacity and _pointer(capacity) and end - begin <= 0x8000):
+            continue
+        span = end - begin
+        sizes = [f"{count} x {span // count:#x}" for count in expect if count and span % count == 0]
+        print(f"  vector at +{0x200 + i * 8:03x}: {span:#x} bytes used, {capacity - begin:#x} reserved; fits {sizes or 'none of the expected counts'}")
+        with contextlib.suppress(Exception):
+            data = await c.hook_handler.read_bytes(begin, min(span, 0x900))
+            inner = struct.unpack(f"<{len(data) // 8}Q", data[:len(data) // 8 * 8])
+            found = []
+            for j, value in enumerate(inner):
+                if _pointer(value):
+                    name = await spell_name_at(c, value)
+                    if name:
+                        found.append(f"+{j * 8:03x} {name}")
+            print("    spells pointed at from its data:", found)
+            print("    first 0x180 bytes as 32-bit numbers:")
+            numbers = struct.unpack(f"<{min(len(data), 0x180) // 4}I", data[:min(len(data), 0x180) // 4 * 4])
+            for j in range(0, len(numbers), 8):
+                print(f"      +{j * 4:03x}: " + " ".join(f"{v:08x}" for v in numbers[j:j + 8]))
+
+
 async def print_list_controls(c, book):
     """The deck page's lists, found by what they are instead of by name."""
     from wizwalker.memory.memory_objects.window import DynamicDeckListControl, DynamicSpellListControl
@@ -119,6 +172,9 @@ async def print_list_controls(c, book):
         for window in await book.get_windows_with_type(kind):
             parents = "/".join([await parent.name() for parent in await window.get_parents()])
             print(f"{kind}: name {await window.name()!r} visible {await window.is_visible()} under {parents}")
+            if await window.is_visible():
+                with contextlib.suppress(Exception):
+                    await explore_list(c, window, EXPECTED_COUNTS)
             with contextlib.suppress(Exception):
                 entries = await wrapper(c.hook_handler, await window.read_base_address()).spell_entries()
                 print(f"  {len(entries)} entries")
@@ -212,6 +268,7 @@ async def main():
             contents = await behavior.deck_contents() if behavior else None
             print("deck from memory:", contents)
             memory_deck_size = sum(entry["quantity"] for entry in contents) if contents else None
+            EXPECTED_COUNTS[:] = sorted({len(await game.spellbook_ids() or []), memory_deck_size or 0, len(contents or []), 64, 16, 8} - {0})
         print("monster close by:", await game.mobs_near(deck_update.MOB_DISTANCE))
         print(f"windows named {BOOK} (visible, parents):", await books(c))
         before = await interface(c)

@@ -38,7 +38,9 @@ CLOSE_BUTTON = "Close_Button"
 BOOK_BUTTON = "btnSpellbook"
 MESSAGE_BOX = "MessageBoxModalWindow"
 DECK_TAB = "Deck"
-SPELL_LIST = "SpellList"
+# The list of known spells on the deck page. Build r814545 shows one of two lists, for
+# "all schools" or for one school; older builds had a single list called SpellList.
+SPELL_LISTS = ("AllPageSpellList", "SchoolPageSpellList", "SpellList")
 ALL_SCHOOLS = "Cards_All"
 PAGE_LOAD_SECONDS = 5.0
 # School ids are the game's string hashes of the school names.
@@ -385,14 +387,17 @@ async def _apply(game, plan, cards, school):
         return have.get(name, 0) == expected
 
     async def add(name, copies) -> int:
-        """Add `copies` of a card; returns how many arrived."""
+        """Add `copies` of a card, one click at a time and each one checked; returns how many arrived."""
         start = have.get(name, 0)
-        await guard()
-        try:
-            await game.add(name, copies)
-        except ValueError:
-            return 0  # the builder says the card is at its limit
-        await settled(name, start + copies)
+        for _ in range(copies):
+            before_click = have.get(name, 0)
+            await guard()
+            try:
+                await game.add(name, 1)
+            except ValueError:
+                break  # the builder says the card is at its limit
+            if not await settled(name, before_click + 1):
+                break
         return have.get(name, 0) - start
 
     # The builder can only take out every copy of a card, so a card with too many copies
@@ -524,10 +529,18 @@ class Game:
                 return window
         return None
 
-    async def _wait_part(self, name, seconds):
+    async def spell_list(self):
+        """The visible list of known spells on the deck page, or None."""
+        for name in SPELL_LISTS:
+            part = await self._part(name)
+            if part is not None:
+                return part
+        return None
+
+    async def _wait_spell_list(self, seconds):
         deadline = time.time() + seconds
         while True:
-            part = await self._part(name)
+            part = await self.spell_list()
             if part is not None or time.time() >= deadline or await self.book() is None:
                 return part
             await asyncio.sleep(0.25)
@@ -547,6 +560,9 @@ class Game:
         """
         from wizwalker import Keycode
         from wizwalker.extensions.scripting.deck_builder import DeckBuilder
+        import deck_adapter
+        deck_adapter.install()  # this client build's deck page layout, for the pinned DeckBuilder
+        deck_adapter.state["layout"] = None  # detected again from the page that opens now
         if await self.page_open():
             raise Interrupted("the spellbook is already open")
         with contextlib.suppress(Exception):
@@ -566,11 +582,11 @@ class Game:
             if not await self._wait_page(True, 2.5):
                 box = " while a message box is on screen" if await self._shown(MESSAGE_BOX) else ""
                 raise Interrupted(f"the spellbook did not open{box}")
-        if await self._wait_part(SPELL_LIST, PAGE_LOAD_SECONDS) is None:
+        if await self._wait_spell_list(PAGE_LOAD_SECONDS) is None:
             tab = await self._part(DECK_TAB)  # another page came up: go to the deck page
             if tab is not None:
                 await self._click(tab)
-            if await self._wait_part(SPELL_LIST, PAGE_LOAD_SECONDS) is None:
+            if await self._wait_spell_list(PAGE_LOAD_SECONDS) is None:
                 if await self.book() is None:
                     raise Interrupted("the spellbook closed again")
                 raise DeckError("the deck page did not come up in the spellbook")
