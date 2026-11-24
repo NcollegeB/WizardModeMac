@@ -419,6 +419,20 @@ class Planning(unittest.TestCase):
         self.assertEqual(table[3], (False, "level >= 1, Fire only"))
         self.assertEqual([s.new.owned.gid for s in self.plan([worn, too_high, wrong_school, fine], level=15).swaps], [2])
 
+    def test_the_choice_follows_the_wizards_own_school(self):
+        worn = Owned(1, gear("Plain Hat", stats={"MaxHealth": 20}), True)
+        death = Owned(2, gear("Death Hat", level=5, school="Death", stats={"MaxHealth": 90, "Death.Damage": 5}))
+        fire = Owned(3, gear("Fire Hat", level=5, school="Fire", stats={"MaxHealth": 40, "Fire.Damage": 3}))
+        anyone = Owned(4, gear("Deathly Hat For Anyone", stats={"MaxHealth": 30, "Death.Damage": 9}))
+        owned = [worn, death, fire, anyone]
+        self.assertEqual([s.new.owned.item.name for s in self.plan(owned, school="Fire").swaps], ["Fire Hat"])
+        self.assertEqual([s.new.owned.item.name for s in self.plan(owned, school="Death").swaps], ["Death Hat"])
+        for_fire = {r.owned.item.name: r for r in self.plan(owned, school="Fire").slots["Hat"]}
+        self.assertEqual((for_fire["Death Hat"].eligible, for_fire["Death Hat"].why), (False, "level >= 5, Death only"))
+        self.assertEqual(for_fire["Deathly Hat For Anyone"].score, 30, "Death damage is worth nothing to a Fire wizard")
+        self.assertEqual([s.new.owned.item.name for s in self.plan(owned, school="Ice").swaps], ["Deathly Hat For Anyone"],
+                         "an Ice wizard may wear neither school hat, so the open one wins on its health alone")
+
     def test_an_empty_slot_is_filled(self):
         ring = Owned(5, gear("Ring", slot="Ring", stats={"MaxHealth": 12}))
         useless = Owned(6, gear("Plain Ring", slot="Ring"))
