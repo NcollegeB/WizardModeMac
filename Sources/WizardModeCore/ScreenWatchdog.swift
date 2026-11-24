@@ -110,7 +110,7 @@ public enum PopupClassifier {
         } else if closeButton != nil, has(["invited you", "invites you", "wants to trade", "would like to trade",
                                            "join their group", "join the group", "group invite", "challenges you", "spar"]) {
             kind = "invitation"
-        } else if closeButton != nil, has(["become a member", "membership", "upgrade now", "crowns"]) {
+        } else if closeButton != nil, has(["become a member", "membership", "upgrade now"]) {
             kind = "upsell"
         } else if !buttons.isEmpty, !body.isEmpty, Set(closing).isSubset(of: ["ok", "cancel", "yes", "no", "close"]),
                   body.allSatisfy({ (0.22...0.78).contains($0.bounds.midX) }),

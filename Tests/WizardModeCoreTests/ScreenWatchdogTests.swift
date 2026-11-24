@@ -93,4 +93,12 @@ final class ScreenWatchdogTests: XCTestCase {
         XCTAssertNil(PopupClassifier.classify([line("C*LOGIN", y: 0.4), line("ACCOUNT:", x: 0.4, y: 0.46), line("PASSWORD:", x: 0.4, y: 0.52),
                                                line("OK", x: 0.42, y: 0.6), line("CANCEL", x: 0.58, y: 0.6)]))
     }
+
+    func testSpellTrainerConfirmationIsOnlyReported() throws {
+        // Live, 2026-11-24: a crowns price on the trainer made this look like an upsell.
+        let popup = try XCTUnwrap(PopupClassifier.classify([line("DREAM SHIELD", y: 0.38), line("Cost: Free (or 25 Crowns)", y: 0.42),
+                                                            line("Are you sure you want to add this spell to your spellbook?", y: 0.47),
+                                                            line("YES", x: 0.42, y: 0.56), line("NO", x: 0.58, y: 0.56)]))
+        XCTAssertEqual(popup.kind, "modal")
+    }
 }
