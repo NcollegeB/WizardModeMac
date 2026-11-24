@@ -105,6 +105,6 @@ Then switch on "Update deck automatically" with dry run on and read the plan in 
 ## Known gaps
 
 - Equipping a different deck or new gear is not noticed by itself. Press "Update deck now".
-- The default combat config plays every blade and trap in hand before the first attack, and heals only under 25% health when nothing else can be cast. The copy counts above follow the design; they may want lowering after watching real fights.
+- The default combat config plays every blade and trap in hand before the first attack, and heals only under 25% health when nothing else can be cast. The copy counts above were lowered for that reason on November 24, 2026; they have not been judged against real fights with a deck this feature built.
 - A boost for every damage type is only trusted on a card of the wizard's own school or of Balance, because the damage-type text has not been checked on the live client.
 - The memory layouts for the trained spell list come from an older client build. If they are wrong, the watcher notices that the list keeps changing while the deck page does not, and falls back to level changes.
