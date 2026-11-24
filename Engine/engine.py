@@ -457,6 +457,14 @@ class NavWalker:
         waited = time.time()
         while not await is_free(self.client) and time.time() - waited < 300:
             await asyncio.sleep(0.5)  # a duel or a dialogue on the way: the other loops handle it
+        # The health guard runs between quest steps, and a search is one long step. Leave
+        # the search when health is low so the guard can act (2026-11-24: 65 of 675 after
+        # a duel, then walked straight into the next one).
+        if flags["healthGuard"]:
+            maximum = await self.client.stats.max_hitpoints()
+            if maximum > 0 and await self.client.stats.current_hitpoints() / maximum < RECOVER_BELOW:
+                emit("search_left_for_health", health=await self.client.stats.current_hitpoints())
+                raise CollectibleTaken()
         here = await self.client.body.position()
         if ((here.x - x) ** 2 + (here.y - y) ** 2) ** 0.5 < 60:
             return
