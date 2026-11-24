@@ -148,8 +148,8 @@ async def _step(game) -> bool:
         # wizard is stuck) before the backpack could be closed.
         with contextlib.suppress(Exception):
             _run["left_open"] = not await asyncio.wait_for(game.close_backpack(), 15)
-    if not await game.free():
-        return False
+    if _engine["state"].get("side_task") or not await game.free():
+        return False  # another side task (spell training, a deck update) has a window open
     zone = await game.zone()
     if not zone or not zone.startswith("WizardCity/"):
         return False
@@ -193,8 +193,8 @@ async def _step(game) -> bool:
         if failure["count"] >= MAX_FAILURES:
             _run["settled"] = mark
         return False
-    if await game.backpack_open():
-        return False  # the player has the backpack open; not ours to use or close
+    if await game.book_open():
+        return False  # the player has the backpack or the spell book open; not ours to use or close
     if await game.mobs_near(MOB_DISTANCE):
         if _run["waiting_since"] is None:
             _run["waiting_since"] = _now()
@@ -544,6 +544,14 @@ class Game:
 
     async def backpack_open(self) -> bool:
         return await self.page() is not None
+
+    async def book_open(self) -> bool:
+        """The spell book on any of its pages; the backpack is one of them."""
+        from src.utils import get_window_from_path
+        with contextlib.suppress(Exception):
+            book = await get_window_from_path(self.client.root_window, BOOK_PATH)
+            return bool(book) and await book.is_visible()
+        return False
 
     async def _wait_page(self, shown, seconds) -> bool:
         deadline = time.time() + seconds

@@ -537,6 +537,9 @@ class FakeGame:
     async def backpack_open(self):
         return self.open
 
+    async def book_open(self):
+        return self.open
+
     async def open_backpack(self):
         self.log.append("open")
         self.open = self.opens_ok
@@ -745,6 +748,12 @@ class Visits(unittest.TestCase):
         self.assertFalse(self.step(game))
         self.assertTrue(game.open)
         self.assertEqual(game.log, [])
+
+    def test_another_side_task_has_the_floor(self):
+        game = self.game(*self.hats())
+        self.state["side_task"] = "deck update"
+        self.assertFalse(self.step(game))
+        self.assertEqual((game.log, self.events), ([], []))
 
     def test_outside_wizard_city_nothing_happens(self):
         game = self.game(*self.hats())
