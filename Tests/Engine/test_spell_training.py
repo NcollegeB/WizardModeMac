@@ -382,6 +382,35 @@ class SpellTrainingTests(unittest.TestCase):
         game.level_now, game.opens = 7, True
         self.assertTrue(self.run_step(game), "a new level is a new chance")
 
+    def test_a_restarted_engine_remembers_a_failed_visit(self):
+        game = FakeGame(level=6)
+        game.opens = False
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(self.record()["failure"]["count"], 1)
+        # the engine is started again: a fresh module state, the same run folder
+        spell_training.configure(emit=lambda kind, **data: self.events.append((kind, data)), state=self.state, flags=self.flags,
+                                 run_dir=self.directory.name)
+        self.assertFalse(self.run_step(game), "no second trip straight after a restart")
+        self.clock[0] += spell_training.RETRY_AFTER + 1
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(self.record()["failure"]["count"], 2)
+        game.opens = True
+        self.clock[0] += spell_training.RETRY_AFTER + 1
+        self.assertTrue(self.run_step(game))
+        self.assertNotIn("failure", self.record(), "a visit that works clears it")
+        self.assertEqual(game.known, ["Dark Sprite", "Ghoul"])
+
+    def test_a_failing_step_leaves_the_turns_in_between_to_questing_and_the_deck(self):
+        game = FakeGame(level=6)
+        game.opens = False
+        turns = [self.run_step(game) for _ in range(30)]
+        self.assertEqual(turns.count(True), 1, "one visit, then every other turn is handed back at once")
+        visits = self.kinds().count("spell_training_visit")
+        for _ in range(40):  # an hour and more of play at this level, looked at every ten minutes
+            self.clock[0] += spell_training.RETRY_AFTER + 1
+            self.run_step(game)
+        self.assertEqual(self.kinds().count("spell_training_visit") - visits, spell_training.MAX_FAILURES - 1, "three tries per level in all")
+
     def test_stays_put_when_there_is_nothing_to_do_or_it_is_not_safe(self):
         self.assertFalse(self.run_step(FakeGame(level=4)), "below the first listed level")
         self.assertFalse(self.run_step(FakeGame(level=6, zone="WizardCity/WC_Streets/Interiors/WC_Unicorn_HedgeMaze")), "inside a tower")
