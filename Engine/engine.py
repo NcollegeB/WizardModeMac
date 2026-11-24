@@ -1056,7 +1056,7 @@ TEAM_UP_WAIT = 300
 TEAM_UP_ARMED_FOR = 45 * 60
 TEAM_UP_JOIN_FIGHT_FOR = 180
 team_up = {"armed": None, "waiting": False, "status": None, "instance": None, "task": None,
-           "joining": False, "largest_team": None, "sigil": None}
+           "joining": False, "largest_team": None, "sigil": None, "tried": set()}
 if args.team_up_lost_to:
     # A loss under an engine that came before this one (the main run hands the game over
     # right after losing to a boss). Arms Team Up exactly as note_duel_outcome would have.
@@ -1139,6 +1139,7 @@ async def note_duel_outcome(client, before):
     if not lost:
         return
     team_up["armed"] = {"objective": before["objective"], "at": time.time(), "zone": zone}
+    team_up["tried"].clear()
     emit("duel_lost", objective=before["objective"], zone_before=before["zone"], zone_after=zone,
          health=health, team_up_armed=flags["teamUpAfterLoss"])
 
@@ -1365,8 +1366,13 @@ async def approach_sigil_for_team_up(client, original_teleport, original_send_ke
         await asyncio.sleep(1)
     emit("team_up_sigil_approach", sigil=sigil_name, start=round((await client.body.position()).distance(sigil)))
     for _ in range(20):
-        if await client.in_battle() or await client.is_loading():
-            emit("team_up_sigil_no_button", sigil=sigil_name, reason="duel or loading started")
+        if await client.is_loading():
+            # Live run 6 (2026-11-24): from the Shopping District the quest marker is the Olde
+            # Town gate, so walking up to it changes zone. That is not the boss: stay armed.
+            emit("team_up_sigil_no_button", sigil=sigil_name, reason="zone changed")
+            return False
+        if await client.in_battle():
+            emit("team_up_sigil_no_button", sigil=sigil_name, reason="duel started")
             team_up["armed"] = None
             return False
         if await is_visible_by_path(client, TEAM_UP_BUTTON):
@@ -1381,8 +1387,17 @@ async def approach_sigil_for_team_up(client, original_teleport, original_send_ke
         await client.goto(here.x + (sigil.x - here.x) * step, here.y + (sigil.y - here.y) * step)
         await asyncio.sleep(0.4)
     emit("team_up_sigil_no_button", sigil=sigil_name, reason="walked up and no Team Up button showed")
-    team_up["armed"] = None  # this sigil has no Team Up: go in alone rather than walk up again
+    if sigil_name == "quest marker":
+        # A quest marker can be a gate or an NPC rather than the boss's entrance: remember it
+        # and stay armed for the real entrance.
+        team_up["tried"].add(marker_key(await client.zone_name(), sigil))
+    else:
+        team_up["armed"] = None  # this sigil has no Team Up: go in alone rather than walk up again
     return False
+
+
+def marker_key(zone, where):
+    return (zone, round(where.x / 100), round(where.y / 100))
 
 
 def install_team_up(client):
@@ -1411,7 +1426,8 @@ def install_team_up(client):
                         # a teleport onto the quest marker the same way.
                         with contextlib.suppress(Exception):
                             marker = await client.quest_position.position()
-                            if marker.distance(xyz) < SIGIL_NEAR:
+                            if (marker.distance(xyz) < SIGIL_NEAR
+                                    and marker_key(await client.zone_name(), marker) not in team_up["tried"]):
                                 near = [("quest marker", marker)]
                                 emit("team_up_nearby", names=await names_near(client, marker))
                     if near:
