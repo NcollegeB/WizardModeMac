@@ -845,6 +845,75 @@ def keep_game_log():
         return None
 
 
+QUIET_REALM = os.environ.get("ENGINE_QUIET_REALM", "1") == "1"
+REALM_LOAD = ("perfect", "normal", "busy", "crowded", "full")
+
+
+async def go_to_quiet_realm(client):
+    """Once per login: move to the least crowded realm on the list, or the last one.
+
+    The steps are Deimos's own (its multi-client questing sends everyone to one realm):
+    the spell book's Realms page, a realm button, Go To Realm. Asked for by the user on
+    2026-11-24: fewer players around means fewer popups and less loading on arrival.
+    """
+    from src.paths import check_spellbook_open_path, close_spellbook_path
+    if not await is_free(client):
+        return
+    started = time.time()
+    while not await is_visible_by_path(client, check_spellbook_open_path) and time.time() - started < 10:
+        await client.send_key(Keycode.ESC, 0.1)
+        await asyncio.sleep(0.4)
+    seen = []
+    try:
+        for _ in range(3):
+            with contextlib.suppress(ValueError):
+                await client.mouse_handler.click_window_with_name("RealmsButton")
+            await asyncio.sleep(0.3)
+        for index in range(0, 24):
+            for button in await client.root_window.get_windows_with_name(f"btnRealm{index}"):
+                if not await button.is_visible():
+                    continue
+                texts = []
+                pending = [button]
+                while pending and len(texts) < 6:
+                    window = pending.pop()
+                    with contextlib.suppress(Exception):
+                        text = (await window.maybe_text()).replace("<center>", "").replace("</center>", "").strip()
+                        if text:
+                            texts.append(text)
+                    with contextlib.suppress(Exception):
+                        pending.extend(await window.children())
+                seen.append((index, button, " | ".join(texts)))
+        if not seen:
+            emit("quiet_realm", result="no realm buttons found")
+            return
+
+        def load(entry):
+            words = entry[2].lower()
+            return next((rank for rank, word in enumerate(REALM_LOAD) if word in words), len(REALM_LOAD))
+
+        known = [entry for entry in seen if load(entry) < len(REALM_LOAD)]
+        choice = min(known, key=lambda entry: (load(entry), -entry[0])) if known else seen[-1]
+        emit("quiet_realm", realms=[(i, t) for i, _, t in seen], chosen=choice[0], chosen_text=choice[2])
+        for _ in range(3):
+            await client.mouse_handler.click_window(choice[1])
+            await asyncio.sleep(0.2)
+        for _ in range(3):
+            if await client.is_loading():
+                break
+            with contextlib.suppress(ValueError):
+                await client.mouse_handler.click_window_with_name("btnGoToRealm")
+            await asyncio.sleep(0.6)
+        await asyncio.sleep(2)
+        waited = time.time()
+        while await client.is_loading() and time.time() - waited < 60:
+            await asyncio.sleep(0.25)
+    finally:
+        with contextlib.suppress(Exception):
+            if await is_visible_by_path(client, close_spellbook_path):
+                await click_window_by_path(client, close_spellbook_path, True)
+
+
 def request_stop(reason):
     if state["stop"] is None:
         state["stop"] = reason
@@ -1352,6 +1421,12 @@ async def session(credentials) -> str:
         emit("engine_start", zone=await client.zone_name(), objective=await read_objective(client), level=client.character_level,
              health=await client.stats.current_hitpoints(), mana=await client.stats.current_mana(), foreground=client.is_foreground,
              **flags)
+        if QUIET_REALM and launched_at is not None:
+            # Only after a login this engine made itself: an attach to a game the player
+            # already has open leaves the realm alone.
+            with contextlib.suppress(Exception):
+                await asyncio.sleep(5)
+                await asyncio.wait_for(go_to_quiet_realm(client), 90)
         tasks = start_loops(client)
         guard = asyncio.create_task(contained(watchdog(client)), name="watchdog")
         failures = []
