@@ -114,6 +114,10 @@ struct WizardModeApplication: App {
     var body: some Scene {
         Window("WizardModeMac", id: "main") {
             EnginePanel(session: session)
-        }.windowResizability(.contentSize)
+                .task { await WindowSnapshot.runIfAsked() }
+        }
+        .windowStyle(.hiddenTitleBar)
+        .windowResizability(.contentMinSize)
+        .defaultSize(width: 1140, height: 760)
     }
 }
