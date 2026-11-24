@@ -127,11 +127,11 @@ class Ranking(unittest.TestCase):
         self.assertEqual(chooser.outclassed(attacks, "Death"), {"Dark Sprite"})
 
     def test_outgrown_attacks_fill_a_deck_instead_of_leaving_it_small(self):
-        """The deck that ran thin on 2026-11-24: three copies each of Banshee, Ghoul and Dark Sprite,
-        two traps and two heals allowed. Dropping Dark Sprite left ten cards; as filler it makes thirteen."""
+        """The deck that ran thin on 2026-11-24: three copies allowed of Banshee, Ghoul, Dark Sprite,
+        Death Trap and Pixie. Dropping Dark Sprite left ten cards; with it and a third trap it is fourteen."""
         cards = [c for c in death_wizard(copies=3) if c.name in ("Dark Sprite", "Ghoul", "Banshee", "Death Trap", "Pixie")]
         plan = chooser.plan_deck(cards, "Death", 14)
-        self.assertEqual(plan.target, {"Banshee": 3, "Ghoul": 3, "Dark Sprite": 3, "Death Trap": 2, "Pixie": 2})
+        self.assertEqual(plan.target, {"Banshee": 3, "Ghoul": 3, "Dark Sprite": 3, "Death Trap": 3, "Pixie": 2})
 
     def test_outgrown_attacks_are_the_first_to_go_when_the_deck_is_full(self):
         cards = [c for c in death_wizard(copies=3) if c.name in ("Dark Sprite", "Ghoul", "Banshee", "Death Trap", "Pixie")]
@@ -166,31 +166,32 @@ class PickOrder(unittest.TestCase):
 
     def test_first_cards_are_attacks_and_a_small_deck_is_mostly_attacks(self):
         order = chooser.pick_order(death_wizard(), "Death")
-        self.assertEqual(order[:2], ["Banshee", "Banshee"])
+        self.assertEqual(order[0], "Banshee")
+        self.assertEqual(self.roles(order[:3]), {"attack": 2, "blade": 1})
         self.assertEqual(self.roles(order[:7]), {"attack": 4, "blade": 1, "trap": 1, "heal": 1})
-        self.assertEqual(self.roles(order[:10]), {"attack": 7, "blade": 1, "trap": 1, "heal": 1})
+        self.assertEqual(self.roles(order[:10]), {"attack": 6, "blade": 2, "trap": 1, "heal": 1})
 
     def test_fifteen_and_twenty_cards_follow_the_shares(self):
         order = chooser.pick_order(death_wizard(), "Death")
-        self.assertEqual(self.roles(order[:15]), {"attack": 10, "blade": 2, "trap": 2, "heal": 1})
-        self.assertEqual(self.roles(order[:20]), {"attack": 13, "blade": 3, "trap": 2, "heal": 2})
+        self.assertEqual(self.roles(order[:15]), {"attack": 9, "blade": 2, "trap": 2, "heal": 2})
+        self.assertEqual(self.roles(order[:20]), {"attack": 12, "blade": 3, "trap": 3, "heal": 2})
 
     def test_a_deck_is_never_padded_with_blades_traps_or_heals(self):
         """The wizard below knows six attack copies. However big the deck, he gets those, at most three
-        blades and two each of traps and heals: slots attacks cannot fill stay empty."""
+        blades, three traps and two heals: slots attacks cannot fill stay empty."""
         cards = [card for card in death_wizard(copies=3) if card.name in ("Dark Sprite", "Ghoul", "Deathblade", "Death Trap", "Pixie")]
         plan = chooser.plan_deck(cards, "Death", 40)
-        self.assertEqual(plan.target, {"Ghoul": 3, "Dark Sprite": 3, "Deathblade": 3, "Death Trap": 2, "Pixie": 2})
+        self.assertEqual(plan.target, {"Ghoul": 3, "Dark Sprite": 3, "Deathblade": 3, "Death Trap": 3, "Pixie": 2})
 
     def test_every_prefix_stays_close_to_the_shares(self):
         order = chooser.pick_order(death_wizard(copies=6), "Death")
         for size in range(5, 16):
             attacks = self.roles(order[:size]).get("attack", 0)
-            self.assertGreaterEqual(attacks, int(size * 0.65) - 1, size)
+            self.assertGreaterEqual(attacks, int(size * 0.6) - 1, size)
 
     def test_buffs_and_heals_are_capped_and_the_rest_is_attacks(self):
         order = chooser.pick_order(death_wizard(copies=6), "Death")
-        self.assertEqual(self.roles(order), {"attack": 24, "blade": 3, "trap": 2, "heal": 2})
+        self.assertEqual(self.roles(order), {"attack": 24, "blade": 3, "trap": 3, "heal": 2})
 
     def test_copy_limits_are_respected(self):
         order = chooser.pick_order(death_wizard(copies=2), "Death")
