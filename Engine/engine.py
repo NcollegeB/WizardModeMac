@@ -630,7 +630,10 @@ async def travel_to_quest_zone(client, objective):
         if asyncio.current_task().cancelling():
             raise asyncio.CancelledError() from None
         result = type(exc).__name__
-    mac_adapter.walk_last_stretch = False
+    finally:
+        # Also on a cancellation (a stall restart or a stop): left on, every later
+        # teleport of the run would land 450 units short and walk the rest.
+        mac_adapter.walk_last_stretch = False
     emit("travel_to_quest_zone_done", place=place, result=result, zone=await client.zone_name())
 
 
@@ -669,6 +672,9 @@ async def guarded_auto_collect_rewrite(self, client):
             emit("zone_search_done", on_foot=False, seconds=round(time.time() - started))
     walker = await NavWalker.for_zone(client)
     walker.on_arrival = lambda: collect_by_name(self, client, walker)
+    # Another wrapper may already sit on this client (Team Up installs one); it is put
+    # back afterwards rather than dropped along with the walker.
+    previous_teleport = client.__dict__.get("teleport")
     client.teleport = walker.walk_to
     try:
         await collect_by_name(self, client, walker)  # it may already be in sight
@@ -677,7 +683,10 @@ async def guarded_auto_collect_rewrite(self, client):
     except CollectibleTaken:
         return
     finally:
-        client.__dict__.pop("teleport", None)
+        if previous_teleport is None:
+            client.__dict__.pop("teleport", None)
+        else:
+            client.teleport = previous_teleport
         emit("zone_search_done", on_foot=True, legs=walker.legs, blocked=walker.blocked, jumps=walker.jumps, unreachable=walker.skipped, seconds=round(time.time() - walker.started))
 
 
@@ -858,6 +867,75 @@ def keep_game_log():
         return name
     except OSError:
         return None
+
+
+QUIET_REALM = os.environ.get("ENGINE_QUIET_REALM", "1") == "1"
+REALM_LOAD = ("perfect", "normal", "busy", "crowded", "full")
+
+
+async def go_to_quiet_realm(client):
+    """Once per login: move to the least crowded realm on the list, or the last one.
+
+    The steps are Deimos's own (its multi-client questing sends everyone to one realm):
+    the spell book's Realms page, a realm button, Go To Realm. Asked for by the user on
+    2026-11-24: fewer players around means fewer popups and less loading on arrival.
+    """
+    from src.paths import check_spellbook_open_path, close_spellbook_path
+    if not await is_free(client):
+        return
+    started = time.time()
+    while not await is_visible_by_path(client, check_spellbook_open_path) and time.time() - started < 10:
+        await client.send_key(Keycode.ESC, 0.1)
+        await asyncio.sleep(0.4)
+    seen = []
+    try:
+        for _ in range(3):
+            with contextlib.suppress(ValueError):
+                await client.mouse_handler.click_window_with_name("RealmsButton")
+            await asyncio.sleep(0.3)
+        for index in range(0, 24):
+            for button in await client.root_window.get_windows_with_name(f"btnRealm{index}"):
+                if not await button.is_visible():
+                    continue
+                texts = []
+                pending = [button]
+                while pending and len(texts) < 6:
+                    window = pending.pop()
+                    with contextlib.suppress(Exception):
+                        text = (await window.maybe_text()).replace("<center>", "").replace("</center>", "").strip()
+                        if text:
+                            texts.append(text)
+                    with contextlib.suppress(Exception):
+                        pending.extend(await window.children())
+                seen.append((index, button, " | ".join(texts)))
+        if not seen:
+            emit("quiet_realm", result="no realm buttons found")
+            return
+
+        def load(entry):
+            words = entry[2].lower()
+            return next((rank for rank, word in enumerate(REALM_LOAD) if word in words), len(REALM_LOAD))
+
+        known = [entry for entry in seen if load(entry) < len(REALM_LOAD)]
+        choice = min(known, key=lambda entry: (load(entry), -entry[0])) if known else seen[-1]
+        emit("quiet_realm", realms=[(i, t) for i, _, t in seen], chosen=choice[0], chosen_text=choice[2])
+        for _ in range(3):
+            await client.mouse_handler.click_window(choice[1])
+            await asyncio.sleep(0.2)
+        for _ in range(3):
+            if await client.is_loading():
+                break
+            with contextlib.suppress(ValueError):
+                await client.mouse_handler.click_window_with_name("btnGoToRealm")
+            await asyncio.sleep(0.6)
+        await asyncio.sleep(2)
+        waited = time.time()
+        while await client.is_loading() and time.time() - waited < 60:
+            await asyncio.sleep(0.25)
+    finally:
+        with contextlib.suppress(Exception):
+            if await is_visible_by_path(client, close_spellbook_path):
+                await click_window_by_path(client, close_spellbook_path, True)
 
 
 def request_stop(reason):
@@ -1264,7 +1342,10 @@ def install_team_up(client):
 
 async def in_combat_loop(client):
     while True:
-        client.in_combat = await client.in_battle()
+        # A read can fail for a moment while a zone loads. Counted as a loop failure it
+        # restarted every loop, and five of those in ten minutes stop the engine.
+        with contextlib.suppress(Exception):
+            client.in_combat = await client.in_battle()
         await asyncio.sleep(0.1)
 
 
@@ -1286,13 +1367,18 @@ async def combat_loop(client):
 
 async def dialogue_loop(client):
     while True:
-        if flags["dialogue"] and await is_visible_by_path(client, advance_dialog_path):
-            if await is_visible_by_path(client, decline_quest_path) and not flags["sideQuests"]:
-                await client.send_key(key=Keycode.ESC)
-                await asyncio.sleep(0.1)
-                await client.send_key(key=Keycode.ESC)
-            else:
-                await client.send_key(key=Keycode.SPACEBAR)
+        try:
+            if flags["dialogue"] and await is_visible_by_path(client, advance_dialog_path):
+                if await is_visible_by_path(client, decline_quest_path) and not flags["sideQuests"]:
+                    await client.send_key(key=Keycode.ESC)
+                    await asyncio.sleep(0.1)
+                    await client.send_key(key=Keycode.ESC)
+                else:
+                    await client.send_key(key=Keycode.SPACEBAR)
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            raise
+        except Exception:
+            await asyncio.sleep(0.5)  # a window read during a zone load; same reason as in_combat_loop
         await asyncio.sleep(0.1)
 
 
@@ -1699,6 +1785,9 @@ async def session(credentials) -> str:
     client = Client(handles[0])
     state["clients"] = [client]
     state["mouse_held"] = False
+    # Left over from a client that died on a loading screen, it would make the first
+    # loading screen of the relaunched client look 90 s old and end that client too.
+    state.pop("loading_since", None)
     tasks = []
     lost = False
     try:
@@ -1740,6 +1829,12 @@ async def session(credentials) -> str:
         emit("engine_start", zone=await client.zone_name(), objective=await read_objective(client), level=client.character_level,
              health=await client.stats.current_hitpoints(), mana=await client.stats.current_mana(), foreground=client.is_foreground,
              **flags)
+        if QUIET_REALM and launched_at is not None:
+            # Only after a login this engine made itself: an attach to a game the player
+            # already has open leaves the realm alone.
+            with contextlib.suppress(Exception):
+                await asyncio.sleep(5)
+                await asyncio.wait_for(go_to_quiet_realm(client), 90)
         tasks = start_loops(client)
         guard = asyncio.create_task(contained(watchdog(client)), name="watchdog")
         failures = []
@@ -1797,17 +1892,24 @@ async def session(credentials) -> str:
         state["phase"] = "stopping"
         write_status()
         client.questing_status = False
-        if flags["combat"]:
-            waited = time.time()
-            while await client.in_battle() and time.time() - waited < 600:
-                await asyncio.sleep(1)
-        if flags["dialogue"]:
-            waited = quiet = time.time()
-            while time.time() - quiet < 3 and time.time() - waited < 90:
-                if await is_visible_by_path(client, advance_dialog_path):
-                    quiet = time.time()
-                await asyncio.sleep(0.2)
-            emit("dialogue_settled", seconds=round(time.time() - waited, 1))
+        # questing_status only stops the next quest step. The step under way keeps
+        # teleporting and could walk him into a duel after the check below, and the detach
+        # would then leave him mid-duel. So questing itself is stopped first.
+        await cancel_all([task for task in tasks if task.get_name() == "questing_loop"])
+        for _ in range(3):
+            if flags["combat"]:
+                waited = time.time()
+                while await client.in_battle() and time.time() - waited < 600:
+                    await asyncio.sleep(1)
+            if flags["dialogue"]:
+                waited = quiet = time.time()
+                while time.time() - quiet < 3 and time.time() - waited < 90:
+                    if await is_visible_by_path(client, advance_dialog_path):
+                        quiet = time.time()
+                    await asyncio.sleep(0.2)
+                emit("dialogue_settled", seconds=round(time.time() - waited, 1))
+            if not (flags["combat"] and await client.in_battle()):
+                break  # a mob can pull him in while the dialogue settles
         return "stopped"
     except Exception as exc:
         if not client_alive(client):
