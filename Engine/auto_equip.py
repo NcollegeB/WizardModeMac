@@ -158,7 +158,10 @@ async def _step(game) -> bool:
     if not raw:
         _say_once("no items", "auto_equip_no_items", note="Auto equip is waiting: the wizard's items could not be read.")
         return False
-    mark = signature(level, raw)
+    dry_run = bool(flags.get("autoEquipDryRun", True))
+    # What was decided for this backpack, level and mode stands until one of them changes
+    # (switching the dry run off must act on a plan the dry run only reported).
+    mark = (signature(level, raw), dry_run)
     if mark == _run["settled"]:
         return False
     school_id, school = await game.school()
@@ -172,7 +175,6 @@ async def _step(game) -> bool:
     health = await game.max_health()
     owned = await asyncio.to_thread(_look_up, raw)
     found = gear_chooser.plan(owned, level, school, health)
-    dry_run = bool(flags.get("autoEquipDryRun", True))
     if mark != _run["planned"]:
         _run["planned"] = mark
         _emit("gear_plan", dryRun=dry_run, items=len(raw), gear=len(owned), **gear_chooser.plan_json(found))

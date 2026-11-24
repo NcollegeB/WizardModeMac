@@ -711,6 +711,15 @@ class Visits(unittest.TestCase):
         self.assertEqual(self.kinds().count("auto_equip_would"), 1, "said once per backpack state")
         self.assertTrue(os.path.exists(os.path.join(self.folder.name, auto_equip.RECORD_FILE)))
 
+    def test_switching_the_dry_run_off_acts_on_the_plan_it_reported(self):
+        self.flags["autoEquipDryRun"] = True
+        game = self.game(*self.hats())
+        self.assertFalse(self.step(game))
+        self.assertFalse(self.step(game))
+        self.flags["autoEquipDryRun"] = False
+        self.assertTrue(self.step(game))
+        self.assertEqual(game.worn("Hat"), 3)
+
     def test_off_means_off(self):
         self.flags["autoEquip"] = False
         game = self.game(*self.hats())
