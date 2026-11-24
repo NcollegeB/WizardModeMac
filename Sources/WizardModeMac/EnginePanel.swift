@@ -198,6 +198,15 @@ struct EnginePanel: View {
                         }
                     }
                     DeckSection(engineRunning: session.running)
+                    // Auto-equip arrives with its own pull request; until then the card shows it is on the way.
+                    Card(title: "Gear", systemImage: nil) {
+                        Toggle(isOn: .constant(false)) {
+                            OptionLabel(title: "Wear the best gear", detail: "Checks the backpack and puts on better gear",
+                                        systemImage: "tshirt.fill", school: .myth)
+                        }
+                        .disabled(true)
+                        Chip(text: "Coming soon", systemImage: "hourglass", school: .storm)
+                    }
                     loginCard
                     Text("Runs in the background on the official game. Changes apply at once. Stays in Wizard City, one wizard, no speed changes. It hooks the game client, which can get an account banned.")
                         .font(Theme.body(11, .medium)).foregroundStyle(Theme.starlight.opacity(0.6))
