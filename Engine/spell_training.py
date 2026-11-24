@@ -433,6 +433,7 @@ async def _route_check(game) -> bool:
         _note("Checked the way to the trainers of " + ", ".join(schools))
     except Exception as exc:
         _emit("spell_trainer_route_check", error=repr(exc)[:200])
+        _note("Checked the way to the trainers, but it stopped early: " + repr(exc)[:120])
     finally:
         _engine["state"]["side_task"] = None
     return True
