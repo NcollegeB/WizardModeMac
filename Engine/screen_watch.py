@@ -31,8 +31,9 @@ FREEZE_RESTART_SECONDS = 180    # with "restart a frozen game" on, close the cli
 POPUP_ATTEMPTS = 3              # presses per sighting before the engine gives up and tells the user
 POPUP_RETRY_SECONDS = 4.0
 
-# Kinds the engine may close. "modal" (an unknown box) and "disconnected" are only reported.
-CLOSABLE_KINDS = {"endorse", "friend", "invitation", "upsell"}
+# Kinds the engine may act on. "modal" (an unknown box) and "disconnected" are only reported.
+# "reconnect" is the game's "Unable to find your zone on server" box: its Reconnect is pressed.
+CLOSABLE_KINDS = {"endorse", "friend", "invitation", "upsell", "reconnect"}
 # Pressed in this order of preference. Never Accept, Yes, Join, Buy or similar.
 CLOSE_LABELS = ("close", "not now", "no thanks", "no", "decline", "ignore", "cancel", "skip", "later",
                 "dismiss", "exit", "done", "x", "ok")
@@ -220,7 +221,7 @@ class Watch:
         if pid in self.popup_given_up:
             return False
         if pid != self.popup_id:
-            self.popup_id, self.popup_attempts, self.popup_last = pid, 0, 0.0
+            self.popup_id, self.popup_attempts, self.popup_last = pid, 0, float("-inf")
         return now - self.popup_last >= POPUP_RETRY_SECONDS
 
     def popup_pressed(self, now):
@@ -253,7 +254,10 @@ async def handle_popup(client, report, watch, emit, notify, now=None):
             notify(f"A pop-up is on screen that the engine could not close: “{(popup.get('text') or '')[:80]}”")
         return None
     panel, buttons = found
-    button = pick_close_button(buttons, popup.get("button"))
+    if popup["kind"] == "reconnect":
+        button = next((b for b in buttons if plain(b[2]).lower().strip() == "reconnect"), None)
+    else:
+        button = pick_close_button(buttons, popup.get("button"))
     exhausted = watch.popup_pressed(now)
     if not button:
         emit("screen_popup_no_safe_button", kind=popup["kind"], panel=panel, buttons=[(b[1], b[2]) for b in buttons])

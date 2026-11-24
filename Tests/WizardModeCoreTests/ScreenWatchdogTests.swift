@@ -101,4 +101,12 @@ final class ScreenWatchdogTests: XCTestCase {
                                                             line("YES", x: 0.42, y: 0.56), line("NO", x: 0.58, y: 0.56)]))
         XCTAssertEqual(popup.kind, "modal")
     }
+
+    func testZoneNotFoundAsksForReconnect() throws {
+        let popup = try XCTUnwrap(PopupClassifier.classify([line("PROBLEM", y: 0.4),
+                                                            line("Unable to find your zone on server (connect too long?)", y: 0.46),
+                                                            line("RECONNECT", x: 0.42, y: 0.56), line("QUIT", x: 0.58, y: 0.56)]))
+        XCTAssertEqual(popup.kind, "reconnect")
+        XCTAssertEqual(popup.button, "RECONNECT")
+    }
 }

@@ -8,7 +8,8 @@ import UniformTypeIdentifiers
 /// A pop-up the screen shows. `id` stays the same while the same pop-up stays up.
 public struct ScreenPopup: Codable, Equatable, Sendable {
     public var id: String
-    /// endorse, friend, invitation, upsell (the engine may close these), disconnected, modal (reported only).
+    /// endorse, friend, invitation, upsell (the engine may close these), reconnect (the engine presses
+    /// Reconnect), disconnected, modal (reported only).
     public var kind: String
     public var text: String
     /// The closing label read on screen, if one was.
@@ -78,7 +79,7 @@ public struct GhostWindow: Codable, Equatable, Sendable {
 /// Reads the visible text of one game frame for pop-ups. Pure, so it is tested with fixtures.
 public enum PopupClassifier {
     static let closeLabels = ["close", "not now", "no thanks", "no", "decline", "ignore", "cancel", "skip", "later", "ok", "done"]
-    static let otherLabels = ["yes", "accept", "endorse", "join", "add friend", "trade", "confirm", "buy", "teleport"]
+    static let otherLabels = ["yes", "accept", "endorse", "join", "add friend", "trade", "confirm", "buy", "teleport", "reconnect", "quit"]
 
     static func normalized(_ text: String) -> String {
         text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" }).joined(separator: " ")
@@ -99,6 +100,12 @@ public enum PopupClassifier {
 
         // The game's own login box belongs to automatic login (live run, 2026-11-23: read as a modal).
         if words.contains("password"), has(["login", "account"]) { return nil }
+        // Live, 2026-11-24: "Unable to find your zone on server (connect too long?)" over the loading
+        // screen, with Reconnect and Quit. Left alone, the client hung and was lost 90 s later.
+        if has(["unable to find your zone", "connect too long"]), closing.contains("reconnect") || has(["reconnect"]) {
+            return ScreenPopup(id: fingerprint("reconnect|" + words), kind: "reconnect", text: String(text.prefix(300)),
+                               button: buttons.first { normalized($0.text) == "reconnect" }?.text ?? "Reconnect")
+        }
         let kind: String
         if has(["disconnected", "lost connection", "connection to the server", "connection has been lost"]) {
             kind = "disconnected"

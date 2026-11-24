@@ -128,6 +128,18 @@ class Popups(unittest.TestCase):
         self.assertEqual(len(notes), 1)
 
 
+class Reconnect(unittest.TestCase):
+    def test_zone_not_found_box_gets_reconnect_not_quit(self):
+        reconnect = FakeWindow("centerButton", "Reconnect")
+        quit_ = FakeWindow("rightButton", "Quit")
+        box = FakeWindow("MessageBoxModalWindow", children=[
+            FakeWindow("txt", "Unable to find your zone on server (connect too long?)"), reconnect, quit_])
+        client = FakeClient(FakeWindow("root", children=[box]))
+        report = {"popup": {"id": "z", "kind": "reconnect", "text": "Unable to find your zone on server (connect too long?)"}}
+        run(sw.handle_popup(client, report, sw.Watch(), lambda k, **d: None, lambda t: None, now=1))
+        self.assertEqual(client.mouse_handler.clicked, [reconnect])
+
+
 class Freeze(unittest.TestCase):
     def test_still_screen_with_engine_progress_is_not_a_freeze(self):
         watch = sw.Watch()
