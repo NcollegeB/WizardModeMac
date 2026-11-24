@@ -43,7 +43,8 @@ struct WizardModeMain {
 }
 
 /// The same engine control as the window, for a terminal:
-/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off teamUpAfterLoss=on autoLogin=on]`, `--engine-set <name>=on|off ...`,
+/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off teamUpAfterLoss=on spellTraining=on spellTrainingDryRun=off autoLogin=on]`,
+/// `--engine-set <name>=on|off ...`,
 /// `--engine-status`, `--engine-stop`.
 enum EngineCommand {
     static func flags(from arguments: [String], base: EngineFlags) -> EngineFlags {
@@ -60,6 +61,8 @@ enum EngineCommand {
             case "potions": flags.potions = value
             case "healthGuard": flags.healthGuard = value
             case "teamUpAfterLoss": flags.teamUpAfterLoss = value
+            case "spellTraining": flags.spellTraining = value
+            case "spellTrainingDryRun": flags.spellTrainingDryRun = value
             default: break
             }
         }
@@ -73,6 +76,10 @@ enum EngineCommand {
         lines.append("Questing \(mark(status.questing)) · Combat \(mark(status.combat)) · Dialogue \(mark(status.dialogue)) · Side quests \(mark(status.sideQuests)) · Potions \(mark(status.potions))"
                      + (status.teamUpAfterLoss == true ? " · Team Up after a loss" : ""))
         if let teamUp = status.teamUp { lines.append(teamUp) }
+        if status.spellTraining == true {
+            lines.append("Spell training on" + (status.spellTrainingDryRun == false ? "" : " (dry run)")
+                         + (status.spellTrainingNote.flatMap { $0.isEmpty ? nil : " · \($0)" } ?? ""))
+        }
         if let zone = status.displayZone { lines.append("Zone: \(zone)") }
         if let objective = status.displayObjective { lines.append("Objective: \(objective)") }
         if let health = status.health, let maximum = status.maxHealth { lines.append("Health \(health)/\(maximum)" + (status.battle == true ? " · in a duel" : "")) }
@@ -95,10 +102,7 @@ enum EngineCommand {
                 }
             case "--engine-set":
                 guard engine.isRunning, let status = engine.status() else { print("The engine is not running"); return 1 }
-                let current = EngineFlags(questing: status.questing ?? false, combat: status.combat ?? false,
-                                          dialogue: status.dialogue ?? false, sideQuests: status.sideQuests ?? true,
-                                          potions: status.potions ?? true, healthGuard: status.healthGuard ?? true,
-                                          teamUpAfterLoss: status.teamUpAfterLoss ?? false)
+                let current = status.flags(over: EngineFlags(questing: false, combat: false, dialogue: false))
                 try engine.setFlags(flags(from: arguments, base: current))
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
             case "--engine-stop":

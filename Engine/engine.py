@@ -7,7 +7,7 @@ unmodified Quester, SprintyCombat and combat config from the pinned source.
 
 usage: engine.py --events out.jsonl --stop stopfile [--questing] [--combat] [--dialogue]
                  [--no-side-quests] [--until-objective-changes] [--max-minutes N]
-                 [--control control.json] [--status status.json]
+                 [--control control.json] [--status status.json] [--spell-training [--spell-training-live]]
 
 --questing/--combat/--dialogue are the starting toggle values. While the engine
 runs, the control file can change them: {"questing": true, "combat": true,
@@ -23,6 +23,9 @@ Differences from Deimos on Windows, all intentional for this user:
 - questing stops instead of using a Spiral door or leaving Wizard City.
 Potions follow the Deimos defaults (use them, and buy refills in the Commons with
 in-game gold) unless --no-potions is given or the control file turns them off.
+- spell training (not in Deimos, off unless --spell-training): at the levels where the
+  wizard's own school trainer in Ravenwood has a free spell for him, go there and learn it.
+  A dry run that buys nothing unless --spell-training-live is given. See spell_training.py.
 - health guard (not in Deimos, on unless --no-health-guard): below 70% health the
   wizard stops questing, collects health wisps, and rests where health regenerates
   (using the game's own dorm teleport if nothing else helps) until back at 95%.
@@ -47,6 +50,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bootstrap  # noqa: E402,F401
 import mac_adapter  # noqa: E402,F401
 import autologin  # noqa: E402
+import spell_training  # noqa: E402
 
 from loguru import logger  # noqa: E402
 from wizwalker import XYZ, Keycode, utils  # noqa: E402
@@ -89,6 +93,8 @@ parser.add_argument("--max-minutes", type=float, default=30)
 parser.add_argument("--control")
 parser.add_argument("--status")
 parser.add_argument("--credentials-stdin", action="store_true")
+parser.add_argument("--spell-training", action="store_true")
+parser.add_argument("--spell-training-live", action="store_true")
 args = parser.parse_args()
 
 # Game text can hold characters the runtime's console encoding lacks; printing one must
@@ -102,6 +108,9 @@ state = {"stop": None, "phase": "starting"}
 flags = {"questing": args.questing, "combat": args.combat, "dialogue": args.dialogue, "sideQuests": not args.no_side_quests,
          "potions": not args.no_potions, "healthGuard": not args.no_health_guard,
          "teamUpAfterLoss": args.team_up_after_loss}
+# Spell training at the school's trainer (spell_training.py). Off unless asked for, and a dry
+# run that buys nothing unless --spell-training-live is given or the control file says so.
+flags.update(spellTraining=args.spell_training, spellTrainingDryRun=not args.spell_training_live)
 
 
 def emit(kind, **data):
@@ -120,6 +129,7 @@ def write_status(**fields):
             "stuck": stuck["text"], "notice": state.get("notice"),
             "teamUp": team_up["status"]}
     body.update(flags)
+    body.update(spell_training.status())
     body.update(fields)
     tmp = args.status + ".tmp"
     with contextlib.suppress(OSError):
@@ -300,6 +310,10 @@ async def leave_dorm(client) -> bool:
     return False
 
 
+spell_training.configure(emit=emit, state=state, flags=flags, run_dir=os.path.dirname(os.path.abspath(args.events)),
+                         dorm_button=DORM_BUTTON, leave_dorm=leave_dorm)
+
+
 async def guarded_auto_quest_solo(self, *args_, **kwargs):
     if await self.client.zone_name() == DORM:
         await leave_dorm(self.client)
@@ -315,6 +329,8 @@ async def guarded_auto_quest_solo(self, *args_, **kwargs):
         await asyncio.sleep(1)
         return
     if not in_team_up_instance(await self.client.zone_name()) and await health_guard(self.client):
+        return
+    if await spell_training.step(self.client):
         return
     return await _auto_quest_solo(self, *args_, **kwargs)
 
@@ -938,6 +954,37 @@ async def go_to_quiet_realm(client):
                 await click_window_by_path(client, close_spellbook_path, True)
 
 
+TEAM_UP_BUTTON = ["WorldView", "NPCRangeWin", "imgBackground", "TeamUpButton"]
+TEAM_UP_HOLD_FILE = os.path.join(os.path.dirname(os.path.abspath(args.events)), "hold_at_team_up")
+TEAM_UP_HOLD_SECONDS = 180
+
+
+async def watch_team_up(client, key_name):
+    """Runs before every key. Reports a sigil that offers Team Up, and can hold the X that enters it.
+
+    Asked for on 2026-11-24 so the Team Up work can take over at the right moment: with the
+    file run/hold_at_team_up present, X is held back for up to three minutes (or until the
+    engine is told to stop) once the Team Up button is on screen.
+    """
+    if key_name != "X" or not await is_visible_by_path(client, TEAM_UP_BUTTON):
+        return
+    spot = (await client.zone_name(), await read_objective(client))
+    if state.get("team_up_seen") != spot:
+        state["team_up_seen"] = spot
+        hold = os.path.exists(TEAM_UP_HOLD_FILE)
+        emit("team_up_available", zone=spot[0], objective=(spot[1] or "")[:80], holding=hold)
+        notify("A Team Up sigil is in front of your wizard" + (": waiting before entering." if hold else "."))
+        waited = time.time()
+        while hold and state["stop"] is None and not os.path.exists(args.stop) and time.time() - waited < TEAM_UP_HOLD_SECONDS \
+                and os.path.exists(TEAM_UP_HOLD_FILE):
+            await asyncio.sleep(0.5)
+        if hold and (state["stop"] is not None or os.path.exists(args.stop)):
+            raise asyncio.CancelledError()  # stopping: do not enter
+
+
+mac_adapter.before_key = watch_team_up
+
+
 def request_stop(reason):
     if state["stop"] is None:
         state["stop"] = reason
@@ -1434,8 +1481,8 @@ async def quest_menu_loop(client):
     not_quests = set()
     while True:
         await asyncio.sleep(0.5)
-        if not flags["dialogue"]:
-            continue
+        if not flags["dialogue"] or state.get("side_task"):
+            continue  # a side task (spell training, deck update) is using the NPC or its menu itself
         try:
             if not await is_visible_by_path(client, QUEST_MENU):
                 continue

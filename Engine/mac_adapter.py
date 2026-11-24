@@ -785,6 +785,8 @@ def seconds_in_zone():
     return time.time() - _zone_clock["since"]
 
 
+before_key = None  # the engine may set an async callback(client, key_name) that runs before every key
+
 _plain_send_key = Client.send_key
 
 
@@ -808,6 +810,9 @@ async def _send_key_recorded(self, key, seconds: float = 0):
             if wait > 0:
                 trail("zone_change_held", key=name, seconds=round(wait, 1))
                 await asyncio.sleep(wait)
+    if before_key is not None:
+        with contextlib.suppress(Exception):
+            await before_key(self, name)
     trail("key", key=name, seconds=seconds)
     return await _plain_send_key(self, key, seconds)
 
