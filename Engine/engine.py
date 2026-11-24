@@ -352,12 +352,39 @@ async def collect_by_name(quester, client, walker):
         if wanted in text.replace("_", " ").replace("-", " ") or wanted in text:
             where = await entity.location()
             emit("collectible_found", wanted=wanted, names=names, at=str(where))
+            spot = (round(where.x / 100), round(where.y / 100))
+            walker.tried[spot] = walker.tried.get(spot, 0) + 1
+            if walker.tried[spot] > 3:
+                continue
+            # Deimos's collect_entity refuses when a mob is anywhere near ("not safe") and
+            # these cogs lie beside duel circles, so it never tried. Walk up and press X; a
+            # duel on the way is fought by the combat loop and the walk resumes.
+            before = await read_objective(client)
             walker.collecting = True
+            taken = False
             try:
-                taken = await quester.collect_entity(entity)
+                from src.paths import npc_range_path
+                for attempt in range(3):
+                    await walker.walk_to(where)
+                    await walker.leg(where.x, where.y)
+                    for _ in range(20):
+                        if await is_visible_by_path(client, npc_range_path):
+                            break
+                        await asyncio.sleep(0.1)
+                    if await is_visible_by_path(client, npc_range_path):
+                        for _ in range(5):
+                            await client.send_key(Keycode.X, 0.1)
+                    await asyncio.sleep(2)
+                    waited = time.time()
+                    while not await is_free(client) and time.time() - waited < 300:
+                        await asyncio.sleep(0.5)
+                    now = await read_objective(client)
+                    if now and before and now != before:
+                        taken = True
+                        break
             finally:
                 walker.collecting = False
-            emit("collectible_tried", taken=bool(taken), objective=await read_objective(client))
+            emit("collectible_tried", taken=taken, objective=(await read_objective(client) or "")[:60])
             if taken:
                 raise CollectibleTaken()
 
@@ -374,7 +401,7 @@ class NavWalker:
                 self.links[b].add(a)
         self.legs, self.skipped, self.started, self.zone = 0, 0, time.time(), None
         self.blocked, self.last_jump, self.jumps = 0, 0.0, 0
-        self.on_arrival, self.collecting = None, False
+        self.on_arrival, self.collecting, self.tried = None, False, {}
 
     @classmethod
     async def for_zone(cls, client):
