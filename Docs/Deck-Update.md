@@ -31,23 +31,26 @@ The engine fights with the default combat config, which each round plays the fir
 
 | Slot | Share of the deck | Most copies | Which card |
 | --- | --- | --- | --- |
-| Attack | 70% | as many as the deck allows | see the ranking rule |
-| Blade | 10% | 2 | blades that boost the wizard's school, each different one before a second copy |
+| Attack | 65% | as many as the deck allows | see the ranking rule |
+| Blade | 15% | 3 | blades that boost the wizard's school, each different one before a second copy |
 | Trap | 10% | 2 | traps that boost the wizard's school, same rule |
 | Heal | 10% | 2 | the biggest heal the wizard can cast on himself |
 
-A 15-card deck comes out as 11 attacks, 2 blades, 1 trap and 1 heal; a 20-card deck as 14, 2, 2 and 2. Whatever a slot cannot use goes to attacks, and a slot that attacks cannot fill stays empty: a deck is never padded with blades, traps or heals. Shields, minions, auras, polymorphs and anything marked as not usable in duels are left out. Treasure cards and item cards are never touched.
+Whatever a slot cannot use goes to attacks, and a slot that attacks cannot fill stays empty: a deck is never padded with blades, traps or heals, so with few spells known it is smaller than the deck allows. Shields, minions, auras, polymorphs and outclassed attacks are left out. Treasure cards and item cards are never touched.
 
-Attacks weigh this much because a duel is only won with them. On November 24, 2026 a 15-card deck ran out in a boss fight and left a hand of blades and traps. Combat also plays every blade and trap it holds before it attacks, so each extra one costs a round. (The first version of this table had 60% attacks and up to 3 blades and 3 heals.)
+Attacks weigh this much because a duel is only won with them. On November 24, 2026 a deck of 3 Pixie, 3 Death Trap, 3 Dream Shield, 2 Dark Sprite and 3 Ghoul ran out in a boss fight and left a hand of traps and shields. Combat also plays every blade and trap it holds before it attacks, so each extra one costs a round. (The first version of this table had 60% attacks and up to 3 heals; the owner then asked for the small attacks to go and for more blades.)
 
 ### Ranking rule for attacks
 
 1. Strength of an attack is **average damage × accuracy**, and **× 1.5 if it hits every enemy**. The numbers are read from the card in the game, so a newer, higher-rank spell ranks above an older one because it hits harder, not because of its level.
 2. Own-school attacks come first, strongest first. Each gets as many copies as the deck allows before the next one is used.
 3. One attack slot in three is held for the strongest attack that costs **at most two pips**, so the opening rounds have something to cast.
-4. Attacks from other schools only fill slots the wizard's own school cannot.
+4. **Outclassed attacks are left out.** An attack whose strength is under 40% of the wizard's strongest is one he has outgrown. A round spent on it is a round not spent on the big one, and the wand already supplies a set of small one-pip attacks as item cards. Outclassed attacks stay only as far as needed to keep six attacks in the deck.
+5. Attacks from other schools only fill slots the wizard's own school cannot, and the same 40% line applies to them.
 
-Example for a Death wizard who knows Dark Sprite (1 pip), Ghoul (2 pips) and Banshee (3 pips), four copies each allowed, in a deck with twelve attack slots: Banshee × 4, Ghoul × 4, Dark Sprite × 4. With six attack slots: Banshee × 4, Ghoul × 2.
+"Outclassed" is judged per cast, not per pip. Per pip Dark Sprite (85) beats Ghoul (80 per pip), yet Ghoul (160) is the card worth a round next to Banshee (275), and Dark Sprite is not.
+
+Example for a Death wizard who knows Dark Sprite, Ghoul, Banshee, Death Trap and Pixie, three copies each allowed: Banshee × 3, Ghoul × 3, Death Trap × 2, Pixie × 2. Ten cards, plus the wand's item cards. Once he learns Deathblade, three of those join.
 
 A card counts as an attack, blade, trap or heal by the same tests the combat code applies to it in a duel, so the deck never carries a "blade" that combat would not play as one.
 

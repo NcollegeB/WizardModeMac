@@ -187,7 +187,7 @@ class Triggers(DeckUpdateCase):
         self.assertTrue(plan["dryRun"])
         self.assertEqual(plan["reason"], "first look at this deck")
         self.assertEqual(plan["school"], "Death")
-        self.assertEqual(plan["deck"], {"Banshee": 4, "Ghoul": 1, "Deathblade": 1, "Death Trap": 1})
+        self.assertEqual(plan["deck"], {"Banshee": 3, "Ghoul": 1, "Deathblade": 1, "Death Trap": 1, "Pixie": 1})
         self.assertNotIn("deck_applied", self.kinds())
         status = self.read(deck_update.STATUS_FILE)
         self.assertEqual(status["state"], "watching")
@@ -301,13 +301,13 @@ class Applying(DeckUpdateCase):
         self.start(auto=True, dryRun=False)
         world = World(in_deck={"Dark Sprite": 4, "Ghoul": 2, "Death Shield": 1}, capacity=7)
         self.assertTrue(await deck_update.step(world))
-        self.assertEqual(world.deck(), {"Banshee": 4, "Ghoul": 1, "Deathblade": 1, "Death Trap": 1})
+        self.assertEqual(world.deck(), {"Banshee": 3, "Ghoul": 1, "Deathblade": 1, "Death Trap": 1, "Pixie": 1})
         self.assertFalse(world.page)
         applied = self.last("deck_applied")
         self.assertTrue(applied["matches"])
         self.assertEqual(applied["mismatches"], [])
         self.assertEqual(applied["before"], {"Dark Sprite": 4, "Ghoul": 2, "Death Shield": 1})
-        self.assertIn("Banshee 0 to 4", applied["summary"])
+        self.assertIn("Banshee 0 to 3", applied["summary"])
         status = self.read(deck_update.STATUS_FILE)
         self.assertTrue(status["lastRun"]["applied"])
         self.assertTrue(status["lastRun"]["matches"])
@@ -357,7 +357,7 @@ class Applying(DeckUpdateCase):
         world = World(in_deck={"Dark Sprite": 4, "Ghoul": 3}, capacity=7)
         world.stale_lists = True
         await deck_update.step(world)
-        self.assertEqual(world.deck(), {"Banshee": 4, "Ghoul": 1, "Deathblade": 1, "Death Trap": 1})
+        self.assertEqual(world.deck(), {"Banshee": 3, "Ghoul": 1, "Deathblade": 1, "Death Trap": 1, "Pixie": 1})
         self.assertTrue(self.last("deck_applied")["matches"])
 
     async def test_a_duel_in_the_middle_postpones_and_the_next_try_finishes(self):
@@ -372,7 +372,7 @@ class Applying(DeckUpdateCase):
         self.assertEqual(await self.settle(world), [False] * 4, "nothing while the duel lasts")
         world.free, world.duel_after_clicks = True, None
         await self.settle(world)
-        self.assertEqual(world.deck(), {"Banshee": 4, "Ghoul": 1, "Deathblade": 1, "Death Trap": 1})
+        self.assertEqual(world.deck(), {"Banshee": 3, "Ghoul": 1, "Deathblade": 1, "Death Trap": 1, "Pixie": 1})
         self.assertTrue(self.last("deck_applied")["matches"])
 
     async def test_an_interrupted_update_is_finished_after_a_restart(self):

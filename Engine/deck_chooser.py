@@ -10,8 +10,8 @@ enemy, an attack on one enemy, and a heal once health is under 25%. The deck is 
 feed that order:
 
     slot     share of the deck   most copies
-    attack   70%                 as many as the deck allows
-    blade    10%                 2
+    attack   65%                 as many as the deck allows
+    blade    15%                 3
     trap     10%                 2
     heal     10%                 2
 
@@ -26,6 +26,13 @@ hits every enemy. Own-school attacks come first, strongest first, each with as m
 copies as the deck allows before the next one is used. One attack slot in three is held
 for the strongest attack costing at most two pips, so the opening rounds have something
 to cast. Attacks from other schools only fill slots the wizard's own school cannot.
+
+Outclassed attacks are left out. An attack whose strength is under 40% of the wizard's
+strongest is one he has outgrown (Dark Sprite, 85, next to Banshee, 275): a round spent
+on it is a round not spent on the big one, and his wand already hands him a set of small
+one-pip attacks as item cards. They stay only as far as needed to keep six attacks in
+the deck. The measure is damage per cast, not per pip: per pip Dark Sprite (85) beats
+Ghoul (80), yet Ghoul is the card worth a round.
 
 Classification of a card (attack, blade, trap, heal) follows the same tests the combat
 code applies to the card in a duel (sprinty_combat.is_req_satisfied), so a card is
@@ -58,8 +65,10 @@ AREA_TARGETS = frozenset({"enemy_team", "enemy_team_all_at_once"})
 CASTABLE_ON_SELF = frozenset({"self", "friendly_single", "friendly_team", "friendly_team_all_at_once"})
 ANY_DAMAGE_TYPE = frozenset({"", "all", "any", "none", "invalid", "universal"})
 
-SHARES = {"attack": 0.70, "blade": 0.10, "trap": 0.10, "heal": 0.10}
-MOST_COPIES = {"blade": 2, "trap": 2, "heal": 2}
+SHARES = {"attack": 0.65, "blade": 0.15, "trap": 0.10, "heal": 0.10}
+MOST_COPIES = {"blade": 3, "trap": 2, "heal": 2}
+OUTCLASSED_BELOW = 0.40  # of the strongest own-school attack's strength
+FEWEST_ATTACKS = 6       # outclassed attacks stay as far as needed to reach this many
 ROLE_ORDER = ("attack", "blade", "trap", "heal")
 AREA_BONUS = 1.5
 OPENER_MAX_PIPS = 2
@@ -235,6 +244,21 @@ def _attack_order(cards, school):
     return picks
 
 
+def outclassed(cards, school):
+    """Names of the attacks the wizard has outgrown: under 40% of his strongest own-school attack."""
+    best = max((strength(card) for card in cards if card.school == school), default=0.0)
+    return {card.name for card in cards if strength(card) < OUTCLASSED_BELOW * best}
+
+
+def _attacks_worth_a_round(cards, school):
+    """The attack order without outclassed attacks, except as many of them (strongest first)
+    as it takes to keep FEWEST_ATTACKS attacks in the deck."""
+    weak = outclassed(cards, school)
+    picks = _attack_order([card for card in cards if card.name not in weak], school)
+    spare = _attack_order([card for card in cards if card.name in weak], school)
+    return picks + spare[:max(0, FEWEST_ATTACKS - len(picks))]
+
+
 def _round_robin(cards, value, most):
     """Different blades stack and two of the same do not, so each distinct one goes in before
     any second copy."""
@@ -274,7 +298,7 @@ def pick_order(cards, school, keep=()):
         if role:
             by_role[role].append(card)
     queues = {
-        "attack": _attack_order(by_role["attack"], school),
+        "attack": _attacks_worth_a_round(by_role["attack"], school),
         "blade": _round_robin(by_role["blade"], lambda c: blade_of(c, school), MOST_COPIES["blade"]),
         "trap": _round_robin(by_role["trap"], lambda c: trap_of(c, school), MOST_COPIES["trap"]),
         "heal": _heal_order(by_role["heal"], MOST_COPIES["heal"]),
