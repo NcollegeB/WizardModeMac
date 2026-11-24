@@ -400,8 +400,11 @@ class Scoring(unittest.TestCase):
 
     def test_pips_and_cards(self):
         points, parts = chooser.score(gear("Wand", slot="Weapon", pips=1, power_pips=1, cards={"Hit": 6, "Other": 6}), "Death", 1000)
-        self.assertEqual(parts, {"pips": 80.0, "power pips": 120.0, "item cards": 21.0})
-        self.assertEqual(points, 221.0)
+        self.assertEqual(parts, {"pips": 80.0, "power pips": 120.0}, "item cards count for nothing")
+        self.assertEqual(points, 200.0)
+        self.assertEqual(chooser.score(gear("Choker", slot="Amulet", cards={"Troll": 1}), "Death", 1000)[0], 0)
+        self.assertEqual(chooser.plan([Owned(1, gear("Choker", slot="Amulet", cards={"Troll": 1}))], 10, "Death", 700).swaps, [],
+                         "an item that only gives a card is not put on")
 
     def test_a_negative_stat_counts_against_the_item(self):
         self.assertLess(chooser.score(gear("Hat", stats={"MaxHealth": 10, "Death.Damage": -5}), "Death", 700)[0], 0)
@@ -846,11 +849,11 @@ class Visits(unittest.TestCase):
         self.assertEqual(game.worn("Hat"), 3)
         self.assertEqual(self.last("gear_stats")["verdict"], "better")
 
-    def test_an_item_that_only_gives_a_card_needs_no_gain_in_the_totals(self):
-        amulet = gear("Choker", slot="Amulet", cards={"Troll": 1}, template=31)
-        game = self.game((9, amulet, False))
+    def test_an_item_that_only_gives_a_pip_needs_no_gain_in_the_totals(self):
+        wand = gear("Pip Wand", slot="Weapon", pips=1, template=31)
+        game = self.game((9, wand, False))
         self.assertTrue(self.step(game))
-        self.assertEqual(game.worn("Amulet"), 9)
+        self.assertEqual(game.worn("Weapon"), 9)
         self.assertEqual(self.last("gear_stats")["verdict"], "same")
 
     def test_unreadable_totals_do_not_undo_a_swap_memory_confirmed(self):

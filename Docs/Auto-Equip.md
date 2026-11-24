@@ -25,7 +25,7 @@ The totals are then rated with the same exchange rates as the items:
 - with the damage unchanged, worth more afterwards: the swap stays;
 - worth less: the old item goes back on (or the new one comes off an empty slot), and that item is not offered again in this run;
 - nothing moved although the item's stats said something should (the game is given six seconds): treated the same way, as "no gain";
-- nothing moved and nothing was expected to (an item that only gives a card): the swap stays;
+- nothing moved and nothing was expected to (an item that only gives a starting pip): the swap stays;
 - the totals cannot be read: the swap stays, on the strength of the memory check alone, and the event says "unread".
 
 ## Where the numbers come from
@@ -61,7 +61,7 @@ For that, `Engine/gear_chooser.py` gives every item one number in "health points
 | Critical rating, own school or all | 0.1 unit per point |
 | Block rating, all schools | 0.08 unit per point (one school: a seventh) |
 | Starting pip / power pip | 8 / 12 units each |
-| Item cards | 0.3 units per copy, up to seven |
+| Item cards | nothing (the user does not care for them), so an item that only gives a card is never put on for its own sake |
 | Other schools' damage, accuracy, critical and pierce; energy; fishing luck | nothing |
 
 The user's own test case: of Wizard's hats, Helm of Nightmares (+3 Death damage, +3% Death resist) wins over Sapphyra's Studded Helm (+35 health), and of his robes Martyr's Raiment (+2 Death damage) wins over Onyx Studded Cloak (+44 health).

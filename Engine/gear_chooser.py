@@ -19,7 +19,8 @@ The exchange rates (one percent of the wizard's health is called a "unit" below)
 - incoming healing 0.3 and outgoing healing 0.2 units per percent;
 - critical rating (own school or all) 0.1 unit per point, block 0.08 (one school: a seventh);
 - a starting pip is worth 8 units and a starting power pip 12;
-- an item card is worth 0.3 units per copy, up to seven copies;
+- item cards count for nothing (the user, 2026-11-24: "I dont really care about item cards on
+  equipment"), so an item that gives only a card is never put on for its own sake;
 - stats for other schools, energy, fishing luck and the like count for nothing.
 Tying the percent stats to the wizard's own health keeps the comparison sensible at any
 level: 3% damage matters little next to +60 health at level 5 and a lot at level 60.
@@ -60,8 +61,6 @@ _PLAIN = {
 }
 PIP_UNITS = 8.0
 POWER_PIP_UNITS = 12.0
-CARD_UNITS = 0.3
-CARD_COPIES_COUNTED = 7
 
 
 @dataclasses.dataclass
@@ -206,9 +205,6 @@ def score(item, school, health):
         parts["pips"] = round(item.pips * PIP_UNITS * one, 2)
     if item.power_pips:
         parts["power pips"] = round(item.power_pips * POWER_PIP_UNITS * one, 2)
-    copies = min(sum((item.cards or {}).values()), CARD_COPIES_COUNTED)
-    if copies:
-        parts["item cards"] = round(copies * CARD_UNITS * one, 2)
     return round(sum(parts.values()), 2), parts
 
 
@@ -247,7 +243,7 @@ def judge(before, after, expects_change) -> tuple:
     Damage first, as in the plan: more damage is "better" and less is "worse" whatever else
     moved. With the damage unchanged: "better" when the totals are worth more, "worse" when
     worth less, "same" when nothing moved and nothing was expected to (an item that only
-    gives cards), "no gain" when nothing moved though the item's stats said something should.
+    gives a pip), "no gain" when nothing moved though the item's stats said something should.
     "unread": the totals could not be read."""
     if not before or not after or "health" not in before or "health" not in after:
         return "unread", 0.0
