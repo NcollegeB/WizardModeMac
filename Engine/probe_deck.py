@@ -6,7 +6,12 @@ the automatic watcher reads from memory and how the spellbook window shows up in
 interface, so a different layout on a new client build shows up here first. Refuses to
 run while an engine is attached, restores every hook, and leaves the spellbook closed.
 
-usage: Tools/DeimosRuntime/run-engine.sh Engine/probe_deck.py
+usage: Tools/DeimosRuntime/run-engine.sh Engine/probe_deck.py [--apply]
+
+With --apply it then builds the planned deck once, with the same code the engine uses,
+and prints what changed. It only does so if what it read passes a few checks: the school
+is known, the cards counted on the deck page match the deck in memory, and the planned
+deck is mostly attacks.
 """
 import asyncio, contextlib, ctypes, json, os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -19,6 +24,7 @@ import deck_chooser as chooser
 import deck_update
 
 BOOK = deck_update.DECK_WINDOW[-1]
+APPLY = "--apply" in sys.argv
 GAME_LOG = r"C:\ProgramData\KingsIsle Entertainment\Wizard101\Bin\WizardClient.log"
 
 
@@ -126,7 +132,7 @@ async def print_list_controls(c, book):
                     print("  flags:", [await e.valid_graphical_spell() for e in entries[:64]])
 
 
-async def read_deck_page(c, game):
+async def read_deck_page(c, game, memory_deck_size=None):
     """Print what is on the deck page. The page is already open; nothing is clicked here."""
     book = await game.book()
     if book is None:
@@ -146,10 +152,35 @@ async def read_deck_page(c, game):
     print(f"{len(cards)} spells on the deck page, read as a {school or 'unknown school'} wizard:")
     for card in cards:
         print(" ", json.dumps(card.to_json(school), sort_keys=True))
-    if school in chooser.SCHOOLS:
-        plan = chooser.plan_deck(cards, school, sum(card.current_copies for card in cards))
-        print(chooser.describe(plan))
-        print("next if the deck has room:", plan.next_picks)
+    if school not in chooser.SCHOOLS:
+        return
+    in_deck = sum(card.current_copies for card in cards)
+    plan = chooser.plan_deck(cards, school, in_deck)
+    print(chooser.describe(plan))
+    print("next if the deck has room:", plan.next_picks)
+    if not APPLY:
+        return
+    role = {card.name: chooser.role_of(card, school) for card in cards}
+    order = chooser.pick_order(cards, school)
+    attacks = sum(1 for name in order if role[name] == "attack")
+    problems = []
+    if memory_deck_size is not None and memory_deck_size != in_deck:
+        problems.append(f"the deck page counts {in_deck} cards in the deck, memory says {memory_deck_size}")
+    if attacks == 0:
+        problems.append("no attack spell was recognised")
+    if any(card.current_copies > card.max_copies for card in cards):
+        problems.append("a card shows more copies in the deck than it allows")
+    if problems:
+        print("NOT changing the deck:", "; ".join(problems))
+        return
+    deck_update.settings.update(dryRun=False, keep=[], deckSize=0)
+    try:
+        outcome = await deck_update._apply(game, plan, cards, school)
+        print("APPLIED:", json.dumps(outcome, sort_keys=True))
+    except Exception as exc:
+        print("the deck change stopped:", repr(exc)[:300])
+        with contextlib.suppress(Exception):
+            print("deck now:", {card.name: card.current_copies for card in await game.read_cards() if card.current_copies})
 
 
 async def main():
@@ -175,9 +206,12 @@ async def main():
         print("foreground:", c.is_foreground, "zone:", await c.zone_name(), "duel:", await c.in_battle(), "free:", await game.is_free())
         print("level:", await game.level(), "school:", repr(await game.school()), "school id:", await c.stats.school_id())
         print("trained spell ids from memory:", await game.spellbook_ids())
+        memory_deck_size = None
         with contextlib.suppress(Exception):
             behavior = await c.client_object.try_get_deck_behavior()
-            print("deck from memory:", await behavior.deck_contents() if behavior else None)
+            contents = await behavior.deck_contents() if behavior else None
+            print("deck from memory:", contents)
+            memory_deck_size = sum(entry["quantity"] for entry in contents) if contents else None
         print("monster close by:", await game.mobs_near(deck_update.MOB_DISTANCE))
         print(f"windows named {BOOK} (visible, parents):", await books(c))
         before = await interface(c)
@@ -202,7 +236,7 @@ async def main():
             print("deck page up after", round(time.time() - started, 2), "s")
         except Exception as exc:
             print("the deck page did not come up:", repr(exc)[:200], "after", round(time.time() - started, 2), "s")
-        await read_deck_page(c, game)
+        await read_deck_page(c, game, memory_deck_size)
     finally:
         with contextlib.suppress(Exception):
             print("deck page closed:", await game.close_page())

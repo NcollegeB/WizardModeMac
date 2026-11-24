@@ -2,7 +2,7 @@
 
 The engine can rebuild the wizard's deck whenever his spellbook changes. It is **off by default**, and when switched on it starts in **dry run**: it logs the deck it would build and changes nothing.
 
-**Status: partly checked against the game.** The card chooser and the engine logic are covered by offline tests with a stand-in for the game (`python3 -m unittest discover -s Tests/EngineTests`, 59 tests). Three read-only probe runs on the live client on November 23, 2026 showed:
+**Status: partly checked against the game.** The card chooser and the engine logic are covered by offline tests with a stand-in for the game (`python3 -m unittest discover -s Tests/EngineTests`, 60 tests). Three read-only probe runs on the live client on November 23, 2026 showed:
 
 - Attaching and detaching is clean, and the wizard's level and school (Death, from the school id) read correctly.
 - The trained spell list reads from memory (four spells) and so do the deck's contents (11 cards in four entries), so the watcher's memory layouts are right on this client build.
@@ -18,12 +18,14 @@ The engine fights with the default combat config, which each round plays the fir
 
 | Slot | Share of the deck | Most copies | Which card |
 | --- | --- | --- | --- |
-| Attack | 60% | as many as the deck allows | see the ranking rule |
-| Blade | 15% | 3 | blades that boost the wizard's school, each different one before a second copy |
+| Attack | 70% | as many as the deck allows | see the ranking rule |
+| Blade | 10% | 2 | blades that boost the wizard's school, each different one before a second copy |
 | Trap | 10% | 2 | traps that boost the wizard's school, same rule |
-| Heal | 15% | 3 | the biggest heal the wizard can cast on himself |
+| Heal | 10% | 2 | the biggest heal the wizard can cast on himself |
 
-Whatever a slot cannot use goes to attacks. Shields, minions, auras, polymorphs and anything marked as not usable in duels are left out. Treasure cards and item cards are never touched.
+A 15-card deck comes out as 11 attacks, 2 blades, 1 trap and 1 heal; a 20-card deck as 14, 2, 2 and 2. Whatever a slot cannot use goes to attacks, and a slot that attacks cannot fill stays empty: a deck is never padded with blades, traps or heals. Shields, minions, auras, polymorphs and anything marked as not usable in duels are left out. Treasure cards and item cards are never touched.
+
+Attacks weigh this much because a duel is only won with them. On November 24, 2026 a 15-card deck ran out in a boss fight and left a hand of blades and traps. Combat also plays every blade and trap it holds before it attacks, so each extra one costs a round. (The first version of this table had 60% attacks and up to 3 blades and 3 heals.)
 
 ### Ranking rule for attacks
 
@@ -79,7 +81,10 @@ With no engine attached and the wizard standing somewhere safe:
 
 ```sh
 Tools/DeimosRuntime/run-engine.sh Engine/probe_deck.py
+Tools/DeimosRuntime/run-engine.sh Engine/probe_deck.py --apply
 ```
+
+The second form then builds the planned deck once with the feature's own code and prints what changed. It only does so if the school is known, the cards counted on the deck page equal the deck in memory, and at least one attack was recognised.
 
 It opens the deck page with the same code a rebuild uses, prints the spellbook's window tree, every spell as the chooser sees it (school, pips, damage, role, copies) and the deck it would build, and closes the page. It changes nothing. It refuses to attach if the game's own log ends in a crash report. Things to check in its output: that each spell has sensible pips and damage, and that the interface at the end is the same as at the start.
 

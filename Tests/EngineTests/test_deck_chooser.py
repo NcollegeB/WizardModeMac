@@ -121,6 +121,7 @@ class Ranking(unittest.TestCase):
     def test_distinct_blades_before_second_copies(self):
         blades = [Card("Deathblade", "Death", 0, 100, blade(40, "Death"), 4), Card("Balanceblade", "Balance", 0, 100, blade(25, ""), 4)]
         self.assertEqual(chooser._round_robin(blades, lambda c: chooser.blade_of(c, "Death"), 3), ["Deathblade", "Balanceblade", "Deathblade"])
+        self.assertEqual(chooser._round_robin(blades, lambda c: chooser.blade_of(c, "Death"), 2), ["Deathblade", "Balanceblade"])
 
 
 class PickOrder(unittest.TestCase):
@@ -131,24 +132,33 @@ class PickOrder(unittest.TestCase):
             count[role[name]] = count.get(role[name], 0) + 1
         return count
 
-    def test_first_card_is_an_attack_and_small_decks_get_one_of_each(self):
+    def test_first_cards_are_attacks_and_a_small_deck_is_mostly_attacks(self):
         order = chooser.pick_order(death_wizard(), "Death")
-        self.assertEqual(order[0], "Banshee")
-        self.assertEqual(self.roles(order[:7]), {"attack": 4, "blade": 1, "trap": 1, "heal": 1})
+        self.assertEqual(order[:2], ["Banshee", "Banshee"])
+        self.assertEqual(self.roles(order[:7]), {"attack": 5, "blade": 1, "trap": 1})
+        self.assertEqual(self.roles(order[:10]), {"attack": 7, "blade": 1, "trap": 1, "heal": 1})
 
-    def test_twenty_cards_follow_the_design_shares(self):
+    def test_fifteen_and_twenty_cards_follow_the_shares(self):
         order = chooser.pick_order(death_wizard(), "Death")
-        self.assertEqual(self.roles(order[:20]), {"attack": 12, "blade": 3, "trap": 2, "heal": 3})
+        self.assertEqual(self.roles(order[:15]), {"attack": 11, "blade": 2, "trap": 1, "heal": 1})
+        self.assertEqual(self.roles(order[:20]), {"attack": 14, "blade": 2, "trap": 2, "heal": 2})
+
+    def test_a_deck_is_never_padded_with_blades_traps_or_heals(self):
+        """The wizard below knows six attack copies. However big the deck, he gets those and at most
+        two each of the rest: slots attacks cannot fill stay empty."""
+        cards = [card for card in death_wizard(copies=3) if card.name in ("Dark Sprite", "Ghoul", "Deathblade", "Death Trap", "Pixie")]
+        plan = chooser.plan_deck(cards, "Death", 40)
+        self.assertEqual(plan.target, {"Ghoul": 3, "Dark Sprite": 3, "Deathblade": 2, "Death Trap": 2, "Pixie": 2})
 
     def test_every_prefix_stays_close_to_the_shares(self):
         order = chooser.pick_order(death_wizard(copies=6), "Death")
         for size in range(5, 28):
             attacks = self.roles(order[:size]).get("attack", 0)
-            self.assertGreaterEqual(attacks, int(size * 0.6) - 1, size)
+            self.assertGreaterEqual(attacks, int(size * 0.7) - 1, size)
 
     def test_buffs_and_heals_are_capped_and_the_rest_is_attacks(self):
         order = chooser.pick_order(death_wizard(copies=6), "Death")
-        self.assertEqual(self.roles(order), {"attack": 24, "blade": 3, "trap": 2, "heal": 3})
+        self.assertEqual(self.roles(order), {"attack": 24, "blade": 2, "trap": 2, "heal": 2})
 
     def test_copy_limits_are_respected(self):
         order = chooser.pick_order(death_wizard(copies=2), "Death")
@@ -167,12 +177,11 @@ class Planning(unittest.TestCase):
     def test_plan_lists_only_cards_whose_count_changes(self):
         cards = death_wizard(in_deck={"Dark Sprite": 4, "Ghoul": 2, "Death Shield": 1})
         plan = chooser.plan_deck(cards, "Death", 7)
-        self.assertEqual(plan.target, {"Banshee": 3, "Ghoul": 1, "Deathblade": 1, "Pixie": 1, "Death Trap": 1})
+        self.assertEqual(plan.target, {"Banshee": 4, "Ghoul": 1, "Deathblade": 1, "Death Trap": 1})
         self.assertEqual(plan.changes, [
-            {"card": "Banshee", "have": 0, "want": 3}, {"card": "Dark Sprite", "have": 4, "want": 0},
+            {"card": "Banshee", "have": 0, "want": 4}, {"card": "Dark Sprite", "have": 4, "want": 0},
             {"card": "Death Shield", "have": 1, "want": 0}, {"card": "Death Trap", "have": 0, "want": 1},
             {"card": "Deathblade", "have": 0, "want": 1}, {"card": "Ghoul", "have": 2, "want": 1},
-            {"card": "Pixie", "have": 0, "want": 1},
         ])
         self.assertTrue(plan.changed)
 

@@ -10,12 +10,16 @@ enemy, an attack on one enemy, and a heal once health is under 25%. The deck is 
 feed that order:
 
     slot     share of the deck   most copies
-    attack   60%                 as many as the deck allows
-    blade    15%                 3
+    attack   70%                 as many as the deck allows
+    blade    10%                 2
     trap     10%                 2
-    heal     15%                 3
+    heal     10%                 2
 
-Whatever a slot cannot use (no blade known yet, say) goes to attacks.
+Whatever a slot cannot use (no blade known yet, say) goes to attacks, and a slot that
+attacks cannot fill stays empty: a deck is never padded with blades, traps or heals.
+Attacks weigh this much because a duel is only won with them. On 2026-11-24 a 15-card
+deck ran out in a boss fight and left a hand of blades and traps; and since combat plays
+every blade and trap it holds before it attacks, each extra one also costs a round.
 
 How attacks are ranked. Strength is average damage x accuracy, and x 1.5 if the spell
 hits every enemy. Own-school attacks come first, strongest first, each with as many
@@ -54,8 +58,8 @@ AREA_TARGETS = frozenset({"enemy_team", "enemy_team_all_at_once"})
 CASTABLE_ON_SELF = frozenset({"self", "friendly_single", "friendly_team", "friendly_team_all_at_once"})
 ANY_DAMAGE_TYPE = frozenset({"", "all", "any", "none", "invalid", "universal"})
 
-SHARES = {"attack": 0.60, "blade": 0.15, "trap": 0.10, "heal": 0.15}
-MOST_COPIES = {"blade": 3, "trap": 2, "heal": 3}
+SHARES = {"attack": 0.70, "blade": 0.10, "trap": 0.10, "heal": 0.10}
+MOST_COPIES = {"blade": 2, "trap": 2, "heal": 2}
 ROLE_ORDER = ("attack", "blade", "trap", "heal")
 AREA_BONUS = 1.5
 OPENER_MAX_PIPS = 2
