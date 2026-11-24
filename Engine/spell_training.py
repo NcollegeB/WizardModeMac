@@ -47,7 +47,7 @@ RECORD_FILE = "spell-training.json"
 
 _engine = {"emit": lambda kind, **data: None, "state": {}, "flags": {}, "run_dir": None,
            "dorm_button": None, "leave_dorm": None}
-_run = {"checked": 0.0, "note": "", "said": set(), "failures": {}, "left_open": False}
+_run = {"checked": 0.0, "note": "", "said": set(), "left_open": False}
 _sleep = asyncio.sleep
 _now = time.time
 
@@ -56,7 +56,7 @@ def configure(emit, state, flags, run_dir, dorm_button=None, leave_dorm=None):
     """Called once by engine.py. `dorm_button` is the window path of the game's dorm teleport
     and `leave_dorm(client)` walks out of the dorm door; together they lead into Ravenwood."""
     _engine.update(emit=emit, state=state, flags=flags, run_dir=run_dir, dorm_button=dorm_button, leave_dorm=leave_dorm)
-    _run.update(checked=0.0, note="", said=set(), failures={}, left_open=False)
+    _run.update(checked=0.0, note="", said=set(), left_open=False)
 
 
 def status() -> dict:
@@ -193,8 +193,13 @@ async def _step(game) -> bool:
         return False
     if zone not in (DORM, plan["zone"]) and "Interior" in zone:
         return False  # never walk out of a tower or a shop in the middle of a quest step
-    failure = _run["failures"].get(key)
-    if failure and failure["level"] == level and (failure["count"] >= MAX_FAILURES or _now() - failure["at"] < RETRY_AFTER):
+    # A visit that went wrong is not repeated for ten minutes, and at most three times at one
+    # level. This is kept in the record file, not in memory: the engine is restarted often (a
+    # lost client, a new login), and each restart would otherwise send the wizard off again on
+    # a trip that cannot succeed, such as to a Nightside that is still closed to him, and
+    # questing and the deck step would wait for it every time.
+    failure = record.get("failure") or {}
+    if failure.get("level") == level and (failure.get("count", 0) >= MAX_FAILURES or _now() - failure.get("at", 0) < RETRY_AFTER):
         return False
 
     names = [spell["name"] for spell in wanted]
@@ -262,11 +267,13 @@ def _settle(records, key, record, plan, level, dry_run, outcome):
         if name not in record["learned"]:
             record["learned"].append(name)
             record["settled"].pop(name, None)
-    _store_records(records)
     if failed:
-        failure = _run["failures"].get(key)
-        count = failure["count"] + 1 if failure and failure["level"] == level else 1
-        _run["failures"][key] = {"level": level, "count": count, "at": _now()}
+        failure = record.get("failure") or {}
+        count = failure.get("count", 0) + 1 if failure.get("level") == level else 1
+        record["failure"] = {"level": level, "count": count, "at": _now()}
+    else:
+        record.pop("failure", None)
+    _store_records(records)
     learned = [r["spell"] for r in outcome["results"] if r["result"] == "learned"]
     would = [r["spell"] for r in outcome["results"] if r["result"] == "would train"]
     why = outcome.get("why") or next((r.get("why") for r in outcome["results"] if r["result"] == "failed"), None)
