@@ -313,7 +313,8 @@ _auto_collect_rewrite = Quester.auto_collect_rewrite
 # or two after one of its grid teleports. Until that is understood the wizard does not do
 # it; a quest that truly needs it shows up as a stall instead of a dead client.
 ZONE_SEARCH = os.environ.get("ENGINE_ZONE_SEARCH", "slow") != "off"  # ground points only, in the quest's own zone, paused after each jump
-SEARCH_JUMP_PAUSE = 4.0
+SEARCH_JUMP_PAUSE = 2.0
+SEARCH_ON_FOOT = os.environ.get("ENGINE_SEARCH_ON_FOOT") == "1"  # the fallback if jumping proves unsafe again
 
 
 class NavWalker:
@@ -438,13 +439,23 @@ async def guarded_auto_collect_rewrite(self, client):
     # and the pace (2026-11-23/24). So the search does not jump at all: for its duration the
     # client's teleport is replaced by walking along the zone's navigation graph, the way a
     # player would cover the street. Slower, and nothing a player's client is not built for.
+    if not SEARCH_ON_FOOT:
+        # With teleports made by direct placement (mac_adapter, 2026-11-24) the search jumps
+        # again, onto ground points only and with a pause after each jump.
+        mac_adapter.after_teleport_pause = SEARCH_JUMP_PAUSE
+        started = time.time()
+        try:
+            return await _auto_collect_rewrite(self, client)
+        finally:
+            mac_adapter.after_teleport_pause = 0.0
+            emit("zone_search_done", on_foot=False, seconds=round(time.time() - started))
     walker = await NavWalker.for_zone(client)
     client.teleport = walker.walk_to
     try:
         return await _auto_collect_rewrite(self, client)
     finally:
         client.__dict__.pop("teleport", None)
-        emit("zone_search_done", legs=walker.legs, unreachable=walker.skipped, seconds=round(time.time() - walker.started))
+        emit("zone_search_done", on_foot=True, legs=walker.legs, unreachable=walker.skipped, seconds=round(time.time() - walker.started))
 
 
 # The search visits each point 550 units under the ground "to avoid pull / detection".

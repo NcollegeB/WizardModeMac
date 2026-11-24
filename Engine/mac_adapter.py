@@ -17,6 +17,7 @@ import time. Everything else in wizwalker/Deimos runs unmodified.
    runtime although each page is writable. Writes are split at page borders.
 """
 import ctypes
+import os
 import struct
 from ctypes import wintypes
 
@@ -626,8 +627,29 @@ async def _teleport_object_by_stepping(self, object_address, xyz, wait_on_inuse=
     await _wizwalker_utils.timed_send_key(self.window_handle, Keycode.W, TELEPORT_TAP_SECONDS)
 
 
+# 2026-11-24: the walk-tap teleport above still kills the client. A test that did nothing
+# but teleport (Engine/probe_teleports.py) lost the client within a minute in the Commons,
+# and every loss with known last actions came a few teleports into a run of them. The
+# hook forces the movement step past its collision and ground checks, and whatever those
+# checks would have set up is then used uninitialised (the ground height was one such
+# value; there are evidently more). So the wizard is no longer moved through the hook at
+# all: his position is written directly and one ordinary walk step follows, with every
+# check in the client running as it does for a player. The step reports the new place.
+PLACE_DIRECTLY = os.environ.get("ENGINE_TELEPORT", "place") != "hook"
+
+
+async def _teleport_object_by_placing(self, object_address, xyz, *args, **kwargs):
+    player = await self.client_object.read_base_address()
+    if not PLACE_DIRECTLY or object_address != player:
+        return await _teleport_object_by_stepping(self, object_address, xyz, *args, **kwargs)
+    await self.body.write_position(xyz)
+    await _wizwalker_utils.timed_send_key(self.window_handle, Keycode.W, TELEPORT_TAP_SECONDS)
+    await asyncio.sleep(0.1)
+    await _wizwalker_utils.timed_send_key(self.window_handle, Keycode.W, TELEPORT_TAP_SECONDS)
+
+
 MovementTeleportHook.bytecode_generator = _teleport_bytecode_without_restore
-Client._teleport_object = _teleport_object_by_stepping
+Client._teleport_object = _teleport_object_by_placing
 
 
 # The height to fall back on is better taken from the zone's own navigation points than

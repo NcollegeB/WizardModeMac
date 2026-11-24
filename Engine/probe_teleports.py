@@ -14,6 +14,7 @@ from wizwalker.client import Client
 minutes = float(sys.argv[1]) if len(sys.argv) > 1 else 4
 gap = float(sys.argv[2]) if len(sys.argv) > 2 else 2.5
 far = float(sys.argv[3]) if len(sys.argv) > 3 else 3000
+mode = sys.argv[4] if len(sys.argv) > 4 else "hook"  # "hook" = the engine's teleport, "body" = write the position, then a walk tap
 
 
 async def main():
@@ -34,9 +35,20 @@ async def main():
             here = await c.body.position()
             choices = [v for v in vertices if far <= here.distance(v) <= 9000] or vertices
             target = random.choice(choices)
-            await c.teleport(target)
+            if mode == "body":
+                from wizwalker import Keycode
+                from wizwalker import utils as wu
+                await c.body.write_position(target)
+                await wu.timed_send_key(c.window_handle, Keycode.W, 0.05)
+                await asyncio.sleep(0.1)
+                await wu.timed_send_key(c.window_handle, Keycode.W, 0.05)
+            else:
+                await c.teleport(target)
             jumps += 1
+            await asyncio.sleep(1.0)
             landed = await c.body.position()
+            if jumps <= 5 or jumps % 20 == 0:
+                print(f"jump {jumps}: target ({target.x:.0f},{target.y:.0f},{target.z:.0f}) now ({landed.x:.0f},{landed.y:.0f},{landed.z:.0f})", flush=True)
             if landed.distance(target) > 400:
                 refused += 1
             await asyncio.sleep(gap)
