@@ -38,6 +38,12 @@ struct WizardModeMain {
             NSApplication.shared.setActivationPolicy(.prohibited)
             exit(await EngineCommand.run(command, arguments: CommandLine.arguments))
         }
+        if let command = CommandLine.arguments.first(where: { $0.hasPrefix("--deck-") }) {
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            let result = DeckCommand.run(command, arguments: CommandLine.arguments)
+            print(result.output)
+            exit(result.code)
+        }
         WizardModeApplication.main()
     }
 }
@@ -119,6 +125,10 @@ struct WizardModeApplication: App {
     var body: some Scene {
         Window("WizardModeMac", id: "main") {
             EnginePanel(session: session)
-        }.windowResizability(.contentSize)
+                .task { await WindowSnapshot.runIfAsked() }
+        }
+        .windowStyle(.hiddenTitleBar)
+        .windowResizability(.contentMinSize)
+        .defaultSize(width: 1140, height: 760)
     }
 }
