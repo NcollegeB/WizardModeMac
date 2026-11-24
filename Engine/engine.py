@@ -82,6 +82,8 @@ parser.add_argument("--no-side-quests", action="store_true")
 parser.add_argument("--no-potions", action="store_true")
 parser.add_argument("--no-health-guard", action="store_true")
 parser.add_argument("--team-up-after-loss", action="store_true")
+parser.add_argument("--team-up-lost-to", metavar="OBJECTIVE",
+                    help="count a loss on this objective that happened before the engine attached")
 parser.add_argument("--until-objective-changes", action="store_true")
 parser.add_argument("--max-minutes", type=float, default=30)
 parser.add_argument("--control")
@@ -909,6 +911,10 @@ TEAM_UP_ARMED_FOR = 45 * 60
 TEAM_UP_JOIN_FIGHT_FOR = 180
 team_up = {"armed": None, "waiting": False, "status": None, "instance": None, "task": None,
            "joining": False, "largest_team": None}
+if args.team_up_lost_to:
+    # A loss under an engine that came before this one (the main run hands the game over
+    # right after losing to a boss). Arms Team Up exactly as note_duel_outcome would have.
+    team_up["armed"] = {"objective": args.team_up_lost_to, "at": time.time(), "zone": None}
 
 
 def in_team_up_instance(zone) -> bool:
