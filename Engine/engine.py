@@ -394,6 +394,21 @@ class NavWalker:
             await self.leg(xyz.x, xyz.y)  # the last stretch off the graph, e.g. up to a collectible
 
 
+def known_travel_zones():
+    if "travel_zones" not in state:
+        import wizwalker.extensions.wizsprinter.wiz_navigator as navigator
+        zones = set()
+        with contextlib.suppress(OSError):
+            path = os.path.join(os.path.dirname(os.path.abspath(navigator.__file__)), "traversalData", "zoneMap.txt")
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    for part in line.strip().split(";"):
+                        if part.startswith(WORLD):
+                            zones.add(part)
+        state["travel_zones"] = zones
+    return state["travel_zones"]
+
+
 async def travel_to_quest_zone(client, objective):
     """A collect quest has no arrow, so nothing in Deimos's questing leads to its zone.
 
@@ -402,6 +417,17 @@ async def travel_to_quest_zone(client, objective):
     """
     place = objective.split(" in ")[-1].split("(")[0].split("<")[0].strip()
     if not place or time.time() - state.get("travel_tried", {}).get(place, 0) < 300:
+        return
+    zone = await client.zone_name()
+    if zone not in known_travel_zones():
+        # From a zone its map does not list (the library, a cave) the navigator presses the
+        # go-home key over and over, straight through the loading screen, and the zone
+        # change never completes (2026-11-24, twice). Start from the dorm instead: the way
+        # from there to Ravenwood is known, and Ravenwood is on its map.
+        if time.time() - state.get("travel_via_dorm", 0) > 120 and await is_free(client):
+            state["travel_via_dorm"] = time.time()
+            emit("travel_via_dorm", start=zone)
+            await go_to_dorm(client, await client.stats.current_hitpoints())
         return
     state.setdefault("travel_tried", {})[place] = time.time()
     emit("travel_to_quest_zone", place=place, start=await client.zone_name())
