@@ -231,14 +231,14 @@ def _time_allowed(plan) -> float:
 
 async def _leave(game, plan):
     """Back out of a trainer's building, so questing starts from a zone it knows."""
-    spot = plan.get("exit")
-    if not spot:
+    if not plan.get("exit"):
         return
+    spot, front = plan["exit"]
     _engine["state"]["side_task"] = "spell training"
     try:
         here = await game.zone()
         if here == plan["zone"] and not _run["left_open"]:
-            arrived = await asyncio.wait_for(game.through_door(spot, here), 40)
+            arrived = await asyncio.wait_for(game.through_door(spot, here, front), 90)
             _emit("spell_training_left", trainer=plan["trainer"], zone=arrived)
     except Exception:
         pass
@@ -345,7 +345,7 @@ async def _travel(game, plan):
     the way goes on from there.
     """
     route = list(plan.get("route", ()))
-    along = [zone for zone, _spot in route]
+    along = [leg[0] for leg in route]
     here = await game.zone()
     if here == plan["zone"]:
         return True, None
@@ -356,9 +356,9 @@ async def _travel(game, plan):
     if not route:
         return here == plan["zone"], None if here == plan["zone"] else "could not get to Ravenwood"
     for index in range(along.index(here) if here in along else 0, len(route)):
-        zone, spot = route[index]
+        zone, spot, front = route[index]
         expected = route[index + 1][0] if index + 1 < len(route) else plan["zone"]
-        arrived = await game.through_door(spot, zone)
+        arrived = await game.through_door(spot, zone, front)
         _emit("spell_training_door", trainer=plan["trainer"], zone=zone, spot=list(spot), arrived=arrived, expected=expected)
         if arrived != expected:
             _emit("spell_training_travel_blocked", zone=arrived, windows=await game.visible_windows())
@@ -423,13 +423,21 @@ async def _route_check(game) -> bool:
     try:
         for school in schools:
             for stage in spell_plan.stages_for(school):
-                arrived, why = await asyncio.wait_for(_travel(game, stage), _time_allowed(stage))
-                near = await game.approach(stage, 0) if arrived else {}
-                _emit("spell_trainer_route_check", school=school, trainer=stage["trainer"], arrived=arrived, why=why, zone=await game.zone(),
-                      prompt=near.get("prompt"), title=near.get("title"), ok=bool(arrived and _is_trainers_prompt(near, stage)))
-                if arrived and stage.get("exit"):
-                    left = await asyncio.wait_for(game.through_door(stage["exit"], stage["zone"]), 40)
-                    _emit("spell_training_left", trainer=stage["trainer"], zone=left)
+                try:
+                    arrived, why = await asyncio.wait_for(_travel(game, stage), _time_allowed(stage))
+                    near = {}
+                    for attempt in range(3 if arrived else 0):  # the same three places a real visit tries
+                        near = await game.approach(stage, attempt)
+                        if _is_trainers_prompt(near, stage):
+                            break
+                    _emit("spell_trainer_route_check", school=school, trainer=stage["trainer"], arrived=arrived, why=why,
+                          zone=await game.zone(), prompt=near.get("prompt"), title=near.get("title"), position=near.get("position"),
+                          ok=bool(arrived and _is_trainers_prompt(near, stage)))
+                    if arrived and stage.get("exit"):
+                        left = await asyncio.wait_for(game.through_door(stage["exit"][0], stage["zone"], stage["exit"][1]), 90)
+                        _emit("spell_training_left", trainer=stage["trainer"], zone=left)
+                except (asyncio.TimeoutError, Exception) as exc:  # one trainer's trouble does not end the check
+                    _emit("spell_trainer_route_check", school=school, trainer=stage["trainer"], ok=False, error=repr(exc)[:200])
         _note("Checked the way to the trainers of " + ", ".join(schools))
     except Exception as exc:
         _emit("spell_trainer_route_check", error=repr(exc)[:200])
@@ -722,13 +730,30 @@ class Game:
     async def leave_dorm(self):
         await _engine["leave_dorm"](self.client)
 
-    async def through_door(self, spot, zone_before) -> str:
-        """Step onto a door's spot and return the zone the wizard is in afterwards. The game
-        moves him on by itself once he stands there; if it does not, the step is made once more."""
+    async def through_door(self, spot, zone_before, front=None) -> str:
+        """Walk through a door and return the zone the wizard is in afterwards.
+
+        He lands on the point in front of the door and walks on past the door's spot, as a
+        player does. Standing on the spot after a teleport does not reliably trigger a door,
+        and landing on a trigger mid-teleport has cost the client (mac_adapter's
+        walk_last_stretch is there for the same reason). The second try walks further.
+        """
         from wizwalker import XYZ
         here = zone_before
-        for _ in range(2):
-            await self.client.teleport(XYZ(float(spot[0]), float(spot[1]), float(spot[2])))
+        for beyond in (250.0, 450.0):
+            if front is None:
+                await self.client.teleport(XYZ(float(spot[0]), float(spot[1]), float(spot[2])))
+            else:
+                await self.client.teleport(XYZ(float(front[0]), float(front[1]), float(front[2])))
+                await _sleep(1.0)
+                if await self.zone() == zone_before:
+                    dx, dy = spot[0] - front[0], spot[1] - front[1]
+                    length = (dx * dx + dy * dy) ** 0.5 or 1.0
+                    target = (spot[0] + dx / length * beyond, spot[1] + dy / length * beyond)
+                    with contextlib.suppress(Exception):
+                        import mac_adapter
+                        mac_adapter.trail("walk_through_door", zone=zone_before, to=f"({target[0]:.0f},{target[1]:.0f})")
+                    await self.client.goto(target[0], target[1])
             here = await self.wait_for_zone_change(zone_before, 12)
             if here != zone_before:
                 await _sleep(2)  # let the new zone settle before anything else moves the wizard
@@ -761,8 +786,12 @@ class Game:
                 position, placed = (at.x, at.y, at.z), True
         dx, dy = APPROACH_OFFSETS[attempt % len(APPROACH_OFFSETS)]
         await self.client.teleport(XYZ(position[0] + dx, position[1] + dy, position[2]))
-        await _sleep(1.5)
-        prompt = await is_visible_by_path(self.client, npc_range_path)
+        prompt = False
+        for _ in range(6):  # the prompt can take a moment to come up after landing
+            await _sleep(0.5)
+            prompt = await is_visible_by_path(self.client, npc_range_path)
+            if prompt:
+                break
         title = ""
         if prompt:
             title = await _text(await get_window_from_path(self.client.root_window, popup_title_path) or None)

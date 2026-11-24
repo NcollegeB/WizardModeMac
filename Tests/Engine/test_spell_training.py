@@ -58,10 +58,10 @@ class FakeGame:
         for stages in PLANS.values():
             for stage in stages:
                 route = stage.get("route", [])
-                for index, (zone, spot) in enumerate(route):
+                for index, (zone, spot, _front) in enumerate(route):
                     self.doors[(zone, spot)] = route[index + 1][0] if index + 1 < len(route) else stage["zone"]
                 if stage.get("exit"):
-                    self.doors[(stage["zone"], stage["exit"])] = route[-1][0]
+                    self.doors[(stage["zone"], stage["exit"][0])] = route[-1][0]
 
     # --- what the engine reads
     async def free(self): return self.is_free
@@ -93,7 +93,8 @@ class FakeGame:
         self.calls.append(("leave dorm",))
         self.zone_now = RAVENWOOD
 
-    async def through_door(self, spot, zone_before):
+    async def through_door(self, spot, zone_before, front=None):
+        assert front is not None, "a door is walked through from the point in front of it"
         self.calls.append(("door", zone_before, tuple(spot)))
         leads_to = self.doors.get((self.zone_now, tuple(spot)))
         if leads_to and self.zone_now not in self.closed_doors:
@@ -404,7 +405,7 @@ class SpellTrainingTests(unittest.TestCase):
         self.assertEqual(fire.calls[:4], [("dorm button",), ("leave dorm",), ("door", RAVENWOOD, door[1]), ("approach", "Dalia Falmea", 0)])
         self.assertEqual(fire.known, ["Fire Cat", "Fire Elf"])
         self.assertEqual(self.event("spell_training_visit")["trainer"], "Dalia Falmea")
-        self.assertEqual(fire.did("door")[-1], ("door", FIRE_SCHOOL, PLANS["Fire"][0]["exit"]), "and back out of the building")
+        self.assertEqual(fire.did("door")[-1], ("door", FIRE_SCHOOL, PLANS["Fire"][0]["exit"][0]), "and back out of the building")
         self.assertEqual(fire.zone_now, RAVENWOOD)
         self.assertEqual(self.event("spell_training_left"), {"trainer": "Dalia Falmea", "zone": RAVENWOOD})
         self.assertEqual({call[1] for call in fire.did("approach")}, {"Dalia Falmea"})
@@ -432,8 +433,8 @@ class SpellTrainingTests(unittest.TestCase):
         visit = self.event("spell_training_visit")
         self.assertEqual((visit["trainer"], visit["wanted"]), ("Dworgyn", ["Dream Golem", "Feint"]))
         route = PLANS["Death"][1]["route"]
-        self.assertEqual(game.did("door")[:3], [("door", zone, spot) for zone, spot in route])
-        self.assertEqual([zone for zone, _spot in route], [RAVENWOOD, COMMONS, NIGHTSIDE])
+        self.assertEqual(game.did("door")[:3], [("door", zone, spot) for zone, spot, _front in route])
+        self.assertEqual([leg[0] for leg in route], [RAVENWOOD, COMMONS, NIGHTSIDE])
         self.assertEqual(game.known[-2:], ["Dream Golem", "Feint"])
         self.assertEqual(game.zone_now, NIGHTSIDE, "out of the Death School again")
         self.assertEqual(spell_training.status()["spellTrainingNote"], "Learned Dream Golem, Feint from Dworgyn")
@@ -613,6 +614,9 @@ class SpellPlanTests(unittest.TestCase):
                 self.assertEqual(bool(stage.get("exit")), indoors, stage["trainer"])
                 if indoors:
                     self.assertEqual(stage["route"][0][0], RAVENWOOD, "every way starts in Ravenwood")
+                    for _zone, spot, front in list(stage["route"]) + [(None,) + tuple(stage["exit"])]:
+                        gap = ((spot[0] - front[0]) ** 2 + (spot[1] - front[1]) ** 2) ** 0.5
+                        self.assertTrue(200 <= gap <= 400, f"{stage['trainer']}: the point in front of a door is a short walk from it")
                 for spell in stage["spells"]:
                     self.assertIn(spell["requires"], known, f"{school}: {spell['name']} needs a spell that is not taught before it")
                     self.assertNotIn(spell["name"], seen_spells, "a spell is on one school's list only")

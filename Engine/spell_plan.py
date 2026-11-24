@@ -13,8 +13,11 @@ to the trainers of his own school:
 - Death: Malorn Ashthorn outdoors in Ravenwood up to Vampire, then Dworgyn in the Death School
   in Nightside (through the Commons and behind its waterfall).
 - Balance: Arthur Wethersfield outdoors in Ravenwood. Its professor is in another world.
-A trainer's "route" is the doors from Ravenwood to the zone he stands in, as (zone, the spot
-to step on); "exit" is the spot inside that leads back out.
+A trainer's "route" is the doors from Ravenwood to the zone he stands in, each as (zone, the
+door's spot, the point in front of it). A door is walked through from the point in front, on
+past its spot, the way a player does: standing on the spot after a teleport does not reliably
+trigger it (live, 2026-11-24: three school doors let the wizard in and two did not).
+"exit" is the same pair for the door that leads back out of the trainer's building.
 
 Left out of every list: the starter spell, every spell the game puts behind a quest, spells
 above level 33 (from 40 on the game makes the wizard choose between two), and any spell whose
@@ -40,7 +43,8 @@ SCHOOL_IDS = {2343174: "Fire", 72777: "Ice", 83375795: "Storm", 2448141: "Myth",
 PLANS = {
     "Fire": [
         {"trainer": "Dalia Falmea", "object": "WC-RAV-NPC04", "zone": "WizardCity/Interiors/WC_SchoolFire", "position": (787.0, 9.5, 99.8),
-         "route": [("WizardCity/WC_Ravenwood", (1762.3, 6211.4, 19.1))], "exit": (-347.9, -12.2, 34.1),
+         "route": [("WizardCity/WC_Ravenwood", (1762.3, 6211.4, 19.1), (1621.2, 5891.1, 19.1))],
+         "exit": ((-347.9, -12.2, 34.1), (-97.9, -7.4, 34.1)),
          "spells": [
              {"name": "Fire Elf", "level": 5, "requires": "Fire Cat"},
              {"name": "Glacial Shield", "level": 8, "requires": "Fire Elf"},
@@ -54,7 +58,8 @@ PLANS = {
     ],
     "Ice": [
         {"trainer": "Lydia Greyrose", "object": "WC-RAV-NPC03", "zone": "WizardCity/Interiors/WC_SchoolFrost", "position": (761.5, 20.7, 147.8),
-         "route": [("WizardCity/WC_Ravenwood", (3605.0, 3662.4, 17.6))], "exit": (-356.0, -12.2, 34.1),
+         "route": [("WizardCity/WC_Ravenwood", (3605.0, 3662.4, 17.6), (3261.6, 3594.7, 17.6))],
+         "exit": ((-356.0, -12.2, 34.1), (-106.1, -4.8, 34.1)),
          "spells": [
              {"name": "Snow Serpent", "level": 5, "requires": "Frost Beetle"},
              {"name": "Volcanic Shield", "level": 8, "requires": "Snow Serpent"},
@@ -69,7 +74,8 @@ PLANS = {
     ],
     "Storm": [
         {"trainer": "Halston Balestrom", "object": "WC-RAV-NPC05", "zone": "WizardCity/Interiors/WC_SchoolStorm", "position": (938.9, -1.2, 202.1),
-         "route": [("WizardCity/WC_Ravenwood", (2909.5, 677.0, 41.3))], "exit": (-352.9, -12.2, 34.1),
+         "route": [("WizardCity/WC_Ravenwood", (2909.5, 677.0, 41.3), (2651.8, 913.9, 41.3))],
+         "exit": ((-352.9, -12.2, 34.1), (-102.9, -10.1, 34.1)),
          "spells": [
              {"name": "Lightning Bats", "level": 5, "requires": "Thunder Snake"},
              {"name": "Thermic Shield", "level": 8, "requires": "Lightning Bats"},
@@ -84,7 +90,8 @@ PLANS = {
     ],
     "Myth": [
         {"trainer": "Cyrus Drake", "object": "WC-RAV-NPC02", "zone": "WizardCity/Interiors/WC_SchoolMyth", "position": (807.5, 13.8, 100.0),
-         "route": [("WizardCity/WC_Ravenwood", (-3581.6, 3938.3, 39.1))], "exit": (-351.8, -12.2, 34.1),
+         "route": [("WizardCity/WC_Ravenwood", (-3581.6, 3938.3, 39.1), (-3240.7, 3859.1, 39.1))],
+         "exit": ((-351.8, -12.2, 34.1), (-101.9, -6.6, 34.1)),
          "spells": [
              {"name": "Troll", "level": 5, "requires": "Blood Bat"},
              {"name": "Myth Trap", "level": 8, "requires": "Troll"},
@@ -98,7 +105,8 @@ PLANS = {
     ],
     "Life": [
         {"trainer": "Moolinda Wu", "object": "WC-RAV-NPC01", "zone": "WizardCity/Interiors/WC_SchoolLife", "position": (760.2, 15.5, 100.0),
-         "route": [("WizardCity/WC_Ravenwood", (-2904.7, 624.5, -0.0))], "exit": (-359.5, -12.2, 34.1),
+         "route": [("WizardCity/WC_Ravenwood", (-2904.7, 624.5, -0.0), (-2622.7, 831.8, -0.0))],
+         "exit": ((-359.5, -12.2, 34.1), (-109.6, -6.0, 34.1)),
          "spells": [
              {"name": "Leprechaun", "level": 5, "requires": "Imp"},
              {"name": "Legend Shield", "level": 8, "requires": "Leprechaun"},
@@ -120,7 +128,10 @@ PLANS = {
              {"name": "Vampire", "level": 16, "requires": "Banshee"},
          ]},
         {"trainer": "Dworgyn", "object": "WC-NIS-NPC01", "zone": "WizardCity/Interiors/WC_SchoolDeath", "position": (748.5, 8.4, 104.0),
-         "route": [("WizardCity/WC_Ravenwood", (21.6, -2170.2, -105.0)), ("WizardCity/WC_Hub", (2578.3, 5078.9, -0.1)), ("WizardCity/WC_NightSide", (455.3, 46.7, 34.2))], "exit": (-351.4, -12.2, 34.1),
+         "route": [("WizardCity/WC_Ravenwood", (21.6, -2170.2, -105.0), (44.2, -1820.9, -105.0)),
+                   ("WizardCity/WC_Hub", (2578.3, 5078.9, -0.1), (2773.9, 4788.7, -0.1)),
+                   ("WizardCity/WC_NightSide", (455.3, 46.7, 34.2), (470.4, -303.0, 34.2))],
+         "exit": ((-351.4, -12.2, 34.1), (-101.4, -7.5, 34.1)),
          "spells": [
              {"name": "Dream Golem", "level": 20, "requires": "Dream Shield"},
              {"name": "Feint", "level": 22, "requires": "Vampire"},

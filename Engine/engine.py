@@ -1324,7 +1324,11 @@ async def watchdog(client):
         if time.time() - state.get("underground_checked", 0) > 3:
             state["underground_checked"] = time.time()
             with contextlib.suppress(Exception):
-                if await is_free(client):
+                # Not while a side task is placing the wizard: inside the Fire school the zone's
+                # navigation points sit 450 units above the floor, so the wizard standing at
+                # the door read as "under the map", was lifted out of the room, and the trip
+                # to the professor and this rescue then moved him against each other (2026-11-24).
+                if await is_free(client) and not state.get("side_task"):
                     lifted = await mac_adapter.rescue_if_underground(client)
                     if lifted is not None:
                         emit("lifted_from_under_the_map", to_height=round(lifted.z, 1))

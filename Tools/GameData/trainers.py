@@ -57,14 +57,22 @@ RAVENWOOD, COMMONS, NIGHTSIDE = "WizardCity-WC_Ravenwood", "WizardCity-WC_Hub", 
 MAX_LEVEL = 33
 
 # Each school's trainers inside Wizard City, in the order its wizards visit them:
-# (NPC template, the zone it stands in, the doors from Ravenwood as (zone, volume name)).
+# (NPC template, the zone it stands in, the doors from Ravenwood as (zone, the door's volume,
+# what lies in front of the door)). A door is walked through, not landed on, so each one needs
+# the side to come from: for Ravenwood's doors that is the middle of the ring of schools
+# ("plaza"), elsewhere a volume on the near side.
 # Five professors teach inside their school buildings in
 # Ravenwood. The Death school building is gone from Ravenwood: the student Malorn Ashthorn
 # teaches the first Death spells where it stood, and the professor, Dworgyn, teaches the rest
 # in the Death School in Nightside, behind the waterfall in the Commons. Balance has no
 # building in Wizard City; Arthur Wethersfield teaches outdoors in Ravenwood.
+PLAZA = "plaza"
+SCHOOL_DOORS = [f"TeleportVol_Teleport location (to {name}School)" for name in ("Fire", "Ice", "Storm", "Myth")] + ["Activator Volume"]
+FRONT_DISTANCE = 350.0
+
+
 def _school_door(name):
-    return [(RAVENWOOD, f"TeleportVol_Teleport location (to {name}School)")]
+    return [(RAVENWOOD, f"TeleportVol_Teleport location (to {name}School)", PLAZA)]
 
 
 TRAINERS = {
@@ -73,11 +81,12 @@ TRAINERS = {
     "Storm": [("WC-RAV-NPC05", "WizardCity-Interiors-WC_SchoolStorm", _school_door("Storm"))],
     "Myth": [("WC-RAV-NPC02", "WizardCity-Interiors-WC_SchoolMyth", _school_door("Myth"))],
     # The Life school's door volume has no telling name; it is the one inside the "School of Life" area.
-    "Life": [("WC-RAV-NPC01", "WizardCity-Interiors-WC_SchoolLife", [(RAVENWOOD, "Activator Volume")])],
+    "Life": [("WC-RAV-NPC01", "WizardCity-Interiors-WC_SchoolLife", [(RAVENWOOD, "Activator Volume", PLAZA)])],
     "Death": [("WC-RAV-NPC08", RAVENWOOD, []),
               ("WC-NIS-NPC01", "WizardCity-Interiors-WC_SchoolDeath",
-               [(RAVENWOOD, "TeleportVol_Teleport location (to Commons)"), (COMMONS, "Activator Volume 0 (2)"),
-                (NIGHTSIDE, "TeleportVol_Teleport location (Nightside DeathSchool Entrance)")])],
+               [(RAVENWOOD, "TeleportVol_Teleport location (to Commons)", PLAZA),
+                (COMMONS, "Activator Volume 0 (2)", "Rainbow Bridge Waterfall"),
+                (NIGHTSIDE, "TeleportVol_Teleport location (Nightside DeathSchool Entrance)", "The Commons Zone Entry")])],
     "Balance": [("WC-RAV-NPC09", RAVENWOOD, [])],
 }
 V_X, V_Y, V_Z = 0x7DB3F828, 0x7DB3F829, 0x7DB3F82A
@@ -100,6 +109,26 @@ class Wad:
         offset, size, zsize, is_zip = self.files[name]
         self.file.seek(offset)
         return zlib.decompress(self.file.read(zsize)) if is_zip else self.file.read(size)
+
+    def close(self):
+        self.file.close()
+
+
+_open_wads = {}
+
+
+def wad(game_data, name) -> Wad:
+    """An archive of the game, opened once and kept until close_wads()."""
+    path = os.path.join(game_data, name + ".wad")
+    if path not in _open_wads:
+        _open_wads[path] = Wad(path)
+    return _open_wads[path]
+
+
+def close_wads():
+    for archive in _open_wads.values():
+        archive.close()
+    _open_wads.clear()
 
 
 def _u32(data, offset):
@@ -239,7 +268,7 @@ def shown_name(root, cache, key):
 
 def placed_objects(game_data, wad_name):
     """{template name: (x, y, z)} for the objects placed in a zone."""
-    data = Wad(os.path.join(game_data, wad_name + ".wad")).read("gamedata.bin")
+    data = wad(game_data, wad_name).read("gamedata.bin")
     location = b"\xa0\x00\x00\x00\x1b\xdc\x7e\x85"
     out, previous = {}, 0
     for match in re.finditer(rb"([\x20-\x7e]{3,80}?) instance", data):
@@ -255,7 +284,7 @@ def volume_centres(game_data, wad_name):
     def as_float(value):
         return round(struct.unpack("<f", struct.pack("<i", value))[0], 1) if isinstance(value, int) and not isinstance(value, bool) else 0.0
     out = {}
-    for obj in walk(load_object(Wad(os.path.join(game_data, wad_name + ".wad")).read("volumes.xml"))):
+    for obj in walk(load_object(wad(game_data, wad_name).read("volumes.xml"))):
         fields = props(obj)
         names = [v for _k, v in obj["props"] if isinstance(v, str) and v and v not in ("STATIC_CLIENT_SERVER", "Sphere", "Box", "Cylinder")]
         if names and V_X in fields:
@@ -265,6 +294,25 @@ def volume_centres(game_data, wad_name):
 
 def zone_name(wad_name):
     return wad_name.replace("-", "/")
+
+
+def in_front(spot, toward, distance=FRONT_DISTANCE):
+    """The point `distance` from a door's spot on the side `toward` lies, at the door's height."""
+    dx, dy = toward[0] - spot[0], toward[1] - spot[1]
+    length = (dx * dx + dy * dy) ** 0.5 or 1.0
+    return (round(spot[0] + dx / length * distance, 1), round(spot[1] + dy / length * distance, 1), spot[2])
+
+
+def door(game_data, wad_name, volume, front):
+    """[zone, the door's spot, the point in front of it to walk from]."""
+    centres = volume_centres(game_data, wad_name)
+    spot = centres.get(volume)
+    if front == PLAZA:
+        doors = [centres[name] for name in SCHOOL_DOORS]
+        toward = (sum(d[0] for d in doors) / len(doors), sum(d[1] for d in doors) / len(doors))
+    else:
+        toward = centres.get(front)
+    return [zone_name(wad_name), spot, in_front(spot, toward)]
 
 
 def trainer(game_data, root, spells, cache, npc, zone_wad, doors, everything, taught_before):
@@ -298,9 +346,10 @@ def trainer(game_data, root, spells, cache, npc, zone_wad, doors, everything, ta
                         **({"template": entry["template"], "quests": entry.get("quests", [])} if everything else {})})
     out = {"trainer": shown_name(root, cache, template.get(P_DISPLAY_KEY)) or npc, "object": template.get(P_OBJECT_NAME, npc),
            "zone": zone_name(zone_wad), "position": placed_objects(game_data, zone_wad).get(npc),
-           "route": [[zone_name(wad), volume_centres(game_data, wad).get(volume)] for wad, volume in doors], "spells": entries}
-    if doors:  # indoors: the volume that leads back out
-        out["exit"] = next((centre for name, centre in volume_centres(game_data, zone_wad).items() if name.endswith(" Exit)")), None)
+           "route": [door(game_data, wad_name, volume, front) for wad_name, volume, front in doors], "spells": entries}
+    if doors:  # indoors: the volume that leads back out, walked to from the trainer's side of the room
+        way_out = next((centre for name, centre in volume_centres(game_data, zone_wad).items() if name.endswith(" Exit)")), None)
+        out["exit"] = [way_out, in_front(way_out, out["position"], 250.0)] if way_out else None
     return out, have
 
 
@@ -309,7 +358,7 @@ def main():
     parser.add_argument("--all", action="store_true", help="every spell each trainer lists, with its internal name and quests")
     parser.add_argument("--game-data", default=GAME_DATA)
     args = parser.parse_args()
-    root = Wad(os.path.join(args.game_data, "Root.wad"))
+    root = wad(args.game_data, "Root")
     spells = {}
     for name in root.files:
         if name.startswith("Spells/") and name.endswith(".xml"):
@@ -324,6 +373,7 @@ def main():
         for npc, zone, doors in chain:
             stage, taught = trainer(args.game_data, root, spells, cache, npc, zone, doors, args.all, taught)
             out[school].append(stage)
+    close_wads()
     json.dump(out, sys.stdout, indent=2)
     print()
 
