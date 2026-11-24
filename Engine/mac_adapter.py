@@ -900,7 +900,7 @@ async def _maybe_text_with_inline(self, *, check_type: bool = False) -> str:
         capacity = await self.read_typed(base + 24, Primitive.int32)
         if length == 0:
             return ""
-        if 0 < length <= 4096 and 0 <= capacity < 8:
+        if 0 < length <= 7 and 0 <= capacity < 8:  # inline holds at most 7; anything else is not this layout
             return (await self.read_bytes(base, length * 2)).decode("utf-16-le", errors="replace")
     except Exception:
         pass
