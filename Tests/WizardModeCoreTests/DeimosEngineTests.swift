@@ -22,6 +22,10 @@ final class DeimosEngineTests: XCTestCase {
         XCTAssertEqual(EngineFlags().launchArguments, ["--questing", "--combat", "--dialogue"])
         XCTAssertEqual(EngineFlags(questing: false, combat: true, dialogue: false, sideQuests: false, potions: false, healthGuard: false).launchArguments,
                        ["--combat", "--no-side-quests", "--no-potions", "--no-health-guard"])
+        XCTAssertEqual(EngineFlags(spellTraining: true).launchArguments, ["--questing", "--combat", "--dialogue", "--spell-training"],
+                       "spell training starts as a dry run")
+        XCTAssertEqual(EngineFlags(spellTraining: true, spellTrainingDryRun: false).launchArguments,
+                       ["--questing", "--combat", "--dialogue", "--spell-training", "--spell-training-live"])
         XCTAssertEqual(EngineFlags(autoEquip: true).launchArguments, ["--questing", "--combat", "--dialogue", "--auto-equip"],
                        "auto equip starts as a dry run")
         XCTAssertEqual(EngineFlags(autoEquip: true, autoEquipDryRun: false).launchArguments,
@@ -33,11 +37,23 @@ final class DeimosEngineTests: XCTestCase {
         XCTAssertTrue(EngineFlags().autoEquipDryRun)
         let older = try JSONDecoder().decode(EngineFlags.self, from: Data(#"{"questing": true, "healthGuard": false}"#.utf8))
         XCTAssertEqual(older, EngineFlags(healthGuard: false), "settings saved before auto equip existed still load, with it off")
-        let text = #"{"phase": "running", "updated": 1795400000.5, "questing": true, "combat": false, "autoEquip": true, "autoEquipDryRun": true, "autoEquipNote": "Dry run: would equip Hat: Cap of Vigor"}"#
+        let text = #"{"phase": "running", "updated": 1795400000.5, "questing": true, "combat": false, "autoEquip": true, "autoEquipDryRun": true, "autoEquipNote": "Dry run: would equip Hat: Helm of Nightmares"}"#
         let status = try JSONDecoder().decode(EngineStatus.self, from: Data(text.utf8))
-        XCTAssertEqual(status.autoEquipNote, "Dry run: would equip Hat: Cap of Vigor")
+        XCTAssertEqual(status.autoEquipNote, "Dry run: would equip Hat: Helm of Nightmares")
         XCTAssertEqual(status.flags(over: EngineFlags(potions: false)),
                        EngineFlags(questing: true, combat: false, potions: false, autoEquip: true, autoEquipDryRun: true))
+    }
+
+    func testSpellTrainingIsOffAndDryByDefault() throws {
+        XCTAssertFalse(EngineFlags().spellTraining)
+        XCTAssertTrue(EngineFlags().spellTrainingDryRun)
+        let older = try JSONDecoder().decode(EngineFlags.self, from: Data(#"{"questing": true, "healthGuard": false}"#.utf8))
+        XCTAssertEqual(older, EngineFlags(healthGuard: false), "settings saved before spell training existed still load, with it off")
+        let text = #"{"phase": "running", "updated": 1795400000.5, "questing": true, "combat": false, "spellTraining": true, "spellTrainingDryRun": true, "spellTrainingNote": "Dry run: would learn Ghoul from Malorn Ashthorn (free)"}"#
+        let status = try JSONDecoder().decode(EngineStatus.self, from: Data(text.utf8))
+        XCTAssertEqual(status.spellTrainingNote, "Dry run: would learn Ghoul from Malorn Ashthorn (free)")
+        XCTAssertEqual(status.flags(over: EngineFlags(potions: false)),
+                       EngineFlags(questing: true, combat: false, potions: false, spellTraining: true, spellTrainingDryRun: true))
     }
 
     func testControlFileUsesTheKeysTheEngineReads() throws {
@@ -46,7 +62,7 @@ final class DeimosEngineTests: XCTestCase {
         try engine.setFlags(EngineFlags(questing: true, combat: false, dialogue: true, sideQuests: false))
         let object = try JSONSerialization.jsonObject(with: Data(contentsOf: engine.controlFile)) as? [String: Bool]
         XCTAssertEqual(object, ["questing": true, "combat": false, "dialogue": true, "sideQuests": false, "potions": true, "healthGuard": true,
-                                "autoEquip": false, "autoEquipDryRun": true])
+                                "spellTraining": false, "spellTrainingDryRun": true, "autoEquip": false, "autoEquipDryRun": true])
         let older = try JSONDecoder().decode(EngineFlags.self, from: Data(#"{"questing": false, "combat": true, "dialogue": true, "sideQuests": true}"#.utf8))
         XCTAssertEqual(older, EngineFlags(questing: false), "settings saved before the potion toggle existed still load")
     }

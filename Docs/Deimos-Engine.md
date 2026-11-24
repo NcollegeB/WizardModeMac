@@ -16,7 +16,8 @@
 | `Engine/engine.py` | Headless single-wizard Deimos: the combat, dialogue and questing loop bodies from `Deimos.py`, plus a watchdog, live toggles and a status file. |
 | `Sources/WizardModeCore/DeimosEngine.swift`, `Sources/WizardModeMac/EnginePanel.swift` | The app side: starts and stops the engine and shows the toggles and status. |
 | `Engine/park.py` | Finishes any duel and teleports to the current quest marker. Use it before leaving the wizard idle. |
-| `Engine/auto_equip.py`, `Engine/gear_chooser.py`, `Engine/gear_data.py`, `Tools/GameData/gear.py` | Auto equip: wear the best gear the wizard already owns (not in Deimos, off by default, dry run first). See [Auto-Equip.md](Auto-Equip.md). |
+| `Engine/spell_training.py`, `Engine/spell_plan.py`, `Tools/GameData/trainers.py` | Automatic spell training at the school's trainer (not in Deimos, off by default, dry run first). See [Spell-Training.md](Spell-Training.md). |
+| `Engine/auto_equip.py`, `Engine/gear_chooser.py`, `Engine/gear_data.py`, `Tools/GameData/gear.py` | Auto equip: wear the best gear the wizard already owns, damage first (not in Deimos, off by default, dry run first). See [Auto-Equip.md](Auto-Equip.md). |
 | `Engine/probe_*.py`, `Engine/console.py` | Live checks and a developer console used during bring-up. |
 | `Tools/Evidence/monitor.swift` | Records the frontmost app, pointer position and the game's duel log lines during a trial. |
 
@@ -56,6 +57,8 @@ WizardModeMac --engine-stop
 ```
 
 The app and the engine talk through three files in `~/Library/Application Support/WizardModeMac/run`: `control.json` (toggles, read by the engine twice a second), `status.json` (written by the engine) and `stop`. `events.jsonl` and `engine.log` in the same folder record each run. A second engine refuses to attach while one is running.
+
+Automatic deck updating has its own settings, files and terminal commands; see [Deck-Update.md](Deck-Update.md).
 
 ## Build and run
 

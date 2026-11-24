@@ -38,12 +38,18 @@ struct WizardModeMain {
             NSApplication.shared.setActivationPolicy(.prohibited)
             exit(await EngineCommand.run(command, arguments: CommandLine.arguments))
         }
+        if let command = CommandLine.arguments.first(where: { $0.hasPrefix("--deck-") }) {
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            let result = DeckCommand.run(command, arguments: CommandLine.arguments)
+            print(result.output)
+            exit(result.code)
+        }
         WizardModeApplication.main()
     }
 }
 
 /// The same engine control as the window, for a terminal:
-/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off autoEquip=on autoEquipDryRun=off autoLogin=on]`,
+/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off spellTraining=on spellTrainingDryRun=off autoEquip=on autoEquipDryRun=off autoLogin=on]`,
 /// `--engine-set <name>=on|off ...`,
 /// `--engine-status`, `--engine-stop`.
 enum EngineCommand {
@@ -60,6 +66,8 @@ enum EngineCommand {
             case "sideQuests": flags.sideQuests = value
             case "potions": flags.potions = value
             case "healthGuard": flags.healthGuard = value
+            case "spellTraining": flags.spellTraining = value
+            case "spellTrainingDryRun": flags.spellTrainingDryRun = value
             case "autoEquip": flags.autoEquip = value
             case "autoEquipDryRun": flags.autoEquipDryRun = value
             default: break
@@ -76,6 +84,10 @@ enum EngineCommand {
         if status.autoEquip == true {
             lines.append("Auto equip on" + (status.autoEquipDryRun == false ? "" : " (dry run)")
                          + (status.autoEquipNote.flatMap { $0.isEmpty ? nil : " · \($0)" } ?? ""))
+        }
+        if status.spellTraining == true {
+            lines.append("Spell training on" + (status.spellTrainingDryRun == false ? "" : " (dry run)")
+                         + (status.spellTrainingNote.flatMap { $0.isEmpty ? nil : " · \($0)" } ?? ""))
         }
         if let zone = status.displayZone { lines.append("Zone: \(zone)") }
         if let objective = status.displayObjective { lines.append("Objective: \(objective)") }
@@ -119,6 +131,10 @@ struct WizardModeApplication: App {
     var body: some Scene {
         Window("WizardModeMac", id: "main") {
             EnginePanel(session: session)
-        }.windowResizability(.contentSize)
+                .task { await WindowSnapshot.runIfAsked() }
+        }
+        .windowStyle(.hiddenTitleBar)
+        .windowResizability(.contentMinSize)
+        .defaultSize(width: 1140, height: 760)
     }
 }

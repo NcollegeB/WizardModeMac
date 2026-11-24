@@ -691,6 +691,12 @@ async def rescue_if_underground(client, depth: float = 300.0):
     """
     position = await client.body.position()
     _zone, vertices = await _zone_vertices(client)
+    if "/Interiors/" in (_zone or ""):
+        # Inside buildings the navigation points are not the floor: the Fire and Storm
+        # schools have them about 450 units above it, so a wizard standing at the door was
+        # "lifted" to 551 again and again (2026-11-24). Rooms have no under-the-map to fall
+        # into, so the rescue stays out of them.
+        return None
     near = _nearby_vertices(vertices, position, 800.0)
     if not near:
         return None
@@ -785,6 +791,8 @@ def seconds_in_zone():
     return time.time() - _zone_clock["since"]
 
 
+before_key = None  # the engine may set an async callback(client, key_name) that runs before every key
+
 _plain_send_key = Client.send_key
 
 
@@ -808,6 +816,9 @@ async def _send_key_recorded(self, key, seconds: float = 0):
             if wait > 0:
                 trail("zone_change_held", key=name, seconds=round(wait, 1))
                 await asyncio.sleep(wait)
+    if before_key is not None:
+        with contextlib.suppress(Exception):
+            await before_key(self, name)
     trail("key", key=name, seconds=seconds)
     return await _plain_send_key(self, key, seconds)
 

@@ -89,6 +89,21 @@ In memory, an item's template id is the low half of the 64-bit number at offset 
 
 Events: `gear_plan`, `auto_equip_would` (dry run), `auto_equip_start`, `gear_row`, `gear_stats`, `gear_equipped`, `gear_undone`, `gear_equip_failed`, `auto_equip_done`. The last plan and outcome are also kept in `run/auto-equip.json`.
 
+## Live runs
+
+**2026-11-24 20:06Z, a look (`Engine/probe_gear.py`).** Wizard (Death, level 10, 702 health) in the Shopping District. 64 items read from memory; the backpack opened with B and closed again; rows, tabs, the worn mark and the item cards were recorded; nothing worn changed. He wore a hat, boots, a ring, a wand and a deck, and no robe, athame or amulet.
+
+**2026-11-24 20:36Z, the first real run** (engine from this branch, Questing off, a dry run first and then live through the control file). The dry run inside the game's runtime gave exactly the plan worked out on the Mac from the look. Live, the visit took 14 seconds: B, then for each slot its tab, the named row and Equip, one press each, then B.
+
+| Slot | Put on | In place of | What the game's totals did |
+| --- | --- | --- | --- |
+| Hat | Helm of Nightmares | Martyr's Hat | Death flat damage 2 → 5, resist 0.3% → 0.4% |
+| Robe | Martyr's Raiment | nothing | Death flat damage 5 → 7 |
+| Athame | Sturdy Blade | nothing | Health 702 → 722 |
+| Ring | Simple Opal Ring | Flawed Opal Band | Health 722 → 732 |
+
+Every swap was confirmed in memory and judged "better" from the totals, with the measured gain equal to the expected one (46, 30, 20, 10 points). The engine then reported "Best gear is already on", stopped on its stop file and detached cleanly; the game's log had no fault. The totals read before the run (accuracy 5%, Death flat damage 2, resist 0.3%) match what he wore, which also confirms that the game shows one more than the files store and that resist on these items is a percentage.
+
 ## Not done
 
 - Buying gear. The feature only uses what the wizard already owns.
