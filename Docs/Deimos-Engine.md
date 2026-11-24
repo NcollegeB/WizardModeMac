@@ -39,6 +39,7 @@
 15. **A wizard under the map is lifted** onto the nearest navigation point if he is more than 300 units below every one around him.
 16. **Messages to a dead client time out.** wizwalker's `SendMessageW` calls wait forever on a client whose window is gone; they now give up after two seconds so the engine can notice and recover.
 17. **Automatic login (optional).** The app saves the login in the macOS Keychain and passes it to the engine as one line on a pipe. The engine starts the client with wizwalker's `start_instance`, clicks and fills the login boxes (wizwalker's `instance_login` relies on a Tab this client ignores), presses Play, and repeats that after a crash, at most three times an hour. Starting the client directly skips the launcher's update step.
+18. **Social prompts are cleared whenever they appear.** Friend requests, invitations and the "endorse a wizard" prompt (shown after playing with a Team Up group) are answered with their declining or closing button: message boxes by their text, and other panels whose window name mentions endorse or friend request. Any panel without a recognisable close button is logged as `social_panel_left_open` with its buttons.
 
 Potions follow the Deimos defaults (use, and buy refills in the Commons from level 6).
 

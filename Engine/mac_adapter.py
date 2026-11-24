@@ -17,6 +17,7 @@ import time. Everything else in wizwalker/Deimos runs unmodified.
    runtime although each page is writable. Writes are split at page borders.
 """
 import ctypes
+import os
 import struct
 from ctypes import wintypes
 
@@ -376,7 +377,11 @@ async def _zone_vertices(client):
     return zone, _nav_vertices[zone]
 
 
-ZONE_SETTLE_SECONDS = 3.0
+# 20 s, not 3: a teleport often lands on a zone door (the navigator's do by design), and a
+# zone change within seconds of the previous one is refused by the server; the client then
+# hangs or dies (2026-11-24 05:32Z: door of Ravenwood 8 s after arriving).
+ZONE_SETTLE_SECONDS = 20.0
+REFUSED_HOLD_SECONDS = 8.0
 TELEPORT_GAP_SECONDS = 0.5
 _settle = {"zone": None, "since": 0.0, "last": 0.0}
 
@@ -394,6 +399,10 @@ async def _wait_until_settled(client):
     zone = await client.zone_name()
     if zone != _settle["zone"]:
         _settle.update(zone=zone, since=time.time())
+    while time.time() - _settle.get("refused", 0.0) < REFUSED_HOLD_SECONDS:
+        if await client.in_battle():
+            break
+        await asyncio.sleep(0.25)
     wait = max(_settle["since"] + ZONE_SETTLE_SECONDS, _settle["last"] + TELEPORT_GAP_SECONDS) - time.time()
     if wait > 0:
         await asyncio.sleep(wait)
@@ -403,6 +412,10 @@ async def _wait_until_settled(client):
 async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
     with contextlib.suppress(Exception):
         await _wait_until_settled(self)
+    with contextlib.suppress(Exception):
+        if await self.in_battle():
+            trail("teleport_skipped", reason="in a duel")
+            return
     try:
         current = await self.body.position()
         if current.distance(xyz) > MAX_TELEPORT_HOP:
@@ -605,14 +618,45 @@ async def _teleport_object_by_stepping(self, object_address, xyz, wait_on_inuse=
             applied = True
             break
     if not applied:
+        # The movement step is not running: the game has hold of the wizard (a mob is
+        # pulling him into a duel, or a scripted move). On 2026-11-23 two refused teleports
+        # in a row during such a pull were followed by a third, and the client died 0.4 s
+        # after it. So a refusal now blocks teleports for a while.
         await self._teleport_helper.write_should_update(False)
+        _settle["refused"] = time.time()
+        trail("teleport_refused", hold_seconds=REFUSED_HOLD_SECONDS)
         return
     await asyncio.sleep(0.05)
     await _wizwalker_utils.timed_send_key(self.window_handle, Keycode.W, TELEPORT_TAP_SECONDS)
 
 
+# 2026-11-24: the walk-tap teleport above still kills the client. A test that did nothing
+# but teleport (Engine/probe_teleports.py) lost the client within a minute in the Commons,
+# and every loss with known last actions came a few teleports into a run of them. The
+# hook forces the movement step past its collision and ground checks, and whatever those
+# checks would have set up is then used uninitialised (the ground height was one such
+# value; there are evidently more). So the wizard is no longer moved through the hook at
+# all: his position is written directly and one ordinary walk step follows, with every
+# check in the client running as it does for a player. The step reports the new place.
+# ...and that was withdrawn the same night: after direct placements the zone server closed
+# the connection on the next zone change, twice in a row, leaving the game on its loading
+# screen for good. The server evidently only takes a far move from the hooked step. So the
+# hook teleport is the default again and direct placement is opt-in for experiments.
+PLACE_DIRECTLY = os.environ.get("ENGINE_TELEPORT", "hook") == "place"
+
+
+async def _teleport_object_by_placing(self, object_address, xyz, *args, **kwargs):
+    player = await self.client_object.read_base_address()
+    if not PLACE_DIRECTLY or object_address != player:
+        return await _teleport_object_by_stepping(self, object_address, xyz, *args, **kwargs)
+    await self.body.write_position(xyz)
+    await _wizwalker_utils.timed_send_key(self.window_handle, Keycode.W, TELEPORT_TAP_SECONDS)
+    await asyncio.sleep(0.1)
+    await _wizwalker_utils.timed_send_key(self.window_handle, Keycode.W, TELEPORT_TAP_SECONDS)
+
+
 MovementTeleportHook.bytecode_generator = _teleport_bytecode_without_restore
-Client._teleport_object = _teleport_object_by_stepping
+Client._teleport_object = _teleport_object_by_placing
 
 
 # The height to fall back on is better taken from the zone's own navigation points than
@@ -689,3 +733,183 @@ def _send_message_with_timeout(window, message, wparam, lparam):
 
 
 _user32.SendMessageW = _send_message_with_timeout
+
+
+# --- 10. flight recorder ---------------------------------------------------------------
+#
+# The client freezes or dies some seconds after something the engine did, and the engine's
+# ordinary log does not say what that was. Every action that touches the client (keys,
+# clicks, teleports, code writes, lifts) is kept in a short ring and appended to a file,
+# so the last actions before a loss can be compared across losses.
+import collections as _collections
+
+_TRAIL = _collections.deque(maxlen=60)
+_trail_file = {"handle": None}
+
+
+def set_trail_file(path):
+    with contextlib.suppress(OSError):
+        _trail_file["handle"] = open(path, "a", encoding="utf-8")
+
+
+def trail(kind, **data):
+    stamp = time.time()
+    line = time.strftime("%H:%M:%S", time.gmtime(stamp)) + f".{int(stamp * 1000) % 1000:03d} {kind} " + \
+        " ".join(f"{k}={v}" for k, v in data.items())
+    _TRAIL.append(line)
+    handle = _trail_file["handle"]
+    if handle:
+        with contextlib.suppress(Exception):
+            handle.write(line + "\n")
+            handle.flush()
+
+
+def last_actions(count=25):
+    return list(_TRAIL)[-count:]
+
+
+def _short(xyz):
+    return f"({xyz.x:.0f},{xyz.y:.0f},{xyz.z:.0f})"
+
+
+after_teleport_pause = 0.0  # set by the engine while a zone search runs
+walk_last_stretch = False  # set by the engine while the navigator travels between zones
+LAST_STRETCH = 450.0
+
+ZONE_CHANGE_GAP_SECONDS = 20.0
+_ZONE_CHANGE_KEYS = ("HOME", "END", "PAGE_UP")
+_zone_clock = {"zone": None, "since": 0.0}
+
+
+def seconds_in_zone():
+    return time.time() - _zone_clock["since"]
+
+
+before_key = None  # the engine may set an async callback(client, key_name) that runs before every key
+
+_plain_send_key = Client.send_key
+
+
+async def _send_key_recorded(self, key, seconds: float = 0):
+    # No keys into a loading screen. wizsprinter's navigator pressed its go-home key every
+    # 0.65 s straight through one, and that zone change never completed (2026-11-24).
+    with contextlib.suppress(Exception):
+        waited = time.time()
+        while await self.is_loading() and time.time() - waited < 60:
+            await asyncio.sleep(0.25)
+    # ...and no second zone change on the heels of the first. Going home 8 s after walking
+    # out of the dorm got "Unable to find your zone on server (connect too long?)" and a
+    # loading screen that never ended (2026-11-24); the earlier loading hangs fit the same.
+    name = getattr(key, "name", str(key))
+    with contextlib.suppress(Exception):
+        zone = await self.zone_name()
+        if zone != _zone_clock["zone"]:
+            _zone_clock.update(zone=zone, since=time.time())
+        if name in _ZONE_CHANGE_KEYS:
+            wait = _zone_clock["since"] + ZONE_CHANGE_GAP_SECONDS - time.time()
+            if wait > 0:
+                trail("zone_change_held", key=name, seconds=round(wait, 1))
+                await asyncio.sleep(wait)
+    if before_key is not None:
+        with contextlib.suppress(Exception):
+            await before_key(self, name)
+    trail("key", key=name, seconds=seconds)
+    return await _plain_send_key(self, key, seconds)
+
+
+Client.send_key = _send_key_recorded
+
+_hop_teleport = Client.teleport
+
+
+async def _teleport_recorded(self, xyz, *args, **kwargs):
+    with contextlib.suppress(Exception):
+        here = await self.body.position()
+        trail("teleport", zone=await self.zone_name(), start=_short(here), to=_short(xyz), distance=round(here.distance(xyz)))
+    if walk_last_stretch:
+        # The navigator teleports straight onto zone doors. Landing on the door's trigger
+        # mid-teleport lost the client three times at the same door (Ravenwood's exit,
+        # 2026-11-24). Land short of it and walk in, as a player does.
+        result = None
+        with contextlib.suppress(Exception):
+            here = await self.body.position()
+            span = here.distance(xyz)
+            if span > LAST_STRETCH + 200:
+                part = (span - LAST_STRETCH) / span
+                short = XYZ(here.x + (xyz.x - here.x) * part, here.y + (xyz.y - here.y) * part, xyz.z)
+                result = await _hop_teleport(self, short, *args, **kwargs)
+                await asyncio.sleep(1.0)
+            trail("walk_in", to=_short(xyz))
+            await self.goto(xyz.x, xyz.y)
+    else:
+        result = await _hop_teleport(self, xyz, *args, **kwargs)
+    with contextlib.suppress(Exception):
+        trail("teleport_done", at=_short(await self.body.position()))
+    if after_teleport_pause:
+        await asyncio.sleep(after_teleport_pause)
+    return result
+
+
+Client.teleport = _teleport_recorded
+
+from wizwalker.mouse_handler import MouseHandler as _MouseHandler
+
+_plain_click = _MouseHandler.click
+
+
+async def _click_recorded(self, x, y, *args, **kwargs):
+    trail("click", x=x, y=y)
+    return await _plain_click(self, x, y, *args, **kwargs)
+
+
+_MouseHandler.click = _click_recorded
+
+_plain_inside = _write_from_inside
+
+
+def _write_from_inside_recorded(reader, address, value):
+    ok = _plain_inside(reader, address, value)
+    trail("code_write", address=hex(address), size=len(value), ok=ok)
+    return ok
+
+
+_write_from_inside = _write_from_inside_recorded
+
+_plain_rescue = rescue_if_underground
+
+
+async def rescue_if_underground(client, depth: float = 300.0):
+    lifted = await _plain_rescue(client, depth)
+    if lifted is not None:
+        trail("lifted", to=_short(lifted))
+    return lifted
+
+
+# --- 11. short window texts ---------------------------------------------------------------
+#
+# The client keeps strings of up to seven characters inside the string object itself and
+# longer ones behind a pointer. wizwalker's Window.maybe_text always follows the pointer,
+# so "Yes", "No", "OK" and "Train" came back empty or as stray symbols: quest menus with
+# short labels were skipped and declining buttons were never recognised (found by the
+# spell training work, 2026-11-24). Capacity sits at +24; below 8 the text is inline.
+from wizwalker.memory.memory_objects.window import Window as _Window
+
+_pointer_maybe_text = _Window.maybe_text
+
+
+async def _maybe_text_with_inline(self, *, check_type: bool = False) -> str:
+    try:
+        offset = 712 if await self.maybe_read_type_name() in ("ControlText", "ControlList") else 736
+        base = await self.read_base_address() + offset
+        length = await self.read_typed(base + 16, Primitive.int32)
+        capacity = await self.read_typed(base + 24, Primitive.int32)
+        if length == 0:
+            return ""
+        if 0 < length <= 7 and 0 <= capacity < 8:  # inline holds at most 7; anything else is not this layout
+            return (await self.read_bytes(base, length * 2)).decode("utf-16-le", errors="replace")
+    except Exception:
+        pass
+    return await _pointer_maybe_text(self, check_type=check_type)
+
+
+_Window.maybe_text = _maybe_text_with_inline
