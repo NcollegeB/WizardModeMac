@@ -196,39 +196,27 @@ struct ActivityLogView: View {
 
     private var log: some View {
         let rows = model.visible
-        return ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(rows) { entry in
-                        ActivityRow(entry: entry).id(entry.id)
-                    }
-                }
-                .padding(.vertical, 10)
-                .background(ScrollFollowWatcher(follow: $model.follow))
-            }
-            .defaultScrollAnchor(.bottom)
-            .overlay {
-                if rows.isEmpty { emptyState }
-            }
-            .overlay(alignment: .bottom) {
-                if !model.follow && !rows.isEmpty {
-                    Button { model.follow = true } label: { Label("Latest", systemImage: "arrow.down") }
-                        .buttonStyle(SmallGemButtonStyle(school: .storm))
-                        .padding(.bottom, 12)
-                        .transition(.opacity)
+        return ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(rows) { entry in
+                    ActivityRow(entry: entry).id(entry.id)
                 }
             }
-            .onChange(of: model.revision) { scrollToEnd(proxy, rows: model.visible, animated: true) }
-            .onChange(of: model.filter) { scrollToEnd(proxy, rows: model.visible, animated: false, force: true) }
-            .onChange(of: model.follow) { if model.follow { scrollToEnd(proxy, rows: model.visible, animated: true) } }
-            .onAppear { scrollToEnd(proxy, rows: rows, animated: false, force: true) }
+            .padding(.vertical, 10)
+            .background(LogScrollPin(follow: $model.follow))
         }
-    }
-
-    private func scrollToEnd(_ proxy: ScrollViewProxy, rows: [ActivityEntry], animated: Bool, force: Bool = false) {
-        guard model.follow || force, let last = rows.last?.id else { return }
-        if animated { withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(last, anchor: .bottom) } }
-        else { proxy.scrollTo(last, anchor: .bottom) }
+        .defaultScrollAnchor(.bottom)
+        .overlay {
+            if rows.isEmpty { emptyState }
+        }
+        .overlay(alignment: .bottom) {
+            if !model.follow && !rows.isEmpty {
+                Button { model.follow = true } label: { Label("Latest", systemImage: "arrow.down") }
+                    .buttonStyle(SmallGemButtonStyle(school: .storm))
+                    .padding(.bottom, 12)
+                    .transition(.opacity)
+            }
+        }
     }
 
     private var emptyState: some View {
@@ -389,46 +377,98 @@ struct ActivityRow: View {
     }
 }
 
-/// Turns auto-scroll off when the person scrolls up to read, and back on when they scroll to the
-/// bottom. It listens to the scroll view's own live-scroll notifications, which only a person's
-/// scrolling sends, so the log's own scrolling does not count.
-struct ScrollFollowWatcher: NSViewRepresentable {
+/// Keeps the log pinned to its newest line while auto-scroll is on, and works the switch for the
+/// person: scrolling up to read turns auto-scroll off, scrolling back to the bottom turns it on.
+/// It works on the scroll view under SwiftUI, because the lazy list only learns the real height
+/// of its rows once it draws them, and a SwiftUI scroll-to then stops short of the end.
+struct LogScrollPin: NSViewRepresentable {
     @Binding var follow: Bool
 
-    func makeNSView(context: Context) -> WatcherView {
-        let view = WatcherView()
-        view.onUserScroll = { atBottom in if follow != atBottom { follow = atBottom } }
+    func makeNSView(context: Context) -> PinView {
+        let view = PinView()
+        update(view)
         return view
     }
 
-    func updateNSView(_ view: WatcherView, context: Context) {
+    func updateNSView(_ view: PinView, context: Context) { update(view) }
+
+    private func update(_ view: PinView) {
         view.onUserScroll = { atBottom in if follow != atBottom { follow = atBottom } }
+        let turnedOn = follow && !view.follow
+        view.follow = follow
+        if turnedOn { view.pinSoon() }
     }
 
-    final class WatcherView: NSView {
+    final class PinView: NSView {
+        var follow = true
         var onUserScroll: ((Bool) -> Void)?
         private var observers: [NSObjectProtocol] = []
+        private var wheelMonitor: Any?
+        private var pinQueued = false
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            observers.forEach(NotificationCenter.default.removeObserver)
-            observers = []
-            guard window != nil, let scrollView = enclosingScrollView else { return }
+            stopWatching()
+            guard window != nil, let scrollView = enclosingScrollView, let document = scrollView.documentView else { return }
+            document.postsFrameChangedNotifications = true
+            observers.append(NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: document, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { if self?.follow == true { self?.pinSoon() } }
+            })
+            // Dragging the scroller.
             for name in [NSScrollView.didLiveScrollNotification, NSScrollView.didEndLiveScrollNotification] {
                 observers.append(NotificationCenter.default.addObserver(forName: name, object: scrollView, queue: .main) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.report(scrollView) }
+                    MainActor.assumeIsolated { self?.reportPosition() }
                 })
+            }
+            // A wheel or trackpad over the log, read after the scroll view has moved.
+            wheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self, weak scrollView] event in
+                if let self, let scrollView, event.window === self.window,
+                   scrollView.bounds.contains(scrollView.convert(event.locationInWindow, from: nil)), event.scrollingDeltaY != 0 {
+                    DispatchQueue.main.async { self.reportPosition() }
+                }
+                return event
+            }
+            pinSoon()
+        }
+
+        private func stopWatching() {
+            observers.forEach(NotificationCenter.default.removeObserver)
+            observers = []
+            if let wheelMonitor { NSEvent.removeMonitor(wheelMonitor) }
+            wheelMonitor = nil
+        }
+
+        private var isAtBottom: Bool {
+            guard let scrollView = enclosingScrollView, let document = scrollView.documentView else { return true }
+            let visible = scrollView.contentView.documentVisibleRect
+            return document.isFlipped ? visible.maxY >= document.frame.height - 30 : visible.minY <= 30
+        }
+
+        private func reportPosition() { onUserScroll?(isAtBottom) }
+
+        /// Once per run of the main loop, however many rows arrived.
+        func pinSoon() {
+            guard !pinQueued else { return }
+            pinQueued = true
+            DispatchQueue.main.async { [weak self] in
+                self?.pinQueued = false
+                self?.pin()
             }
         }
 
-        private func report(_ scrollView: NSScrollView) {
-            guard let document = scrollView.documentView else { return }
-            let visible = scrollView.contentView.documentVisibleRect
-            let atBottom = document.isFlipped ? visible.maxY >= document.bounds.maxY - 30 : visible.minY <= document.bounds.minY + 30
-            onUserScroll?(atBottom)
+        private func pin() {
+            guard follow, let scrollView = enclosingScrollView, let document = scrollView.documentView else { return }
+            let clip = scrollView.contentView
+            let bottom = document.isFlipped ? max(0, document.frame.height - clip.bounds.height + scrollView.contentInsets.bottom) : 0
+            guard abs(clip.bounds.origin.y - bottom) > 0.5 else { return }
+            clip.scroll(to: NSPoint(x: clip.bounds.origin.x, y: bottom))
+            scrollView.reflectScrolledClipView(clip)
         }
 
-        deinit { observers.forEach(NotificationCenter.default.removeObserver) }
+        deinit {
+            observers.forEach(NotificationCenter.default.removeObserver)
+            if let wheelMonitor { NSEvent.removeMonitor(wheelMonitor) }
+        }
     }
 }
 

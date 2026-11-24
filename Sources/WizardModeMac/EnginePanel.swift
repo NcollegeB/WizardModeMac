@@ -240,7 +240,7 @@ struct EnginePanel: View {
         Card {
             VStack(alignment: .leading, spacing: 3) {
                 Label(session.status?.displayZone ?? "Not attached", systemImage: "mappin.and.ellipse")
-                    .font(Theme.title(15)).foregroundStyle(Theme.ink)
+                    .font(Theme.body(14.5, .bold)).foregroundStyle(Theme.ink)
                 if let objective = session.status?.displayObjective {
                     Label(objective, systemImage: "scroll.fill")
                         .font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.School.myth.deep)
@@ -254,7 +254,6 @@ struct EnginePanel: View {
                 HStack(spacing: 6) {
                     if let level = session.status?.level { Chip(text: "Level \(level)", systemImage: "star.fill", school: .myth) }
                     if let mana = session.status?.mana { Chip(text: "Mana \(mana)", systemImage: "drop.fill", school: .ice) }
-                    if session.status?.battle == true { Chip(text: "In a duel", systemImage: "flame.fill", school: .fire) }
                 }
             }
             if !session.message.isEmpty {
