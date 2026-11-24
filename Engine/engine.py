@@ -335,6 +335,52 @@ SEARCH_JUMP_PAUSE = 2.0
 SEARCH_ON_FOOT = os.environ.get("ENGINE_SEARCH_ON_FOOT", "1") == "1"  # runs of teleports are what kills the client
 
 
+COLLECTIBLES_FILE = os.path.join(os.path.dirname(os.path.abspath(args.events)), "collectibles.json")
+
+
+def known_collectibles():
+    try:
+        with open(COLLECTIBLES_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def remember_collectible(zone, wanted, where):
+    known = known_collectibles()
+    spots = known.setdefault(f"{zone}|{wanted}", [])
+    if all(abs(x - where.x) + abs(y - where.y) > 200 for x, y, _ in spots):
+        spots.append([round(where.x, 1), round(where.y, 1), round(where.z, 1)])
+        with contextlib.suppress(OSError):
+            with open(COLLECTIBLES_FILE, "w", encoding="utf-8") as f:
+                json.dump(known, f)
+
+
+async def visit_known_collectibles(quester, client, walker):
+    """Go straight to places where this quest's item has been seen before.
+
+    A search from the zone entrance kept ending in the first duel circle, far from the
+    items (2026-11-24: cogs 18,000 units up the street, four trips, none got there).
+    """
+    wanted = (await quester.get_collect_quest_object_name() or "").strip().lower()
+    spots = known_collectibles().get(f"{await client.zone_name()}|{wanted}", [])
+    here = await client.body.position()
+    for x, y, z in sorted(spots, key=lambda p: (p[0] - here.x) ** 2 + (p[1] - here.y) ** 2):
+        if walker.tried.get((round(x / 100), round(y / 100)), 0) > 3:
+            continue
+        waited = time.time()
+        while not await is_free(client) and time.time() - waited < 300:
+            await asyncio.sleep(0.5)
+        emit("visiting_known_collectible", wanted=wanted, at=[x, y, z])
+        mac_adapter.walk_last_stretch = True
+        try:
+            await type(client).teleport(client, XYZ(x, y, z))
+        finally:
+            mac_adapter.walk_last_stretch = False
+        await asyncio.sleep(3)
+        await collect_by_name(quester, client, walker)
+
+
 class CollectibleTaken(Exception):
     """Ends a zone search early: the item was found by name and picked up."""
 
@@ -365,12 +411,62 @@ async def collect_by_name(quester, client, walker):
         if wanted in text.replace("_", " ").replace("-", " ") or wanted in text:
             where = await entity.location()
             emit("collectible_found", wanted=wanted, names=names, at=str(where))
+            remember_collectible(await client.zone_name(), wanted, where)
+            spot = (round(where.x / 100), round(where.y / 100))
+            walker.tried[spot] = walker.tried.get(spot, 0) + 1
+            if walker.tried[spot] > 3:
+                continue
+            # Deimos's collect_entity refuses when a mob is anywhere near ("not safe") and
+            # these cogs lie beside duel circles, so it never tried. Walk up and press X; a
+            # duel on the way is fought by the combat loop and the walk resumes.
+            before = await read_objective(client)
             walker.collecting = True
+            taken = False
             try:
-                taken = await quester.collect_entity(entity)
+                from src.paths import npc_range_path
+                for attempt in range(3):
+                    waited = time.time()
+                    while not await is_free(client) and time.time() - waited < 300:
+                        await asyncio.sleep(0.5)
+                    here = await client.body.position()
+                    if here.distance(where) > 250:
+                        # One jump straight to it. Walking there proved unreliable (ledges,
+                        # long graph edges); a single jump is the small risk worth taking.
+                        await asyncio.sleep(3)  # not straight out of a duel: that jump was pulled back
+                        mac_adapter.walk_last_stretch = True  # land short of it and walk up, as at zone doors
+                        try:
+                            await type(client).teleport(client, where)
+                        finally:
+                            mac_adapter.walk_last_stretch = False
+                        await asyncio.sleep(4)
+                        back = await client.body.position()
+                        if back.distance(where) > 600 and await is_free(client):
+                            # Landed, then pulled back to where he was: the server does not
+                            # have him where the client shows him (seen with him in the void
+                            # under Triton Avenue). Nothing works from such a spot; start
+                            # over from the dorm, which puts him somewhere real.
+                            emit("teleport_snapped_back", target=str(where), now=str(back))
+                            state.setdefault("travel_tried", {}).clear()
+                            await go_to_dorm(client, await client.stats.current_hitpoints())
+                            raise CollectibleTaken()
+                    for _ in range(20):
+                        if await is_visible_by_path(client, npc_range_path):
+                            break
+                        await asyncio.sleep(0.1)
+                    if await is_visible_by_path(client, npc_range_path):
+                        for _ in range(5):
+                            await client.send_key(Keycode.X, 0.1)
+                    await asyncio.sleep(2)
+                    waited = time.time()
+                    while not await is_free(client) and time.time() - waited < 300:
+                        await asyncio.sleep(0.5)
+                    now = await read_objective(client)
+                    if now and before and now != before:
+                        taken = True
+                        break
             finally:
                 walker.collecting = False
-            emit("collectible_tried", taken=bool(taken), objective=await read_objective(client))
+            emit("collectible_tried", taken=taken, objective=(await read_objective(client) or "")[:60])
             if taken:
                 raise CollectibleTaken()
 
@@ -387,7 +483,7 @@ class NavWalker:
                 self.links[b].add(a)
         self.legs, self.skipped, self.started, self.zone = 0, 0, time.time(), None
         self.blocked, self.last_jump, self.jumps = 0, 0.0, 0
-        self.on_arrival, self.collecting = None, False
+        self.on_arrival, self.collecting, self.tried = None, False, {}
 
     @classmethod
     async def for_zone(cls, client):
@@ -426,6 +522,14 @@ class NavWalker:
         waited = time.time()
         while not await is_free(self.client) and time.time() - waited < 300:
             await asyncio.sleep(0.5)  # a duel or a dialogue on the way: the other loops handle it
+        # The health guard runs between quest steps, and a search is one long step. Leave
+        # the search when health is low so the guard can act (2026-11-24: 65 of 675 after
+        # a duel, then walked straight into the next one).
+        if flags["healthGuard"]:
+            maximum = await self.client.stats.max_hitpoints()
+            if maximum > 0 and await self.client.stats.current_hitpoints() / maximum < RECOVER_BELOW:
+                emit("search_left_for_health", health=await self.client.stats.current_hitpoints())
+                raise CollectibleTaken()
         here = await self.client.body.position()
         if ((here.x - x) ** 2 + (here.y - y) ** 2) ** 0.5 < 60:
             return
@@ -517,12 +621,14 @@ async def travel_to_quest_zone(client, objective):
     emit("travel_to_quest_zone", place=place, start=await client.zone_name())
     from wizwalker.extensions.wizsprinter.wiz_navigator import toZoneDisplayName
     result = None
+    mac_adapter.walk_last_stretch = True
     try:
         result = await asyncio.wait_for(toZoneDisplayName([client], "WC " + place), 180)
     except (asyncio.TimeoutError, KeyboardInterrupt, Exception) as exc:
         if asyncio.current_task().cancelling():
             raise asyncio.CancelledError() from None
         result = type(exc).__name__
+    mac_adapter.walk_last_stretch = False
     emit("travel_to_quest_zone_done", place=place, result=result, zone=await client.zone_name())
 
 
@@ -563,6 +669,8 @@ async def guarded_auto_collect_rewrite(self, client):
     walker.on_arrival = lambda: collect_by_name(self, client, walker)
     client.teleport = walker.walk_to
     try:
+        await collect_by_name(self, client, walker)  # it may already be in sight
+        await visit_known_collectibles(self, client, walker)
         return await _auto_collect_rewrite(self, client)
     except CollectibleTaken:
         return

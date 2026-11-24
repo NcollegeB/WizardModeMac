@@ -377,7 +377,10 @@ async def _zone_vertices(client):
     return zone, _nav_vertices[zone]
 
 
-ZONE_SETTLE_SECONDS = 3.0
+# 20 s, not 3: a teleport often lands on a zone door (the navigator's do by design), and a
+# zone change within seconds of the previous one is refused by the server; the client then
+# hangs or dies (2026-11-24 05:32Z: door of Ravenwood 8 s after arriving).
+ZONE_SETTLE_SECONDS = 20.0
 REFUSED_HOLD_SECONDS = 8.0
 TELEPORT_GAP_SECONDS = 0.5
 _settle = {"zone": None, "since": 0.0, "last": 0.0}
@@ -770,6 +773,8 @@ def _short(xyz):
 
 
 after_teleport_pause = 0.0  # set by the engine while a zone search runs
+walk_last_stretch = False  # set by the engine while the navigator travels between zones
+LAST_STRETCH = 450.0
 
 ZONE_CHANGE_GAP_SECONDS = 20.0
 _ZONE_CHANGE_KEYS = ("HOME", "END", "PAGE_UP")
@@ -816,7 +821,23 @@ async def _teleport_recorded(self, xyz, *args, **kwargs):
     with contextlib.suppress(Exception):
         here = await self.body.position()
         trail("teleport", zone=await self.zone_name(), start=_short(here), to=_short(xyz), distance=round(here.distance(xyz)))
-    result = await _hop_teleport(self, xyz, *args, **kwargs)
+    if walk_last_stretch:
+        # The navigator teleports straight onto zone doors. Landing on the door's trigger
+        # mid-teleport lost the client three times at the same door (Ravenwood's exit,
+        # 2026-11-24). Land short of it and walk in, as a player does.
+        result = None
+        with contextlib.suppress(Exception):
+            here = await self.body.position()
+            span = here.distance(xyz)
+            if span > LAST_STRETCH + 200:
+                part = (span - LAST_STRETCH) / span
+                short = XYZ(here.x + (xyz.x - here.x) * part, here.y + (xyz.y - here.y) * part, xyz.z)
+                result = await _hop_teleport(self, short, *args, **kwargs)
+                await asyncio.sleep(1.0)
+            trail("walk_in", to=_short(xyz))
+            await self.goto(xyz.x, xyz.y)
+    else:
+        result = await _hop_teleport(self, xyz, *args, **kwargs)
     with contextlib.suppress(Exception):
         trail("teleport_done", at=_short(await self.body.position()))
     if after_teleport_pause:
