@@ -556,12 +556,14 @@ async def travel_to_quest_zone(client, objective):
     emit("travel_to_quest_zone", place=place, start=await client.zone_name())
     from wizwalker.extensions.wizsprinter.wiz_navigator import toZoneDisplayName
     result = None
+    mac_adapter.walk_last_stretch = True
     try:
         result = await asyncio.wait_for(toZoneDisplayName([client], "WC " + place), 180)
     except (asyncio.TimeoutError, KeyboardInterrupt, Exception) as exc:
         if asyncio.current_task().cancelling():
             raise asyncio.CancelledError() from None
         result = type(exc).__name__
+    mac_adapter.walk_last_stretch = False
     emit("travel_to_quest_zone_done", place=place, result=result, zone=await client.zone_name())
 
 
