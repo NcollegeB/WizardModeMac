@@ -234,13 +234,26 @@ struct ActivityLogView: View {
     private var footer: some View {
         HStack(spacing: 10) {
             Toggle(isOn: $model.follow) {
-                Text("Auto-scroll").font(Theme.body(12, .semibold)).foregroundStyle(Theme.starlight)
+                Text("Auto-scroll").font(Theme.body(12, .semibold)).foregroundStyle(Theme.starlight).fixedSize()
             }
             .fixedSize()
             .help("Keep the newest line in view. Scrolling up to read turns it off; scrolling to the bottom turns it back on.")
             Text("\(model.visible.count) of \(model.entries.count) lines")
                 .font(Theme.body(11.5, .medium).monospacedDigit()).foregroundStyle(Theme.starlight.opacity(0.6))
-            Spacer()
+                .lineLimit(1).truncationMode(.tail)
+                .layoutPriority(-1)
+            Spacer(minLength: 6)
+            // Names on the buttons when there is room, icons alone in a narrow window.
+            ViewThatFits(in: .horizontal) {
+                footerButtons(named: true)
+                footerButtons(named: false)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func footerButtons(named: Bool) -> some View {
+        let buttons = HStack(spacing: 8) {
             Button { model.copyVisible() } label: { Label("Copy", systemImage: "doc.on.doc") }
                 .help("Copy the lines shown")
             Button { model.clear() } label: { Label("Clear", systemImage: "eraser") }
@@ -249,6 +262,9 @@ struct ActivityLogView: View {
                 .help("Show actions.log and events.jsonl in Finder")
         }
         .buttonStyle(OutlineButtonStyle())
+        .lineLimit(1)
+        .fixedSize()
+        if named { buttons.labelStyle(.titleAndIcon) } else { buttons.labelStyle(.iconOnly) }
     }
 }
 
