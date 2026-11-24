@@ -372,7 +372,12 @@ async def collect_by_name(quester, client, walker):
                     if here.distance(where) > 250:
                         # One jump straight to it. Walking there proved unreliable (ledges,
                         # long graph edges); a single jump is the small risk worth taking.
-                        await type(client).teleport(client, where)
+                        await asyncio.sleep(3)  # not straight out of a duel: that jump was pulled back
+                        mac_adapter.walk_last_stretch = True  # land short of it and walk up, as at zone doors
+                        try:
+                            await type(client).teleport(client, where)
+                        finally:
+                            mac_adapter.walk_last_stretch = False
                         await asyncio.sleep(4)
                         back = await client.body.position()
                         if back.distance(where) > 600 and await is_free(client):
