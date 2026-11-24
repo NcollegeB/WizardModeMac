@@ -104,6 +104,8 @@ Events: `gear_plan`, `auto_equip_would` (dry run), `auto_equip_start`, `gear_row
 
 Every swap was confirmed in memory and judged "better" from the totals, with the measured gain equal to the expected one (46, 30, 20, 10 points). The engine then reported "Best gear is already on", stopped on its stop file and detached cleanly; the game's log had no fault. The totals read before the run (accuracy 5%, Death flat damage 2, resist 0.3%) match what he wore, which also confirms that the game shows one more than the files store and that resist on these items is a percentage.
 
+**2026-11-24 20:46Z, a second pass** with this branch brought up to date with the base (spell training, deck update and the new window merged in) and item cards at their tiny weight: the Choker of Ferocity (a Troll card, no stats) went into the empty amulet slot with one press, the totals check read "same" as expected for an item with no stats, the next look reported "Best gear is already on", and the engine detached cleanly.
+
 ## Not done
 
 - Buying gear. The feature only uses what the wizard already owns.
