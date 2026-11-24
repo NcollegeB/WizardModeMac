@@ -910,7 +910,7 @@ TEAM_UP_WAIT = 300
 TEAM_UP_ARMED_FOR = 45 * 60
 TEAM_UP_JOIN_FIGHT_FOR = 180
 team_up = {"armed": None, "waiting": False, "status": None, "instance": None, "task": None,
-           "joining": False, "largest_team": None}
+           "joining": False, "largest_team": None, "sigil": None}
 if args.team_up_lost_to:
     # A loss under an engine that came before this one (the main run hands the game over
     # right after losing to a boss). Arms Team Up exactly as note_duel_outcome would have.
@@ -995,6 +995,11 @@ async def note_duel_outcome(client, before):
     team_up["armed"] = {"objective": before["objective"], "at": time.time(), "zone": zone}
     emit("duel_lost", objective=before["objective"], zone_before=before["zone"], zone_after=zone,
          health=health, team_up_armed=flags["teamUpAfterLoss"])
+
+
+def trail_team_up(kind, **data):
+    with contextlib.suppress(Exception):
+        mac_adapter.trail("team_up_" + kind, **data)
 
 
 def team_up_armed_for(objective):
@@ -1145,15 +1150,101 @@ async def team_up_wait(client, zone, original_send_key):
         await asyncio.sleep(1)
         if await client.zone_name() == zone and await is_free(client):
             await original_send_key(Keycode.X, 0.1)  # the solo entry Deimos is still waiting for
+            await asyncio.sleep(3)
+            sigil = team_up.get("sigil")
+            if sigil and await is_free(client) and not await client.is_loading():
+                await client.goto(sigil.x, sigil.y)  # a walk-in sigil: X does nothing, stepping on it does
     finally:
         team_up.update(waiting=False, status=None, task=None)
 
 
+SIGIL_NEAR = 450        # a teleport ending this close to a sigil is a teleport onto it
+SIGIL_STOP_SHORT = 380  # where he lands instead, then walks in
+SIGIL_STEP = 60
+SIGIL_LAST_STEP = 40    # closer than this he is on the sigil: whatever it does, it does
+
+
+async def sigils_near(client, xyz, radius=SIGIL_NEAR):
+    """Sigil objects within radius of xyz, nearest first (probe_tp.py finds them by name)."""
+    found = []
+    for entity in await client.get_base_entity_list():
+        with contextlib.suppress(Exception):
+            name = await (await entity.object_template()).object_name()
+            if "sigil" not in name.lower():
+                continue
+            where = await entity.location()
+            distance = where.distance(xyz)
+            if distance <= radius:
+                found.append((distance, name, where))
+    return [(name, where) for _, name, where in sorted(found, key=lambda f: f[0])]
+
+
+async def approach_sigil_for_team_up(client, original_teleport, original_send_key, sigil_name, sigil):
+    """Land short of a boss sigil and walk up to it, pressing Team Up as soon as it shows.
+
+    Live test 2026-11-24: questing teleported Wizard straight onto Foulgaze's sigil inside an
+    Olde Town interior. Walk-in sigils start the duel on contact, so X was never pressed and
+    Team Up never had a chance; he lost alone again. Returns True once queued.
+    """
+    here = await client.body.position()
+    gap = here.distance(sigil)
+    if gap > SIGIL_STOP_SHORT:
+        scale = SIGIL_STOP_SHORT / gap  # the point on the line from the sigil back towards him
+        landing = XYZ(sigil.x + (here.x - sigil.x) * scale, sigil.y + (here.y - sigil.y) * scale, sigil.z)
+        await original_teleport(landing)
+        await asyncio.sleep(1)
+    emit("team_up_sigil_approach", sigil=sigil_name, start=round((await client.body.position()).distance(sigil)))
+    for _ in range(20):
+        if await client.in_battle() or await client.is_loading():
+            emit("team_up_sigil_no_button", sigil=sigil_name, reason="duel or loading started")
+            team_up["armed"] = None
+            return False
+        if await is_visible_by_path(client, TEAM_UP_BUTTON):
+            emit("team_up_sigil_button", sigil=sigil_name,
+                 distance=round((await client.body.position()).distance(sigil)))
+            return await start_team_up(client, original_send_key)
+        gap = (await client.body.position()).distance(sigil)
+        if gap < SIGIL_LAST_STEP:
+            break
+        step = min(SIGIL_STEP, gap - SIGIL_LAST_STEP + 5) / gap
+        here = await client.body.position()
+        await client.goto(here.x + (sigil.x - here.x) * step, here.y + (sigil.y - here.y) * step)
+        await asyncio.sleep(0.4)
+    emit("team_up_sigil_no_button", sigil=sigil_name, reason="walked up and no Team Up button showed")
+    team_up["armed"] = None  # this sigil has no Team Up: go in alone rather than walk up again
+    return False
+
+
 def install_team_up(client):
-    """Questing presses X at a sigil; when a Team Up is due, the Team Up button is used instead."""
+    """Use Team Up instead of entering a boss sigil alone, after a loss there.
+
+    Questing either presses X at a sigil (Bastilla Gravewynd) or teleports straight onto a
+    walk-in sigil (Foulgaze). Both are intercepted while Team Up is armed for the objective.
+    """
     if getattr(client, "_team_up_installed", False):
         return
     original = client.send_key
+    original_teleport = client.teleport
+
+    async def teleport(xyz, *a, **kw):
+        if team_up["waiting"] and not team_up.get("joining"):
+            trail_team_up("teleport_held", reason="waiting in the Team Up queue")
+            return None  # leaving the sigil would lose the queue
+        if (flags["teamUpAfterLoss"] and flags["questing"] and not team_up["joining"]
+                and team_up["armed"] and not await client.in_battle()):
+            with contextlib.suppress(Exception):
+                if team_up_armed_for(await read_objective(client)):
+                    near = await sigils_near(client, xyz)
+                    if near:
+                        name, where = near[0]
+                        team_up["sigil"] = where
+                        if await approach_sigil_for_team_up(client, original_teleport, original, name, where):
+                            return None
+                        if await client.in_battle() or await client.is_loading():
+                            return None
+        return await original_teleport(xyz, *a, **kw)
+
+    client.teleport = teleport
 
     async def send_key(*a, **kw):
         key = kw.get("key", a[0] if a else None)
