@@ -49,25 +49,29 @@ struct DeckSection: View {
     let engineRunning: Bool
 
     var body: some View {
-        DisclosureGroup("Deck") {
-            VStack(alignment: .leading, spacing: 8) {
-                Toggle("Update deck automatically", isOn: $session.settings.auto)
-                Toggle("Dry run: only log the deck it would build", isOn: $session.settings.dryRun)
-                TextField("Keep these cards (comma separated)", text: $session.keepField)
-                    .onSubmit { session.commitKeep() }
-                HStack(alignment: .firstTextBaseline) {
-                    Text(session.problem.isEmpty ? (session.status?.headline ?? "No deck result yet") : session.problem)
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                    Spacer()
-                    Button("Update deck now") { session.updateNow() }.disabled(!engineRunning)
-                }
-                if let deck = session.status?.deckLine {
-                    Text((session.status?.lastRun?.applied == true ? "Deck: " : "Deck it would build: ") + deck)
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                }
-                Text("Rebuilds the deck when the spellbook changes: your school's strongest attacks, a blade, a trap and a heal. Treasure cards and item cards are left alone. The spellbook opens for a few seconds while it works.")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }.padding(.top, 6)
+        Card(title: "Deck", systemImage: nil) {
+            Toggle(isOn: $session.settings.auto) {
+                OptionLabel(title: "Update the deck", detail: "Rebuilds it when a new spell is learned",
+                            systemImage: "rectangle.stack.fill", school: .balance)
+            }
+            Toggle(isOn: $session.settings.dryRun) {
+                Text("Dry run: only report the deck it would build").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
+            }
+            .padding(.leading, 38)
+            TextField("Keep these cards (comma separated)", text: $session.keepField)
+                .onSubmit { session.commitKeep() }
+            HStack(alignment: .firstTextBaseline) {
+                Label(session.problem.isEmpty ? (session.status?.headline ?? "No deck result yet") : session.problem, systemImage: "sparkles")
+                    .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.inkSoft)
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                Spacer()
+                Button("Update now") { session.updateNow() }.disabled(!engineRunning)
+            }
+            if let deck = session.status?.deckLine {
+                Text((session.status?.lastRun?.applied == true ? "Deck: " : "Deck it would build: ") + deck)
+                    .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.inkSoft)
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
         }
         .task { await session.poll() }
     }

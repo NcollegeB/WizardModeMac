@@ -2,15 +2,28 @@
 
 The engine can rebuild the wizard's deck whenever his spellbook changes. It is **off by default**, and when switched on it starts in **dry run**: it logs the deck it would build and changes nothing.
 
-**Status: partly checked against the game.** The card chooser and the engine logic are covered by offline tests with a stand-in for the game (`python3 -m unittest discover -s Tests/EngineTests`, 60 tests). Three read-only probe runs on the live client on November 23, 2026 showed:
+**Status: the deck build works on the live game; the automatic trigger has not run there yet.**
 
-- Attaching and detaching is clean, and the wizard's level and school (Death, from the school id) read correctly.
-- The trained spell list reads from memory (four spells) and so do the deck's contents (11 cards in four entries), so the watcher's memory layouts are right on this client build.
-- With a friend-request message box on screen (00:51 and 00:54 local time) P did nothing and the interface did not change. The game ignores hotkeys while a box is up.
-- With no box up and the game in the background (01:33), P opened the spellbook at once and it closed again cleanly. The runtime had Option stuck down at the time; it was released first, as the engine's watchdog does.
-- The pinned DeckBuilder then clicked the Deck tab, and two seconds later the page had no window named `SpellList`. The game's own deck tutorial (`Scripts/Tutorials/Deck/TutorialDeck.lua` in Root.wad) still uses the names `SpellList`, `CardsInDeck` and `Cards_All`, opens straight to the deck page, waits for the page to arrive, and blocks clicks on that tab while it is up. So the feature no longer clicks the tab unless the spell list fails to appear by itself.
+On November 24, 2026 (12:04 local time, client build r814545) `Engine/probe_deck.py --apply` rebuilt a level 10 Death wizard's deck in the background in 36 seconds, with the same code the engine uses:
 
-Still untried on the live client: reading the spell list from the deck page (pips, damage, copies) and every click that changes the deck. Run the read-only probe below before the first real use.
+| | Pixie | Death Trap | Dream Shield | Dark Sprite | Ghoul | Banshee | Attacks |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Before | 3 | 3 | 3 | 2 | 3 | 0 | 5 of 14 |
+| After | 2 | 2 | 0 | 3 | 3 | 3 | 9 of 13 |
+
+Every count came out as planned. A separate read-only run afterwards showed the same deck on the deck page and in the deck the game keeps in memory. The game stayed up, the spellbook closed, and Wizard101 was never the front window.
+
+What that run and the read-only runs before it established:
+
+- Attaching and detaching is clean; level and school (from the school id) read correctly.
+- The trained spell list and the deck's contents read from memory, so the watcher's memory layouts are right.
+- With a message box on screen (a friend request) the game ignores P and nothing changes. The rebuild treats that as something in the way and tries again later. The engine's popup loop now declines such requests.
+- P opens the spellbook on its deck page in under a second. The Deck tab is not clicked unless the spell list fails to appear, which is how the game's own deck tutorial (`Scripts/Tutorials/Deck/TutorialDeck.lua` in Root.wad) does it.
+- The deck page of build r814545 differs from the pinned wizwalker: see "Newer client builds" below.
+- Each spell's pips, accuracy, effects and copies read correctly: Dark Sprite 65 to 105, Ghoul steals 160, Banshee 245 to 305, Death Trap +40% Death on one enemy, Pixie heals 400.
+- Taking every copy of a card out, adding cards one click at a time, and reading the result back all work.
+
+Not yet run on the live game: the trigger inside the engine (the memory watcher noticing a new spell and `step` running between quest steps), filling a deck with free slots, a spell list of more than six spells (a second page), and a wizard with a blade. All of these are covered offline by `python3 -m unittest discover -s Tests/EngineTests` (66 tests) against a stand-in for the game.
 
 ## What it builds
 
@@ -53,7 +66,7 @@ A queued rebuild runs between two quest steps, when the wizard is free (no duel,
 1. Releases any modifier key stuck down in the runtime, presses P, and if the spellbook has not appeared after 2.5 seconds clicks the spellbook button instead. If it still is not open (a message box on screen blocks it), the rebuild is postponed. P opens the spellbook on its deck page; the rebuild waits up to five seconds for the spell list to arrive, clicks the Deck tab only if it does not, selects "all schools", and hands the open page to the pinned DeckBuilder.
 2. Reads every known spell with its copies allowed and copies in the deck, and logs the plan as a `deck_plan` event.
 3. Dry run stops here.
-4. Otherwise it changes only cards whose count is wrong. DeckBuilder can only take out every copy of a card, so a card with too many copies comes out completely and the wanted number goes back in. Before every click it checks that the page is still open and no duel or dialogue has started.
+4. Otherwise it changes only cards whose count is wrong. DeckBuilder can only take out every copy of a card, so a card with too many copies comes out completely and the wanted number goes back in. Cards go in one click at a time and each click is checked. Before every click it checks that the page is still open and no duel or dialogue has started.
 5. How many cards a deck holds cannot be read, so the plan is made for the number of cards in the deck now, and then the next most wanted cards are added until one does not arrive. Set a deck size to skip that.
 6. It reopens the page, reads the deck back, compares it with the plan and logs `deck_applied`.
 7. It closes the spellbook. If the spellbook will not close, deck updates pause until "Update deck now" is pressed.
@@ -75,20 +88,33 @@ WizardModeMac --deck-status
 
 Files in `~/Library/Application Support/WizardModeMac/run`: `deck.json` (settings, written by the app), `deck-status.json` (state and last result, written by the engine), `deck-state.json` (what the deck was last built for). Events in `events.jsonl`: `deck_settings`, `deck_update_start`, `deck_plan`, `deck_applied`, `deck_update_postponed`, `deck_update_failed`, `deck_page_stuck`, `deck_watch_unreliable`.
 
-## First live check
+## Checking it by hand
 
 With no engine attached and the wizard standing somewhere safe:
 
 ```sh
 Tools/DeimosRuntime/run-engine.sh Engine/probe_deck.py
 Tools/DeimosRuntime/run-engine.sh Engine/probe_deck.py --apply
+Tools/DeimosRuntime/run-engine.sh Engine/probe_deck.py --explore
 ```
 
-The second form then builds the planned deck once with the feature's own code and prints what changed. It only does so if the school is known, the cards counted on the deck page equal the deck in memory, and at least one attack was recognised.
+The first form opens the deck page with the same code a rebuild uses, prints every spell as the chooser sees it (school, pips, damage, effects, role, copies) and the deck it would build, and closes the page. It changes nothing. It refuses to attach while an engine is attached or if the game's own log ends in a crash report.
 
-It opens the deck page with the same code a rebuild uses, prints the spellbook's window tree, every spell as the chooser sees it (school, pips, damage, role, copies) and the deck it would build, and closes the page. It changes nothing. It refuses to attach if the game's own log ends in a crash report. Things to check in its output: that each spell has sensible pips and damage, and that the interface at the end is the same as at the start.
+`--apply` then builds the planned deck once and prints what changed. It only does so if the school is known, the cards counted on the deck page equal the deck in memory, and at least one attack was recognised.
 
-Then switch on "Update deck automatically" with dry run on and read the plan in the app. Only then switch dry run off.
+`--explore` also prints the spellbook's window tree and the raw memory of the deck page's lists.
+
+## Newer client builds
+
+The pinned DeckBuilder is used unchanged. `Engine/deck_adapter.py` patches what moved in the client, and only when the running client really has the newer layout. On build r814545:
+
+- The list of known spells is `AllPageSpellList` or `SchoolPageSpellList` (whichever is visible), no longer `SpellList`.
+- A list control keeps its entries at +0x300 instead of +0x280, and the fields after them moved by the same 0x80.
+- A spell-list entry is 0x78 bytes instead of 0xA8. Spell, copies allowed and copies in the deck are where they were; "can be added" moved from +0xA0 to +0x70.
+- The used end of a list is stored next to its start, so the deck's cards are counted from that. The pinned code reads to the end of the reserved memory and then hovers over the deck's slots to count; nothing is hovered now.
+- The spell template's "for duels against monsters" flag reads false for ordinary spells, so it is logged and not used.
+
+The layout is detected from the data: it is the one whose first spell entry points at a real spell. If a later build moves things again, the rebuild fails with "not laid out in a way this adapter knows" before anything is clicked; run the probe with `--explore` and add a line to `LAYOUTS`.
 
 ## Pieces
 
@@ -96,15 +122,19 @@ Then switch on "Update deck automatically" with dry run on and read the plan in 
 | --- | --- |
 | `Engine/deck_chooser.py` | Pure Python: known spells and a deck size in, a deck out. No game access. |
 | `Engine/deck_update.py` | Triggers, settings, the rebuild, and a small `Game` class that holds every call into the client. |
-| `Engine/probe_deck.py` | The read-only probe. |
+| `Engine/deck_adapter.py` | The deck page layout of newer client builds, patched onto the pinned classes. |
+| `Engine/probe_deck.py` | The read-only probe, with `--apply` to build the deck once and `--explore` to print layouts. |
 | `Sources/WizardModeCore/DeckUpdate.swift`, `Sources/WizardModeMac/DeckPanel.swift` | Settings and status files, the Deck section, the terminal commands. |
 | `Tests/EngineTests/`, `Tests/WizardModeCoreTests/DeckUpdateTests.swift` | Offline tests. |
 
-`engine.py` has four added lines: the import, `deck_update.configure(...)` in `main`, `deck_update.step` in `guarded_auto_quest_solo`, and the idle loop task.
+`engine.py` has four small additions: the import, `deck_update.configure(...)` in `main`, `deck_update.step` in `guarded_auto_quest_solo`, and `deck_idle_loop` added to `LOOPS`.
 
 ## Known gaps
 
+- The automatic trigger inside the engine has not run on the live game yet (see the status at the top).
 - Equipping a different deck or new gear is not noticed by itself. Press "Update deck now".
+- A deck is not filled to the brim: with few spells known it can be smaller than the deck allows (13 cards in the run above), because it is never padded with blades, traps or heals.
 - The default combat config plays every blade and trap in hand before the first attack, and heals only under 25% health when nothing else can be cast. The copy counts above were lowered for that reason on November 24, 2026; they have not been judged against real fights with a deck this feature built.
-- A boost for every damage type is only trusted on a card of the wizard's own school or of Balance, because the damage-type text has not been checked on the live client.
-- The memory layouts for the trained spell list come from an older client build. If they are wrong, the watcher notices that the list keeps changing while the deck page does not, and falls back to level changes.
+- A boost whose damage type reads as "every type" is only trusted on a card of the wizard's own school or of Balance. School-specific types read correctly on the live client ("Death", "Life", "Myth"); a universal one has not been seen there yet.
+- A spell list longer than six spells needs the list's page start written into the client (the pinned DeckBuilder does this). The place it is written was found from the live layout and reads 0 on the first page, but a second page has not been tried.
+- Spells meant only for player duels are not filtered out: the flag the pinned code reads for that is wrong on this build.

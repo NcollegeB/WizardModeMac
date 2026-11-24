@@ -6,12 +6,16 @@ the automatic watcher reads from memory and how the spellbook window shows up in
 interface, so a different layout on a new client build shows up here first. Refuses to
 run while an engine is attached, restores every hook, and leaves the spellbook closed.
 
-usage: Tools/DeimosRuntime/run-engine.sh Engine/probe_deck.py [--apply]
+usage: Tools/DeimosRuntime/run-engine.sh Engine/probe_deck.py [--apply] [--explore]
 
 With --apply it then builds the planned deck once, with the same code the engine uses,
 and prints what changed. It only does so if what it read passes a few checks: the school
-is known, the cards counted on the deck page match the deck in memory, and the planned
-deck is mostly attacks.
+is known, the cards counted on the deck page match the deck in memory, and an attack was
+recognised.
+
+With --explore it also prints the spellbook's window tree and the raw memory of the deck
+page's lists. That is how the layout of client build r814545 was found (deck_adapter.py),
+and it is where to start when a later build moves things again.
 """
 import asyncio, contextlib, ctypes, json, os, struct, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -25,6 +29,7 @@ import deck_update
 
 BOOK = deck_update.DECK_WINDOW[-1]
 APPLY = "--apply" in sys.argv
+EXPLORE = "--explore" in sys.argv
 EXPECTED_COUNTS = []  # filled in from memory: trained spells, cards in the deck, distinct cards in the deck
 GAME_LOG = r"C:\ProgramData\KingsIsle Entertainment\Wizard101\Bin\WizardClient.log"
 
@@ -172,7 +177,7 @@ async def print_list_controls(c, book):
         for window in await book.get_windows_with_type(kind):
             parents = "/".join([await parent.name() for parent in await window.get_parents()])
             print(f"{kind}: name {await window.name()!r} visible {await window.is_visible()} under {parents}")
-            if await window.is_visible():
+            if EXPLORE and await window.is_visible():
                 with contextlib.suppress(Exception):
                     await explore_list(c, window, EXPECTED_COUNTS)
             with contextlib.suppress(Exception):
@@ -194,9 +199,10 @@ async def read_deck_page(c, game, memory_deck_size=None):
     if book is None:
         print("the spellbook is not open")
         return
-    print("the open spellbook:")
-    await dump(book, [400])
-    await print_list_controls(c, book)
+    if EXPLORE:
+        print("the open spellbook:")
+        await dump(book, [400])
+        await print_list_controls(c, book)
     if game.builder is None:
         return
     try:
