@@ -377,7 +377,10 @@ async def _zone_vertices(client):
     return zone, _nav_vertices[zone]
 
 
-ZONE_SETTLE_SECONDS = 3.0
+# 20 s, not 3: a teleport often lands on a zone door (the navigator's do by design), and a
+# zone change within seconds of the previous one is refused by the server; the client then
+# hangs or dies (2026-11-24 05:32Z: door of Ravenwood 8 s after arriving).
+ZONE_SETTLE_SECONDS = 20.0
 REFUSED_HOLD_SECONDS = 8.0
 TELEPORT_GAP_SECONDS = 0.5
 _settle = {"zone": None, "since": 0.0, "last": 0.0}
