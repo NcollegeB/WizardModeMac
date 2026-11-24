@@ -307,18 +307,32 @@ _auto_collect_rewrite = Quester.auto_collect_rewrite
 # 2026-11-23 22:22Z Triton Avenue, 22:41Z Dark Cave) happened inside this search, a second
 # or two after one of its grid teleports. Until that is understood the wizard does not do
 # it; a quest that truly needs it shows up as a stall instead of a dead client.
-ZONE_SEARCH = os.environ.get("ENGINE_ZONE_SEARCH") == "1"  # still off: a loss at 23:23Z happened in the ground-only search too
+ZONE_SEARCH = os.environ.get("ENGINE_ZONE_SEARCH", "slow") != "off"  # ground points only, in the quest's own zone, paused after each jump
+SEARCH_JUMP_PAUSE = 4.0
 
 
 async def guarded_auto_collect_rewrite(self, client):
     objective = (await read_objective(client) or "").lower()
     plain_defeat = objective.startswith("defeat ") and " collect " not in objective
-    if objective.startswith(ARROW_QUEST_PREFIXES) or plain_defeat or not ZONE_SEARCH:
-        emit("zone_search_skipped", objective=objective)
+    zone = await client.zone_name() or ""
+    place = zone.split("/")[-1].replace("WC_", "").lower()  # "WC_Triton" -> "triton"
+    in_quest_zone = bool(place) and place in objective
+    if objective.startswith(ARROW_QUEST_PREFIXES) or plain_defeat or not ZONE_SEARCH or not in_quest_zone:
+        # Deimos searches whatever zone the wizard stands in; searching Ravenwood for
+        # cogs that lie in Triton Avenue only adds risk.
+        if state.get("search_skip_reported") != (objective, zone):
+            state["search_skip_reported"] = (objective, zone)
+            emit("zone_search_skipped", objective=objective, zone=zone, in_quest_zone=in_quest_zone)
         await asyncio.sleep(2)
         return
-    emit("zone_search", objective=objective)
-    return await _auto_collect_rewrite(self, client)
+    emit("zone_search", objective=objective, zone=zone)
+    # Experiment and precaution in one: the losses came a second or two after a search
+    # jump, with the scan of everything nearby started at once. Let the place load first.
+    mac_adapter.after_teleport_pause = SEARCH_JUMP_PAUSE
+    try:
+        return await _auto_collect_rewrite(self, client)
+    finally:
+        mac_adapter.after_teleport_pause = 0.0
 
 
 # The search visits each point 550 units under the ground "to avoid pull / detection".
@@ -742,7 +756,8 @@ async def restart_loops(client, tasks, why):
         closed = [path[-1] for path in SHOP_EXITS if await is_visible_by_path(client, path)]
         if closed:
             await asyncio.wait_for(exit_menus(client, SHOP_EXITS), 15)
-    if why.get("attempt") == 2:
+    if why.get("attempt") == 2 and not (await read_objective(client) or "").lower().startswith("collect "):
+        # (not on a collect quest: those have no arrow to lead him back from the dorm)
         state["reset_position"] = True  # same objective twice: start from the dorm instead of from here
     client.questing_status = flags["questing"]
     client.combat_status = flags["combat"]
