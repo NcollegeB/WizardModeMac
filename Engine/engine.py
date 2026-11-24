@@ -328,7 +328,7 @@ class NavWalker:
                 self.links[a].add(b)
                 self.links[b].add(a)
         self.legs, self.skipped, self.started, self.zone = 0, 0, time.time(), None
-        self.blocked, self.last_jump = 0, 0.0
+        self.blocked, self.last_jump, self.jumps = 0, 0.0, 0
 
     @classmethod
     async def for_zone(cls, client):
@@ -397,7 +397,15 @@ class NavWalker:
         if route is None or self.vertices[start].distance(here) > 1500:
             # No known way there on foot. A straight line across the map ends in walls and
             # doors (2026-11-24: 37,000 units in one leg, out through the Haunted Cave door).
-            self.skipped += 1
+            # One jump takes him into that part of the zone (never several in a row); the
+            # points after it are then walked.
+            if time.time() - self.last_jump > 20 and await is_free(self.client):
+                self.last_jump = time.time()
+                self.jumps += 1
+                await type(self.client).teleport(self.client, self.vertices[self.nearest(xyz)])
+                await asyncio.sleep(3)
+            else:
+                self.skipped += 1
             return
         for index in route:
             if await self.client.zone_name() != self.zone:
@@ -496,7 +504,7 @@ async def guarded_auto_collect_rewrite(self, client):
         return await _auto_collect_rewrite(self, client)
     finally:
         client.__dict__.pop("teleport", None)
-        emit("zone_search_done", on_foot=True, legs=walker.legs, blocked=walker.blocked, unreachable=walker.skipped, seconds=round(time.time() - walker.started))
+        emit("zone_search_done", on_foot=True, legs=walker.legs, blocked=walker.blocked, jumps=walker.jumps, unreachable=walker.skipped, seconds=round(time.time() - walker.started))
 
 
 # The search visits each point 550 units under the ground "to avoid pull / detection".
