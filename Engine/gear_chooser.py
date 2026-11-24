@@ -6,10 +6,12 @@ and the item being worn stays unless another one beats it by a clear margin.
 
 The exchange rates (one percent of the wizard's health is called a "unit" below):
 - health: 1 point each; mana: 0.3 each;
-- damage for the wizard's school, or for all schools: 1.5 units per percent;
-- flat damage 7.5 each and flat resistance 6 each, at any level (a typical hit is about a
+- damage for the wizard's school, or for all schools: 3 units per percent. Damage counts
+  double what an even trade against health would give, at the user's wish (2026-11-24: a
+  helm with +3 damage was to win over one with +35 health);
+- flat damage 15 each and flat resistance 6 each, at any level (a typical hit is about a
   fifth of the wizard's health, so one point of flat damage is as much damage as 500/health
-  percent, which at 1.5 units per percent is always 7.5 points; likewise for hits taken);
+  percent, which at 3 units per percent is always 15 points; likewise for hits taken);
 - resistance to all schools: 1 unit per percent; to one school: a seventh of that;
 - accuracy (own school or all): 1 unit per percent; armor piercing 0.6; power pip chance 0.6;
 - incoming healing 0.3 and outgoing healing 0.2 units per percent;
@@ -34,8 +36,8 @@ SWAP_MARGIN_SHARE = 0.02   # ...and at least this share of what the worn item is
 
 # stat -> (points, in units?, counts for "all schools", counts for own school, share for one other school)
 _PER_SCHOOL = {
-    "Damage": (1.5, True, 1.0, 1.0, 0.0),
-    "FlatDamage": (7.5, False, 1.0, 1.0, 0.0),
+    "Damage": (3.0, True, 1.0, 1.0, 0.0),
+    "FlatDamage": (15.0, False, 1.0, 1.0, 0.0),
     "Accuracy": (1.0, True, 1.0, 1.0, 0.0),
     "ArmorPiercing": (0.6, True, 1.0, 1.0, 0.0),
     "CriticalHit": (0.1, True, 1.0, 1.0, 0.0),
@@ -206,7 +208,7 @@ def score(item, school, health):
 # exchange rates: key -> (points, in units?). "resist", "flatResist" and "block" are averages
 # over the seven schools, which is what one percent "to all schools" adds to each.
 TOTALS = {
-    "health": (1.0, False), "mana": (0.3, False), "damage": (1.5, True), "flatDamage": (7.5, False),
+    "health": (1.0, False), "mana": (0.3, False), "damage": (3.0, True), "flatDamage": (15.0, False),
     "resist": (1.0, True), "flatResist": (6.0, False), "accuracy": (1.0, True), "pierce": (0.6, True),
     "critical": (0.1, True), "block": (0.08, True), "powerPip": (0.6, True),
 }

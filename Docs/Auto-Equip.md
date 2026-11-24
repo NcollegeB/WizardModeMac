@@ -47,8 +47,8 @@ python3 Tools/GameData/gear.py --school Death --level 10 --health 700 "offset da
 | --- | --- |
 | Health | 1 per point |
 | Mana | 0.3 per point |
-| Damage, own school or all schools | 1.5 units per percent |
-| Flat damage, own school or all schools | 7.5 per point, at any level |
+| Damage, own school or all schools | 3 units per percent |
+| Flat damage, own school or all schools | 15 per point, at any level |
 | Resist, all schools | 1 unit per percent (one school: a seventh) |
 | Flat resist, all schools | 6 per point (one school: a seventh) |
 | Accuracy, own school or all | 1 unit per percent |
@@ -60,6 +60,8 @@ python3 Tools/GameData/gear.py --school Death --level 10 --health 700 "offset da
 | Starting pip / power pip | 8 / 12 units each |
 | Item cards | 0.3 units per copy, up to seven |
 | Other schools' damage, accuracy, critical and pierce; energy; fishing luck | nothing |
+
+Damage counts double what an even trade against health would give. That is the user's wish (2026-11-24): of Wizard's hats, Helm of Nightmares (+3 Death damage, +3% Death resist) was to win over Sapphyra's Studded Helm (+35 health).
 
 Every comparison is written to the event log as a `gear_plan` event: each candidate per slot, its number, whether the wizard may wear it and why not.
 

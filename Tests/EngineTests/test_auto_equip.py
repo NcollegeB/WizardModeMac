@@ -385,8 +385,8 @@ class Scoring(unittest.TestCase):
     def test_percent_stats_scale_with_the_wizards_health(self):
         low = chooser.score(gear("Hat", stats={"Death.Damage": 3}), "Death", 700)[0]
         high = chooser.score(gear("Hat", stats={"Death.Damage": 3}), "Death", 3000)[0]
-        self.assertAlmostEqual(low, 3 * 1.5 * 7.0)
-        self.assertAlmostEqual(high, 3 * 1.5 * 30.0)
+        self.assertAlmostEqual(low, 3 * 3.0 * 7.0)
+        self.assertAlmostEqual(high, 3 * 3.0 * 30.0)
         self.assertEqual(chooser.unit(120), 4.0, "a brand new wizard's percent stats are not worth nothing")
 
     def test_other_schools_stats_count_for_nothing(self):
@@ -414,13 +414,13 @@ class Scoring(unittest.TestCase):
 
 class Totals(unittest.TestCase):
     def test_worth_uses_the_same_rates_as_the_items(self):
-        self.assertEqual(chooser.totals_worth({"health": 700, "mana": 100, "damage": 4.0}, 700), 700 + 30 + 4 * 1.5 * 7)
+        self.assertEqual(chooser.totals_worth({"health": 700, "mana": 100, "damage": 4.0}, 700), 700 + 30 + 4 * 3.0 * 7)
         self.assertEqual(chooser.totals_worth({}, 700), 0)
 
     def test_judge(self):
         before = {"health": 700, "damage": 0.0, "flatDamage": 2.0}
-        self.assertEqual(chooser.judge(before, dict(before, health=720, flatDamage=0.0), True), ("better", 5.0))
-        self.assertEqual(chooser.judge(before, dict(before, health=714, flatDamage=0.0), True), ("worse", -1.0))
+        self.assertEqual(chooser.judge(before, dict(before, health=735, flatDamage=0.0), True), ("better", 5.0))
+        self.assertEqual(chooser.judge(before, dict(before, health=714, flatDamage=0.0), True), ("worse", -16.0))
         self.assertEqual(chooser.judge(before, dict(before, health=690), True), ("worse", -10.0))
         self.assertEqual(chooser.judge(before, dict(before), True), ("no gain", 0.0))
         self.assertEqual(chooser.judge(before, dict(before), False), ("same", 0.0))
@@ -477,7 +477,7 @@ class Planning(unittest.TestCase):
         worn = Owned(1, gear("Plain Hat", stats={"MaxHealth": 20}), True)
         death = Owned(2, gear("Death Hat", level=5, school="Death", stats={"MaxHealth": 90, "Death.Damage": 5}))
         fire = Owned(3, gear("Fire Hat", level=5, school="Fire", stats={"MaxHealth": 40, "Fire.Damage": 3}))
-        anyone = Owned(4, gear("Deathly Hat For Anyone", stats={"MaxHealth": 30, "Death.Damage": 9}))
+        anyone = Owned(4, gear("Deathly Hat For Anyone", stats={"MaxHealth": 30, "Death.Damage": 4}))
         owned = [worn, death, fire, anyone]
         self.assertEqual([s.new.owned.item.name for s in self.plan(owned, school="Fire").swaps], ["Fire Hat"])
         self.assertEqual([s.new.owned.item.name for s in self.plan(owned, school="Death").swaps], ["Death Hat"])
@@ -514,8 +514,21 @@ class Planning(unittest.TestCase):
     def test_damage_beats_a_little_health_only_when_it_is_worth_more(self):
         worn = Owned(1, gear("Health Hat", stats={"MaxHealth": 40}), True)
         damage = Owned(2, gear("Damage Hat", school="Death", stats={"Death.Damage": 3, "MaxHealth": 15}))
-        self.assertEqual([s.new.owned.gid for s in self.plan([worn, damage], health=700).swaps], [2])   # 15 + 31.5 > 40
-        self.assertEqual(self.plan([worn, damage], health=400).swaps, [])                                # 15 + 18 < 40
+        worn = Owned(1, gear("Health Hat", stats={"MaxHealth": 60}), True)
+        self.assertEqual([s.new.owned.gid for s in self.plan([worn, damage], health=700).swaps], [2])   # 15 + 63 > 60
+        self.assertEqual(self.plan([worn, damage], health=400).swaps, [])                                # 15 + 36 < 60
+
+    def test_the_users_own_example(self):
+        # 2026-11-24: Wizard (Death, level 10, 702 health). The helm with damage is the one to wear.
+        worn = Owned(1, gear("Martyr's Hat", stats={"Death.ReduceDamage": 2}), True)
+        health = Owned(2, gear("Sapphyra's Studded Helm", level=5, stats={"MaxHealth": 35}))
+        nightmares = Owned(3, gear("Helm of Nightmares", level=10, school="Death", stats={"Death.ReduceDamage": 3, "Death.FlatDamage": 3}))
+        found = self.plan([worn, health, nightmares], level=10, school="Death", health=702)
+        self.assertEqual([s.new.owned.item.name for s in found.swaps], ["Helm of Nightmares"])
+        self.assertEqual([s.new.owned.item.name for s in self.plan([worn, health, nightmares], level=9, health=702).swaps],
+                         ["Sapphyra's Studded Helm"], "one level short of the damage helm, the health helm is the best he may wear")
+        self.assertEqual([s.new.owned.item.name for s in self.plan([worn, health, nightmares], school="Fire", health=702).swaps],
+                         ["Sapphyra's Studded Helm"], "and a Fire wizard may not wear the Death helm at all")
 
     def test_the_plan_as_json_lists_every_candidate(self):
         found = self.plan([Owned(1, gear("Old Hat", stats={"MaxHealth": 20}), True), Owned(2, gear("Level 30 Hat", level=30, stats={"MaxHealth": 99}))])
