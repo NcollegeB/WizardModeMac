@@ -326,14 +326,16 @@ class NavWalker:
             if a in self.links and b in self.links:
                 self.links[a].add(b)
                 self.links[b].add(a)
-        self.legs, self.started = 0, time.time()
+        self.legs, self.skipped, self.started, self.zone = 0, 0, time.time(), None
 
     @classmethod
     async def for_zone(cls, client):
         from src.teleport_math import load_wad, parse_nav_data
         wad = await load_wad(await client.zone_name())
         vertices, edges = parse_nav_data(await wad.get_file("zone.nav"))
-        return cls(client, vertices, edges)
+        walker = cls(client, vertices, edges)
+        walker.zone = await client.zone_name()
+        return walker
 
     def nearest(self, xyz):
         return min(range(len(self.vertices)), key=lambda i: (self.vertices[i].x - xyz.x) ** 2 + (self.vertices[i].y - xyz.y) ** 2)
@@ -353,7 +355,7 @@ class NavWalker:
                     best[other], back[other] = step, here
                     heapq.heappush(queue, (step, other))
         if goal not in back and goal != start:
-            return [goal]  # not connected in the graph: head straight there
+            return None  # not connected in the graph
         path = [goal]
         while path[-1] != start:
             path.append(back[path[-1]])
@@ -371,8 +373,19 @@ class NavWalker:
         self.legs += 1
 
     async def walk_to(self, xyz, *_args, **_kwargs):
+        if await self.client.zone_name() != self.zone:
+            return  # walked through a door: the rest of this search belongs to another zone
         here = await self.client.body.position()
-        for index in self.route(self.nearest(here), self.nearest(xyz)):
+        start = self.nearest(here)
+        route = self.route(start, self.nearest(xyz))
+        if route is None or self.vertices[start].distance(here) > 1500:
+            # No known way there on foot. A straight line across the map ends in walls and
+            # doors (2026-11-24: 37,000 units in one leg, out through the Haunted Cave door).
+            self.skipped += 1
+            return
+        for index in route:
+            if await self.client.zone_name() != self.zone:
+                return
             point = self.vertices[index]
             await self.leg(point.x, point.y)
         end = self.vertices[self.nearest(xyz)]
@@ -431,7 +444,7 @@ async def guarded_auto_collect_rewrite(self, client):
         return await _auto_collect_rewrite(self, client)
     finally:
         client.__dict__.pop("teleport", None)
-        emit("zone_search_done", legs=walker.legs, seconds=round(time.time() - walker.started))
+        emit("zone_search_done", legs=walker.legs, unreachable=walker.skipped, seconds=round(time.time() - walker.started))
 
 
 # The search visits each point 550 units under the ground "to avoid pull / detection".
