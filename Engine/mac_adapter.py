@@ -771,6 +771,15 @@ def _short(xyz):
 
 after_teleport_pause = 0.0  # set by the engine while a zone search runs
 
+ZONE_CHANGE_GAP_SECONDS = 20.0
+_ZONE_CHANGE_KEYS = ("HOME", "END", "PAGE_UP")
+_zone_clock = {"zone": None, "since": 0.0}
+
+
+def seconds_in_zone():
+    return time.time() - _zone_clock["since"]
+
+
 _plain_send_key = Client.send_key
 
 
@@ -781,7 +790,20 @@ async def _send_key_recorded(self, key, seconds: float = 0):
         waited = time.time()
         while await self.is_loading() and time.time() - waited < 60:
             await asyncio.sleep(0.25)
-    trail("key", key=getattr(key, "name", key), seconds=seconds)
+    # ...and no second zone change on the heels of the first. Going home 8 s after walking
+    # out of the dorm got "Unable to find your zone on server (connect too long?)" and a
+    # loading screen that never ended (2026-11-24); the earlier loading hangs fit the same.
+    name = getattr(key, "name", str(key))
+    with contextlib.suppress(Exception):
+        zone = await self.zone_name()
+        if zone != _zone_clock["zone"]:
+            _zone_clock.update(zone=zone, since=time.time())
+        if name in _ZONE_CHANGE_KEYS:
+            wait = _zone_clock["since"] + ZONE_CHANGE_GAP_SECONDS - time.time()
+            if wait > 0:
+                trail("zone_change_held", key=name, seconds=round(wait, 1))
+                await asyncio.sleep(wait)
+    trail("key", key=name, seconds=seconds)
     return await _plain_send_key(self, key, seconds)
 
 

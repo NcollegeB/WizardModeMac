@@ -255,6 +255,11 @@ async def leave_dorm(client) -> bool:
     if not await is_free(client):
         return False
     dorm_fails = state.get("dorm_fails", 0)
+    if time.time() - state.get("dorm_seen", 0) > 120:
+        state["dorm_seen"] = time.time()
+    settle = state["dorm_seen"] + mac_adapter.ZONE_CHANGE_GAP_SECONDS - time.time()
+    if settle > 0:
+        await asyncio.sleep(settle)  # just arrived: let the zone change finish on the server first
     emit("leaving_dorm", earlier_failures=dorm_fails)
     # Start from where the game puts a wizard who arrives in the dorm. Walking to the door
     # from anywhere else can end outside the room (2026-11-23: he stood in the sky past the
@@ -944,6 +949,13 @@ async def popup_loop(client):
             message = " ".join(texts)
             labels = [(name, text) for _, name, text in buttons]
             social = any(word in message.lower() for word in SOCIAL_WORDS)
+            if "unable to find your zone" in message.lower() or "reconnect" in [text.lower() for _, _, text in buttons]:
+                again = next((b for b in buttons if b[2].lower() == "reconnect"), None)
+                if again:
+                    await client.mouse_handler.click_window(again[0])
+                    emit("reconnect_pressed", message=message[:120])
+                    await asyncio.sleep(5)
+                    continue
             decline = next((b for b in buttons if b[2].lower() in DECLINE_WORDS), None)
             if social and decline:
                 await client.mouse_handler.click_window(decline[0])
