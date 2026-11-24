@@ -2,7 +2,7 @@
 
 Not in Deimos. When the wizard's level allows a new spell from his own school's trainer, the engine takes him to the trainer in Ravenwood, buys that spell, and asks the deck updater to rebuild the deck. Then questing goes on.
 
-**Status: the trip and the reading of the trainer window work live; no spell has been bought yet.** The spell lists and the window layout come from the installed game's own files, and the decision logic runs against a stand-in for the trainer window (`Tests/Engine`). A live dry run on November 23, 2026 went from Cyclops Lane to Malorn Ashthorn and read his window correctly in 21 seconds (see the end). The wizard already knew every spell his level allows, so selecting a row, the Train button and the Yes box have not been exercised live. The first real purchase should be watched.
+**Status: works live.** On November 23, 2026 the engine took the wizard to Malorn Ashthorn, bought Dream Shield for nothing and confirmed it: the spellbook went from 4 to 5 spells and the training points stayed at 3. It took a dry run and three live tries to get there; what each one taught is under "Live runs" at the end. The spell lists and the window layout come from the installed game's own files, and the decision logic runs against a stand-in for the trainer window (`Tests/Engine`, 30 tests).
 
 ## What it does
 
@@ -89,24 +89,24 @@ It only acts while Questing is on, because it runs as a step of the questing loo
 - Spells that come from quests are not covered.
 - English client only: "Free", "Yes" and the confirmation text are matched as shown.
 
-## What has been confirmed live, and what has not
+## What has been confirmed live
 
-Confirmed by the dry run of November 23, 2026:
+On November 23, 2026, on a Death wizard at levels 6 and 9:
 
-1. Pressing X at Malorn Ashthorn opens the trainer window directly when he has nothing else for the wizard. When he also has a quest (seen at level 8, "The Buried Truth"), X opens a menu of two entries first, and the training entry's label reads empty.
-2. The cost column reads "Free" for the wizard's own school.
-3. Rows above the wizard's level read as greyed out.
-4. `stats.school_id()` reads the wizard's school on this client build.
-5. A learned spell disappears from the list (Ghoul and Dark Sprite were not listed).
-6. The training point counter reads (2).
+1. Pressing X at Malorn Ashthorn opens the trainer window directly when he has nothing else for the wizard. When he also has a quest ("The Buried Truth" from level 8), X opens a menu of two entries first; the second, "Train", opens the trainer window.
+2. The cost column reads "Free" for the wizard's own school, and the training point counter reads.
+3. A row the game will sell reads as not greyed; rows above the wizard's level read as greyed. The offset the pinned wizwalker uses for this (808) is right on this client build; the one Deimos's own helper reads (688) is always set.
+4. After a row is clicked, the preview pane's label carries the spell's name. The row's "checked" flag does not read, so the preview is what counts.
+5. Train brings up a box headed with the spell's name, with the caption "Are you sure you want to add this spell to your spellbook?" and the buttons `centerButton` "Yes" and `rightButton` "No".
+6. After Yes the spellbook holds one more spell within about two seconds and the training points are unchanged. A learned spell is no longer listed.
+7. `stats.school_id()` reads the wizard's school.
 
-Not yet seen live, because no row was for sale:
+Two things about this client that the pinned wizwalker gets wrong, both handled in `spell_training.py`:
 
-- that a row the game will sell reads as not greyed;
-- that the preview pane's label carries the selected spell's name;
-- the Train button, the Yes box, and what the game shows after Yes, including whether anything is left open that `close_trainer` does not close.
+- **Short labels.** The client keeps a text of up to seven characters inside the string object and only longer ones behind a pointer. `maybe_text` always follows the pointer, so "Yes", "No" and "Train" read as nothing or as stray symbols. `_wide_string` reads both forms. The engine's own `quest_menu_loop` and `popup_loop` read labels with `maybe_text` and are affected the same way.
+- **The NPC's menu comes back.** A trainer reached through his menu hands the wizard back to that menu a moment after the trainer window closes, and the menu holds the wizard still until its Exit is pressed. `close_trainer` waits for it and closes it. While the menu or the trainer window is open nothing teleports: the game refuses, and refused teleports in a row are what the client died of that day.
 
-A dry run at level 8 will show the first two. Only a real purchase can show the last.
+Not exercised live: the other six schools, more than one page of rows, and a spell that costs training points being refused (that is covered by the tests only).
 
 ## Live runs
 
@@ -115,3 +115,11 @@ A dry run at level 8 will show the first two. Only a real purchase can show the 
 **November 23, 2026, 00:57 local, dry run.** Started from Cyclops Lane with the game in the background. Dorm button clicked, in the dorm 6 seconds later, out of the door into Ravenwood, teleport to the trainer's position from the zone file (the entity lookup by template name found nothing), prompt "Malorn Ashthorn", X, window open. Rows as read: Dream Shield, level 8, Free, greyed; Banshee, level 10, Free, greyed; Vampire, level 16, Free, greyed; training points 2. Ghoul was not listed, so the result was "not offered" and nothing was selected. Window closed, questing resumed, engine detached cleanly. 21 seconds from start to done. A friend request box that the player answered between the two runs is the likely reason the dorm button did nothing the first time.
 
 **November 23, 2026, 14:01 local, dry run at level 8.** From Triton Avenue to Malorn Ashthorn in 20 seconds, prompt "Malorn Ashthorn", X. This time a menu came up, read as `["The Buried Truth", ""]`: a quest and an entry with no readable label. The choice then only accepted a label saying train or spell, so the menu was closed and the visit ended with "the trainer's menu has no training entry". Nothing was selected. The choice now also takes the single unlabelled entry next to labelled ones. The game client died 50 seconds later during ordinary questing on Triton Avenue (its log ends with an Electric Eel going aggressive), so the rerun is still to come.
+
+**November 23, 2026, 18:36 local, dry run at level 9.** From Ravenwood. Prompt, X, menu `["The Buried Truth", ""]`, second entry chosen, window open. Rows: Dream Shield, level 8, Free, not greyed; Banshee and Vampire greyed; training points 3. Row clicked, preview "Dream Shield", Train button ready. Reported "would learn Dream Shield" and closed the window. Ten seconds. Afterwards the wizard could not move: the trainer's menu had come back after the window closed and was holding him.
+
+**18:37, live, first try.** Four teleports toward the trainer were refused because that menu was still up, there was no prompt, and the visit ended with "no interact prompt at the trainer". Fixed: wait for the menu after closing the trainer window and close it; use a menu that is already open; never teleport while the menu or the window is open, or when the trainer's prompt is already showing.
+
+**18:40, live, second try.** No teleport, X, menu, window, row, preview, Train. The box came up. Its buttons read as `centerButton` "" and `rightButton` with two stray symbols, so no Yes was found, and writing those symbols to the event log raised in the runtime's console, which ended the visit with the box still open. Nothing was bought. Fixed: read short labels where the client keeps them, never let a logging error stop a visit, check the box's heading, answer an unreadable box with Esc.
+
+**18:43, live, third try.** The engine found the trainer window and the box still open, read heading "Dream Shield", the caption, `centerButton` "Yes" and `rightButton` "No", and pressed Yes. Spells 4 to 5, training points 3 to 3: Dream Shield learned. The window took one more Exit to close while the game showed the new spell, then the menu's Exit was pressed, and the engine detached cleanly.

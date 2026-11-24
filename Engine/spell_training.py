@@ -383,8 +383,7 @@ async def _train_one(game, spell, level, dry_run) -> dict:
     name = spell["name"]
     rows = await _locate(game, spell)
     points = await game.training_points()
-    _emit("spell_trainer_rows", spell=name, trainingPoints=points, rows=[dataclasses.asdict(row) for row in rows],
-          controls=getattr(game, "control_notes", None))
+    _emit("spell_trainer_rows", spell=name, trainingPoints=points, rows=[dataclasses.asdict(row) for row in rows])
     if not rows:
         return {"spell": name, "result": "failed", "why": "no rows could be read in the trainer window"}
     row, why = spell_plan.choose_row(rows, spell, level, 0)
@@ -393,8 +392,9 @@ async def _train_one(game, spell, level, dry_run) -> dict:
     await game.select(row.slot)
     preview, checked = await game.selection()
     confirmed = spell_plan.selection_confirmed(name, preview, checked, row.slot)
-    _emit("spell_trainer_selection", spell=name, slot=row.slot, preview=clean(preview), checked=list(checked), confirmed=confirmed,
-          controls=getattr(game, "control_notes", None))
+    _emit("spell_trainer_selection", spell=name, slot=row.slot, preview=clean(preview), checked=list(checked), confirmed=confirmed)
+    if not confirmed:  # how every row and the Train button read, for whoever looks into it
+        _emit("spell_trainer_controls", spell=name, controls=getattr(game, "control_notes", None))
     if dry_run:
         _emit("spell_training_would_train", spell=name, level=row.level, cost=row.cost, trainingPoints=points, selectionConfirmed=confirmed)
         return {"spell": name, "result": "would train", "cost": row.cost, "selectionConfirmed": confirmed}
@@ -853,7 +853,7 @@ class Game:
             await self._press_labelled(("ok",))
 
     async def close_trainer(self) -> bool:
-        for attempt in range(3):
+        for attempt in range(8):  # right after a spell is learned the game shows it off and ignores Exit for about five seconds
             gui = await self._trainer(deep=attempt == 0)
             if gui is None:
                 break
