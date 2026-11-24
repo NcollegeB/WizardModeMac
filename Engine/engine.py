@@ -90,6 +90,11 @@ parser.add_argument("--screen-report", help="watchdog.json written by the app's 
 parser.add_argument("--restart-frozen-game", action="store_true")
 args = parser.parse_args()
 
+# Game text can hold characters the runtime's console encoding lacks; printing one must
+# never take a loop down (it did, in a spell training step, on 2026-11-24).
+for _stream in (sys.stdout, sys.stderr):
+    with contextlib.suppress(Exception):
+        _stream.reconfigure(errors="replace")
 EVENTS = open(args.events, "a", encoding="utf-8")
 mac_adapter.set_trail_file(os.path.join(os.path.dirname(os.path.abspath(args.events)), "actions.log"))
 state = {"stop": None, "phase": "starting"}
@@ -257,15 +262,34 @@ async def leave_dorm(client) -> bool:
     """
     if not await is_free(client):
         return False
-    emit("leaving_dorm")
+    dorm_fails = state.get("dorm_fails", 0)
+    emit("leaving_dorm", earlier_failures=dorm_fails)
+    # Start from where the game puts a wizard who arrives in the dorm. Walking to the door
+    # from anywhere else can end outside the room (2026-11-23: he stood in the sky past the
+    # floor edge and every retry backed him further out).
+    await client.teleport(XYZ(29.56, 4.14, 0.0))
+    await asyncio.sleep(1)
+    if dorm_fails >= 2:
+        # Still inside after two tries: arrive afresh with the game's own dorm teleport.
+        state["dorm_fails"] = 0
+        await click_window_by_path(client, DORM_BUTTON, True)
+        await asyncio.sleep(6)
     await client.goto(70.15016174316406, 9.419374465942383)
+    # Deimos then walks backwards, which only leads out of the door if he faces the way he
+    # would after walking here from the arrival point. Coming from anywhere else he backs
+    # into a wall, so the facing is set, not assumed.
+    with contextlib.suppress(Exception):
+        await client.body.write_yaw(utils.calculate_perfect_yaw(XYZ(29.56, 4.14, 0.0), XYZ(70.15, 9.42, 0.0)))
     started = time.time()
     while not await client.is_loading() and await client.zone_name() == DORM and time.time() - started < 20:
         await client.send_key(Keycode.S, 0.1)
     for _ in range(40):
         if await client.zone_name() not in (DORM, None) and not await client.is_loading():
+            state["dorm_fails"] = 0
             return True
         await asyncio.sleep(0.5)
+    state["dorm_fails"] = dorm_fails + 1
+    emit("leaving_dorm_failed", failures=state["dorm_fails"])
     return False
 
 
@@ -296,18 +320,199 @@ _auto_collect_rewrite = Quester.auto_collect_rewrite
 # 2026-11-23 22:22Z Triton Avenue, 22:41Z Dark Cave) happened inside this search, a second
 # or two after one of its grid teleports. Until that is understood the wizard does not do
 # it; a quest that truly needs it shows up as a stall instead of a dead client.
-ZONE_SEARCH = os.environ.get("ENGINE_ZONE_SEARCH") == "1"
+ZONE_SEARCH = os.environ.get("ENGINE_ZONE_SEARCH", "slow") != "off"  # ground points only, in the quest's own zone, paused after each jump
+SEARCH_JUMP_PAUSE = 2.0
+SEARCH_ON_FOOT = os.environ.get("ENGINE_SEARCH_ON_FOOT", "1") == "1"  # runs of teleports are what kills the client
+
+
+class NavWalker:
+    """Walks the wizard along the zone's own navigation graph (zone.nav vertices and edges)."""
+
+    def __init__(self, client, vertices, edges):
+        self.client, self.vertices = client, vertices
+        self.links = {i: set() for i in range(len(vertices))}
+        for a, b in edges:
+            if a in self.links and b in self.links:
+                self.links[a].add(b)
+                self.links[b].add(a)
+        self.legs, self.skipped, self.started, self.zone = 0, 0, time.time(), None
+        self.blocked, self.last_jump, self.jumps = 0, 0.0, 0
+
+    @classmethod
+    async def for_zone(cls, client):
+        from src.teleport_math import load_wad, parse_nav_data
+        wad = await load_wad(await client.zone_name())
+        vertices, edges = parse_nav_data(await wad.get_file("zone.nav"))
+        walker = cls(client, vertices, edges)
+        walker.zone = await client.zone_name()
+        return walker
+
+    def nearest(self, xyz):
+        return min(range(len(self.vertices)), key=lambda i: (self.vertices[i].x - xyz.x) ** 2 + (self.vertices[i].y - xyz.y) ** 2)
+
+    def route(self, start, goal):
+        import heapq
+        best, back, queue = {start: 0.0}, {}, [(0.0, start)]
+        while queue:
+            cost, here = heapq.heappop(queue)
+            if here == goal:
+                break
+            if cost > best.get(here, float("inf")):
+                continue
+            for other in self.links[here]:
+                step = cost + self.vertices[here].distance(self.vertices[other])
+                if step < best.get(other, float("inf")):
+                    best[other], back[other] = step, here
+                    heapq.heappush(queue, (step, other))
+        if goal not in back and goal != start:
+            return None  # not connected in the graph
+        path = [goal]
+        while path[-1] != start:
+            path.append(back[path[-1]])
+        return path[::-1]
+
+    async def leg(self, x, y, z=None):
+        waited = time.time()
+        while not await is_free(self.client) and time.time() - waited < 300:
+            await asyncio.sleep(0.5)  # a duel or a dialogue on the way: the other loops handle it
+        here = await self.client.body.position()
+        if ((here.x - x) ** 2 + (here.y - y) ** 2) ** 0.5 < 60:
+            return
+        before = ((here.x - x) ** 2 + (here.y - y) ** 2) ** 0.5
+        mac_adapter.trail("walk", start=f"({here.x:.0f},{here.y:.0f})", to=f"({x:.0f},{y:.0f})")
+        await self.client.goto(x, y)
+        self.legs += 1
+        if not await is_free(self.client):
+            return  # pulled into a duel on the way; not the terrain's fault
+        now = await self.client.body.position()
+        after = ((now.x - x) ** 2 + (now.y - y) ** 2) ** 0.5
+        if after > 150 and after > before * 0.6:
+            # A wall or a ledge: the graph says the two points connect, the ground disagrees
+            # (2026-11-24: fourteen walks into the same ledge). One jump over it, never a run
+            # of them.
+            self.blocked += 1
+            mac_adapter.trail("walk_blocked", left=round(after))
+            if time.time() - self.last_jump > 20:
+                self.last_jump = time.time()
+                await type(self.client).teleport(self.client, XYZ(x, y, now.z if z is None else z))
+
+    async def walk_to(self, xyz, *_args, **_kwargs):
+        if await self.client.zone_name() != self.zone:
+            return  # walked through a door: the rest of this search belongs to another zone
+        here = await self.client.body.position()
+        start = self.nearest(here)
+        route = self.route(start, self.nearest(xyz))
+        if route is None or self.vertices[start].distance(here) > 1500:
+            # No known way there on foot. A straight line across the map ends in walls and
+            # doors (2026-11-24: 37,000 units in one leg, out through the Haunted Cave door).
+            # One jump takes him into that part of the zone (never several in a row); the
+            # points after it are then walked.
+            if time.time() - self.last_jump > 20 and await is_free(self.client):
+                self.last_jump = time.time()
+                self.jumps += 1
+                await type(self.client).teleport(self.client, self.vertices[self.nearest(xyz)])
+                await asyncio.sleep(3)
+            else:
+                self.skipped += 1
+            return
+        for index in route:
+            if await self.client.zone_name() != self.zone:
+                return
+            point = self.vertices[index]
+            await self.leg(point.x, point.y, point.z)
+        end = self.vertices[self.nearest(xyz)]
+        if ((end.x - xyz.x) ** 2 + (end.y - xyz.y) ** 2) ** 0.5 < 900:
+            await self.leg(xyz.x, xyz.y)  # the last stretch off the graph, e.g. up to a collectible
+
+
+def known_travel_zones():
+    if "travel_zones" not in state:
+        import wizwalker.extensions.wizsprinter.wiz_navigator as navigator
+        zones = set()
+        with contextlib.suppress(OSError):
+            path = os.path.join(os.path.dirname(os.path.abspath(navigator.__file__)), "traversalData", "zoneMap.txt")
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    for part in line.strip().split(";"):
+                        if part.startswith(WORLD):
+                            zones.add(part)
+        state["travel_zones"] = zones
+    return state["travel_zones"]
+
+
+async def travel_to_quest_zone(client, objective):
+    """A collect quest has no arrow, so nothing in Deimos's questing leads to its zone.
+
+    wizsprinter's navigator (the one behind Deimos's zone commands) knows the way between
+    zones; it is asked for the place the objective names ("... in Triton Avenue").
+    """
+    place = objective.split(" in ")[-1].split("(")[0].split("<")[0].strip()
+    if not place or time.time() - state.get("travel_tried", {}).get(place, 0) < 300:
+        return
+    zone = await client.zone_name()
+    if zone not in known_travel_zones():
+        # From a zone its map does not list (the library, a cave) the navigator presses the
+        # go-home key over and over, straight through the loading screen, and the zone
+        # change never completes (2026-11-24, twice). Start from the dorm instead: the way
+        # from there to Ravenwood is known, and Ravenwood is on its map.
+        if time.time() - state.get("travel_via_dorm", 0) > 120 and await is_free(client):
+            state["travel_via_dorm"] = time.time()
+            emit("travel_via_dorm", start=zone)
+            await go_to_dorm(client, await client.stats.current_hitpoints())
+        return
+    state.setdefault("travel_tried", {})[place] = time.time()
+    emit("travel_to_quest_zone", place=place, start=await client.zone_name())
+    from wizwalker.extensions.wizsprinter.wiz_navigator import toZoneDisplayName
+    result = None
+    try:
+        result = await asyncio.wait_for(toZoneDisplayName([client], "WC " + place), 180)
+    except (asyncio.TimeoutError, KeyboardInterrupt, Exception) as exc:
+        if asyncio.current_task().cancelling():
+            raise asyncio.CancelledError() from None
+        result = type(exc).__name__
+    emit("travel_to_quest_zone_done", place=place, result=result, zone=await client.zone_name())
 
 
 async def guarded_auto_collect_rewrite(self, client):
     objective = (await read_objective(client) or "").lower()
     plain_defeat = objective.startswith("defeat ") and " collect " not in objective
-    if objective.startswith(ARROW_QUEST_PREFIXES) or plain_defeat or not ZONE_SEARCH:
-        emit("zone_search_skipped", objective=objective)
+    zone = await client.zone_name() or ""
+    place = zone.split("/")[-1].replace("WC_", "").lower()  # "WC_Triton" -> "triton"
+    in_quest_zone = bool(place) and place in objective
+    if objective.startswith(ARROW_QUEST_PREFIXES) or plain_defeat or not ZONE_SEARCH or not in_quest_zone:
+        # Deimos searches whatever zone the wizard stands in; searching Ravenwood for
+        # cogs that lie in Triton Avenue only adds risk.
+        if state.get("search_skip_reported") != (objective, zone):
+            state["search_skip_reported"] = (objective, zone)
+            emit("zone_search_skipped", objective=objective, zone=zone, in_quest_zone=in_quest_zone)
+        if ZONE_SEARCH and not in_quest_zone and " in " in objective and not (objective.startswith(ARROW_QUEST_PREFIXES) or plain_defeat):
+            await travel_to_quest_zone(client, objective)
         await asyncio.sleep(2)
         return
-    emit("zone_search", objective=objective)
-    return await _auto_collect_rewrite(self, client)
+    emit("zone_search", objective=objective, zone=zone)
+    # Experiment and precaution in one: the losses came a second or two after a search
+    # jump, with the scan of everything nearby started at once. Let the place load first.
+    # Five client losses in a row happened a few jumps into this search, whatever the points
+    # and the pace (2026-11-23/24). So the search does not jump at all: for its duration the
+    # client's teleport is replaced by walking along the zone's navigation graph, the way a
+    # player would cover the street. Slower, and nothing a player's client is not built for.
+    if not SEARCH_ON_FOOT:
+        # With teleports made by direct placement (mac_adapter, 2026-11-24) the search jumps
+        # again, onto ground points only and with a pause after each jump.
+        mac_adapter.after_teleport_pause = SEARCH_JUMP_PAUSE
+        started = time.time()
+        try:
+            return await _auto_collect_rewrite(self, client)
+        finally:
+            mac_adapter.after_teleport_pause = 0.0
+            emit("zone_search_done", on_foot=False, seconds=round(time.time() - started))
+    walker = await NavWalker.for_zone(client)
+    client.teleport = walker.walk_to
+    try:
+        return await _auto_collect_rewrite(self, client)
+    finally:
+        client.__dict__.pop("teleport", None)
+        emit("zone_search_done", on_foot=True, legs=walker.legs, blocked=walker.blocked, jumps=walker.jumps, unreachable=walker.skipped, seconds=round(time.time() - walker.started))
 
 
 # The search visits each point 550 units under the ground "to avoid pull / detection".
@@ -317,7 +522,33 @@ _get_zone_chunks = Quester.get_zone_chunks
 
 
 async def surface_zone_chunks(self):
-    return [XYZ(point.x, point.y, point.z + 550) for point in await _get_zone_chunks(self)]
+    """Search points that are real walkable ground.
+
+    Deimos lays a grid over the zone's bounding box at height 0 and teleports to every cell,
+    most of which are off the map. Each of the client losses whose last actions are known
+    came a second or two after one of those jumps. Here every cell is replaced by the
+    zone's own navigation point nearest to it, cells with no ground nearby are dropped,
+    and the list is ordered so each jump is to the nearest point not yet visited.
+    """
+    from src.teleport_math import parse_nav_data
+    cells = await _get_zone_chunks(self)
+    wad = await self.load_wad(await self.client.zone_name())
+    vertices, _ = parse_nav_data(await wad.get_file("zone.nav"))
+    points = []
+    for cell in cells:
+        near = min(vertices, key=lambda v: (v.x - cell.x) ** 2 + (v.y - cell.y) ** 2, default=None)
+        if near is None or ((near.x - cell.x) ** 2 + (near.y - cell.y) ** 2) ** 0.5 > 3200:
+            continue
+        if all(near.distance(other) > 800 for other in points):
+            points.append(near)
+    ordered, here = [], await self.client.body.position()
+    while points:
+        nearest = min(points, key=lambda v: v.distance(here))
+        points.remove(nearest)
+        ordered.append(nearest)
+        here = nearest
+    emit("zone_search_points", cells=len(cells), on_ground=len(ordered))
+    return [XYZ(point.x, point.y, point.z + 550) for point in ordered]  # Deimos subtracts 550 again
 
 
 Quester.get_zone_chunks = surface_zone_chunks
@@ -705,7 +936,8 @@ async def restart_loops(client, tasks, why):
         closed = [path[-1] for path in SHOP_EXITS if await is_visible_by_path(client, path)]
         if closed:
             await asyncio.wait_for(exit_menus(client, SHOP_EXITS), 15)
-    if why.get("attempt") == 2:
+    if why.get("attempt") == 2 and not (await read_objective(client) or "").lower().startswith("collect "):
+        # (not on a collect quest: those have no arrow to lead him back from the dorm)
         state["reset_position"] = True  # same objective twice: start from the dorm instead of from here
     client.questing_status = flags["questing"]
     client.combat_status = flags["combat"]
@@ -963,7 +1195,17 @@ async def session(credentials) -> str:
     try:
         state["phase"] = "attaching"
         write_status()
-        await client.activate_hooks(wait_for_ready=False)
+        for attempt in range(8):
+            try:
+                await client.activate_hooks(wait_for_ready=False)
+                break
+            except ValueError as exc:
+                # A client that has just started has a window before its main module is
+                # loaded ("module not found"). Nothing was written yet; wait and try again.
+                if "module not found" not in str(exc) or attempt == 7:
+                    raise
+                emit("attach_waiting_for_module", attempt=attempt + 1)
+                await asyncio.sleep(4)
         # Deimos switches the background mouse hook on and off around every click.
         # Each switch rewrites running code, so here it goes on once and stays on.
         await client.mouse_handler.__aenter__()
@@ -1003,6 +1245,23 @@ async def session(credentials) -> str:
                     break
             else:
                 gone_since = None
+            # A zone change that never finishes (the server dropped the connection) shows a
+            # loading screen for good. Nothing recovers that client; end it so it is relaunched.
+            with contextlib.suppress(Exception):
+                if await client.is_loading():
+                    state.setdefault("loading_since", time.time())
+                    if time.time() - state["loading_since"] > LOADING_LIMIT_SECONDS:
+                        state.pop("loading_since", None)
+                        emit("stuck_on_loading_screen", seconds=LOADING_LIMIT_SECONDS, game_log_kept=keep_game_log())
+                        notify("The game was stuck on a loading screen. Restarting it.")
+                        kernel32 = ctypes.windll.kernel32
+                        kernel32.OpenProcess.restype = ctypes.c_void_p
+                        handle = kernel32.OpenProcess(0x0001, False, client.process_id)
+                        if handle:
+                            kernel32.TerminateProcess(ctypes.c_void_p(handle), 1)
+                            kernel32.CloseHandle(ctypes.c_void_p(handle))
+                else:
+                    state.pop("loading_since", None)
             restart = state.pop("restart_loops", None)
             for task in tasks:
                 if task.done() and not task.cancelled() and task.exception() is not None:
@@ -1078,6 +1337,7 @@ async def session(credentials) -> str:
 
 MAX_RELAUNCHES_PER_HOUR = 3
 MAX_LOOP_FAILURES = 5  # in ten minutes
+LOADING_LIMIT_SECONDS = 90
 
 
 async def main():

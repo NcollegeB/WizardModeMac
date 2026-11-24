@@ -17,6 +17,7 @@ import time. Everything else in wizwalker/Deimos runs unmodified.
    runtime although each page is writable. Writes are split at page borders.
 """
 import ctypes
+import os
 import struct
 from ctypes import wintypes
 
@@ -626,8 +627,33 @@ async def _teleport_object_by_stepping(self, object_address, xyz, wait_on_inuse=
     await _wizwalker_utils.timed_send_key(self.window_handle, Keycode.W, TELEPORT_TAP_SECONDS)
 
 
+# 2026-11-24: the walk-tap teleport above still kills the client. A test that did nothing
+# but teleport (Engine/probe_teleports.py) lost the client within a minute in the Commons,
+# and every loss with known last actions came a few teleports into a run of them. The
+# hook forces the movement step past its collision and ground checks, and whatever those
+# checks would have set up is then used uninitialised (the ground height was one such
+# value; there are evidently more). So the wizard is no longer moved through the hook at
+# all: his position is written directly and one ordinary walk step follows, with every
+# check in the client running as it does for a player. The step reports the new place.
+# ...and that was withdrawn the same night: after direct placements the zone server closed
+# the connection on the next zone change, twice in a row, leaving the game on its loading
+# screen for good. The server evidently only takes a far move from the hooked step. So the
+# hook teleport is the default again and direct placement is opt-in for experiments.
+PLACE_DIRECTLY = os.environ.get("ENGINE_TELEPORT", "hook") == "place"
+
+
+async def _teleport_object_by_placing(self, object_address, xyz, *args, **kwargs):
+    player = await self.client_object.read_base_address()
+    if not PLACE_DIRECTLY or object_address != player:
+        return await _teleport_object_by_stepping(self, object_address, xyz, *args, **kwargs)
+    await self.body.write_position(xyz)
+    await _wizwalker_utils.timed_send_key(self.window_handle, Keycode.W, TELEPORT_TAP_SECONDS)
+    await asyncio.sleep(0.1)
+    await _wizwalker_utils.timed_send_key(self.window_handle, Keycode.W, TELEPORT_TAP_SECONDS)
+
+
 MovementTeleportHook.bytecode_generator = _teleport_bytecode_without_restore
-Client._teleport_object = _teleport_object_by_stepping
+Client._teleport_object = _teleport_object_by_placing
 
 
 # The height to fall back on is better taken from the zone's own navigation points than
@@ -743,10 +769,18 @@ def _short(xyz):
     return f"({xyz.x:.0f},{xyz.y:.0f},{xyz.z:.0f})"
 
 
+after_teleport_pause = 0.0  # set by the engine while a zone search runs
+
 _plain_send_key = Client.send_key
 
 
 async def _send_key_recorded(self, key, seconds: float = 0):
+    # No keys into a loading screen. wizsprinter's navigator pressed its go-home key every
+    # 0.65 s straight through one, and that zone change never completed (2026-11-24).
+    with contextlib.suppress(Exception):
+        waited = time.time()
+        while await self.is_loading() and time.time() - waited < 60:
+            await asyncio.sleep(0.25)
     trail("key", key=getattr(key, "name", key), seconds=seconds)
     return await _plain_send_key(self, key, seconds)
 
@@ -763,6 +797,8 @@ async def _teleport_recorded(self, xyz, *args, **kwargs):
     result = await _hop_teleport(self, xyz, *args, **kwargs)
     with contextlib.suppress(Exception):
         trail("teleport_done", at=_short(await self.body.position()))
+    if after_teleport_pause:
+        await asyncio.sleep(after_teleport_pause)
     return result
 
 
@@ -799,3 +835,33 @@ async def rescue_if_underground(client, depth: float = 300.0):
     if lifted is not None:
         trail("lifted", to=_short(lifted))
     return lifted
+
+
+# --- 11. short window texts ---------------------------------------------------------------
+#
+# The client keeps strings of up to seven characters inside the string object itself and
+# longer ones behind a pointer. wizwalker's Window.maybe_text always follows the pointer,
+# so "Yes", "No", "OK" and "Train" came back empty or as stray symbols: quest menus with
+# short labels were skipped and declining buttons were never recognised (found by the
+# spell training work, 2026-11-24). Capacity sits at +24; below 8 the text is inline.
+from wizwalker.memory.memory_objects.window import Window as _Window
+
+_pointer_maybe_text = _Window.maybe_text
+
+
+async def _maybe_text_with_inline(self, *, check_type: bool = False) -> str:
+    try:
+        offset = 712 if await self.maybe_read_type_name() in ("ControlText", "ControlList") else 736
+        base = await self.read_base_address() + offset
+        length = await self.read_typed(base + 16, Primitive.int32)
+        capacity = await self.read_typed(base + 24, Primitive.int32)
+        if length == 0:
+            return ""
+        if 0 < length <= 4096 and 0 <= capacity < 8:
+            return (await self.read_bytes(base, length * 2)).decode("utf-16-le", errors="replace")
+    except Exception:
+        pass
+    return await _pointer_maybe_text(self, check_type=check_type)
+
+
+_Window.maybe_text = _maybe_text_with_inline
