@@ -1127,7 +1127,17 @@ async def session(credentials) -> str:
     try:
         state["phase"] = "attaching"
         write_status()
-        await client.activate_hooks(wait_for_ready=False)
+        for attempt in range(8):
+            try:
+                await client.activate_hooks(wait_for_ready=False)
+                break
+            except ValueError as exc:
+                # A client that has just started has a window before its main module is
+                # loaded ("module not found"). Nothing was written yet; wait and try again.
+                if "module not found" not in str(exc) or attempt == 7:
+                    raise
+                emit("attach_waiting_for_module", attempt=attempt + 1)
+                await asyncio.sleep(4)
         # Deimos switches the background mouse hook on and off around every click.
         # Each switch rewrites running code, so here it goes on once and stays on.
         await client.mouse_handler.__aenter__()
