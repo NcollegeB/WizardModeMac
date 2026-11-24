@@ -1257,6 +1257,30 @@ async def sigils_near(client, xyz, radius=SIGIL_NEAR):
     return [(name, where) for _, name, where in sorted(found, key=lambda f: f[0])]
 
 
+async def names_near(client, xyz, radius=700):
+    """Object names around a spot, nearest first: to learn what an entrance is called."""
+    found = []
+    for entity in await client.get_base_entity_list():
+        with contextlib.suppress(Exception):
+            where = await entity.location()
+            distance = where.distance(xyz)
+            if distance <= radius:
+                found.append((round(distance), await (await entity.object_template()).object_name()))
+    return sorted(found)[:15]
+
+
+async def team_up_button_loop(client):
+    """Press Team Up the moment its button shows while a Team Up is due, however he got there."""
+    while True:
+        await asyncio.sleep(0.2)
+        with contextlib.suppress(Exception):
+            if (flags["teamUpAfterLoss"] and flags["questing"] and team_up["armed"] and not team_up["waiting"]
+                    and await is_visible_by_path(client, TEAM_UP_BUTTON)
+                    and team_up_armed_for(await read_objective(client)) and await is_free(client)):
+                emit("team_up_button_seen", zone=await client.zone_name())
+                await start_team_up(client, client._team_up_original_send_key)
+
+
 async def approach_sigil_for_team_up(client, original_teleport, original_send_key, sigil_name, sigil):
     """Land short of a boss sigil and walk up to it, pressing Team Up as soon as it shows.
 
@@ -1313,6 +1337,15 @@ def install_team_up(client):
             with contextlib.suppress(Exception):
                 if team_up_armed_for(await read_objective(client)):
                     near = await sigils_near(client, xyz)
+                    if not near and not in_team_up_instance(await client.zone_name()):
+                        # Foulgaze (2026-11-24): no "sigil" object, but the user saw Team Up
+                        # there. Doors and other entrances show the button too, so treat
+                        # a teleport onto the quest marker the same way.
+                        with contextlib.suppress(Exception):
+                            marker = await client.quest_position.position()
+                            if marker.distance(xyz) < SIGIL_NEAR:
+                                near = [("quest marker", marker)]
+                                emit("team_up_nearby", names=await names_near(client, marker))
                     if near:
                         name, where = near[0]
                         team_up["sigil"] = where
@@ -1323,6 +1356,7 @@ def install_team_up(client):
         return await original_teleport(xyz, *a, **kw)
 
     client.teleport = teleport
+    client._team_up_original_send_key = original
 
     async def send_key(*a, **kw):
         key = kw.get("key", a[0] if a else None)
@@ -1547,7 +1581,7 @@ async def popup_loop(client):
             continue
 
 
-LOOPS = (in_combat_loop, combat_loop, dialogue_loop, quest_menu_loop, popup_loop, questing_loop)
+LOOPS = (in_combat_loop, combat_loop, dialogue_loop, quest_menu_loop, popup_loop, questing_loop, team_up_button_loop)
 
 
 def start_loops(client):
