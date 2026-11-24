@@ -1140,6 +1140,7 @@ async def note_duel_outcome(client, before):
         return
     team_up["armed"] = {"objective": before["objective"], "at": time.time(), "zone": zone}
     team_up["tried"].clear()
+    team_up["landing_failures"] = 0
     emit("duel_lost", objective=before["objective"], zone_before=before["zone"], zone_after=zone,
          health=health, team_up_armed=flags["teamUpAfterLoss"])
 
@@ -1308,7 +1309,9 @@ async def team_up_wait(client, zone, original_send_key):
 SIGIL_NEAR = 450        # a teleport ending this close to a sigil is a teleport onto it
 SIGIL_STOP_SHORT = 380  # where he lands instead, then walks in
 SIGIL_STEP = 60
-SIGIL_LAST_STEP = 40    # closer than this he is on the sigil: whatever it does, it does
+SIGIL_LAST_STEP = 40
+SIGIL_LANDING_SLACK = 600   # a landing farther than this from where it aimed was undone by the game
+TEAM_UP_LANDING_RETRY = 30  # seconds before another Team Up landing after one was undone    # closer than this he is on the sigil: whatever it does, it does
 
 
 async def sigils_near(client, xyz, radius=SIGIL_NEAR):
@@ -1364,6 +1367,17 @@ async def approach_sigil_for_team_up(client, original_teleport, original_send_ke
         landing = XYZ(sigil.x + (here.x - sigil.x) * scale, sigil.y + (here.y - sigil.y) * scale, sigil.z)
         await original_teleport(landing)
         await asyncio.sleep(1)
+        if await client.in_battle() or await client.is_loading():
+            return "skip"
+        landed = await client.body.position()
+        if landed.distance(landing) > SIGIL_LANDING_SLACK:
+            # Live run 7 (2026-11-24): a 36,000-unit jump across Triton Avenue was undone by the
+            # game, and walking from there got nowhere. Do not walk, do not give up on this
+            # entrance, and do not jump again at once: a retried refused jump froze the client.
+            emit("team_up_landing_failed", sigil=sigil_name, wanted=round(gap), off_by=round(landed.distance(landing)))
+            team_up["landing_failed_at"] = time.time()
+            team_up["landing_failures"] = team_up.get("landing_failures", 0) + 1
+            return "skip"
     emit("team_up_sigil_approach", sigil=sigil_name, start=round((await client.body.position()).distance(sigil)))
     for _ in range(20):
         if await client.is_loading():
@@ -1380,8 +1394,8 @@ async def approach_sigil_for_team_up(client, original_teleport, original_send_ke
                  distance=round((await client.body.position()).distance(sigil)))
             return await start_team_up(client, original_send_key)
         gap = (await client.body.position()).distance(sigil)
-        if gap < SIGIL_LAST_STEP:
-            break
+        if gap < SIGIL_LAST_STEP or gap > SIGIL_STOP_SHORT + SIGIL_LANDING_SLACK:
+            break  # there, or pushed far off: never walk a long way towards it
         step = min(SIGIL_STEP, gap - SIGIL_LAST_STEP + 5) / gap
         here = await client.body.position()
         await client.goto(here.x + (sigil.x - here.x) * step, here.y + (sigil.y - here.y) * step)
@@ -1430,10 +1444,18 @@ def install_team_up(client):
                                     and marker_key(await client.zone_name(), marker) not in team_up["tried"]):
                                 near = [("quest marker", marker)]
                                 emit("team_up_nearby", names=await names_near(client, marker))
+                    if near and team_up.get("landing_failures", 0) >= 2:
+                        near = []  # twice undone: leave the way there to questing's own teleport
+                    if near and time.time() - team_up.get("landing_failed_at", 0) < TEAM_UP_LANDING_RETRY:
+                        # The last landing near it was undone: questing's own pace decides the
+                        # next try, and no extra jump is added here.
+                        trail_team_up("teleport_held", reason="last Team Up landing was undone")
+                        return None
                     if near:
                         name, where = near[0]
                         team_up["sigil"] = where
-                        if await approach_sigil_for_team_up(client, original_teleport, original, name, where):
+                        result = await approach_sigil_for_team_up(client, original_teleport, original, name, where)
+                        if result:
                             return None
                         if await client.in_battle() or await client.is_loading():
                             return None
