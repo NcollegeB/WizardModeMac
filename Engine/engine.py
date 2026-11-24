@@ -8,6 +8,7 @@ unmodified Quester, SprintyCombat and combat config from the pinned source.
 usage: engine.py --events out.jsonl --stop stopfile [--questing] [--combat] [--dialogue]
                  [--no-side-quests] [--until-objective-changes] [--max-minutes N]
                  [--control control.json] [--status status.json] [--spell-training [--spell-training-live]]
+                 [--auto-equip [--auto-equip-live]]
 
 --questing/--combat/--dialogue are the starting toggle values. While the engine
 runs, the control file can change them: {"questing": true, "combat": true,
@@ -26,6 +27,9 @@ in-game gold) unless --no-potions is given or the control file turns them off.
 - spell training (not in Deimos, off unless --spell-training): at the levels where the
   wizard's own school trainer in Ravenwood has a free spell for him, go there and learn it.
   A dry run that buys nothing unless --spell-training-live is given. See spell_training.py.
+- auto equip (not in Deimos, off unless --auto-equip): when the backpack or the level changes,
+  compare the gear the wizard owns and put on what is better, damage first. A dry run that
+  only reports unless --auto-equip-live is given. See auto_equip.py.
 - health guard (not in Deimos, on unless --no-health-guard): below 70% health the
   wizard stops questing, collects health wisps, and rests where health regenerates
   (using the game's own dorm teleport if nothing else helps) until back at 95%.
@@ -45,6 +49,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bootstrap  # noqa: E402,F401
 import mac_adapter  # noqa: E402,F401
 import autologin  # noqa: E402
+import auto_equip  # noqa: E402
 import deck_update  # noqa: E402
 import spell_training  # noqa: E402
 
@@ -88,6 +93,8 @@ parser.add_argument("--status")
 parser.add_argument("--credentials-stdin", action="store_true")
 parser.add_argument("--spell-training", action="store_true")
 parser.add_argument("--spell-training-live", action="store_true")
+parser.add_argument("--auto-equip", action="store_true")
+parser.add_argument("--auto-equip-live", action="store_true")
 args = parser.parse_args()
 
 # Game text can hold characters the runtime's console encoding lacks; printing one must
@@ -103,6 +110,9 @@ flags = {"questing": args.questing, "combat": args.combat, "dialogue": args.dial
 # Spell training at the school's trainer (spell_training.py). Off unless asked for, and a dry
 # run that buys nothing unless --spell-training-live is given or the control file says so.
 flags.update(spellTraining=args.spell_training, spellTrainingDryRun=not args.spell_training_live)
+# Auto equip (auto_equip.py). Off unless asked for, and a dry run that only reports unless
+# --auto-equip-live is given or the control file says so.
+flags.update(autoEquip=args.auto_equip, autoEquipDryRun=not args.auto_equip_live)
 
 
 def emit(kind, **data):
@@ -121,6 +131,7 @@ def write_status(**fields):
             "stuck": stuck["text"], "notice": state.get("notice")}
     body.update(flags)
     body.update(spell_training.status())
+    body.update(auto_equip.status())
     body.update(fields)
     tmp = args.status + ".tmp"
     with contextlib.suppress(OSError):
@@ -305,6 +316,9 @@ spell_training.configure(emit=emit, state=state, flags=flags, run_dir=os.path.di
                          dorm_button=DORM_BUTTON, leave_dorm=leave_dorm)
 
 
+auto_equip.configure(emit=emit, state=state, flags=flags, run_dir=os.path.dirname(os.path.abspath(args.events)))
+
+
 async def guarded_auto_quest_solo(self, *args_, **kwargs):
     if await self.client.zone_name() == DORM:
         await leave_dorm(self.client)
@@ -320,6 +334,9 @@ async def guarded_auto_quest_solo(self, *args_, **kwargs):
         return
     # After training, so the trainer's window and the spellbook are never open together.
     if await deck_update.step(self.client):
+        return
+    # The backpack is a page of the same book as the deck, so one after the other.
+    if await auto_equip.step(self.client):
         return
     return await _auto_quest_solo(self, *args_, **kwargs)
 
@@ -1222,6 +1239,18 @@ async def deck_idle_loop(client):
 
 
 LOOPS += (deck_idle_loop,)
+
+
+async def auto_equip_loop(client):
+    """Auto equip while Questing is off. With Questing on it runs between quest steps instead
+    (guarded_auto_quest_solo), so a backpack visit and a teleport never overlap."""
+    while True:
+        await asyncio.sleep(3)
+        if not flags["questing"]:
+            await auto_equip.step(client)
+
+
+LOOPS += (auto_equip_loop,)
 
 
 def start_loops(client):

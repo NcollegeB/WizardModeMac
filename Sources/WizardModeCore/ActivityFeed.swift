@@ -223,6 +223,30 @@ public enum ActivityText {
             return ActivityLine(.health, "Going to the dorm to rest", health() ?? "")
         case "health_wisps":
             return ActivityLine(.health, "Looking for health wisps", join([int("count").map { "\($0) found" }, health()]))
+        case "gear_plan":
+            let swaps = (event["swaps"] as? [[String: Any]])?.compactMap { $0["equip"] as? String } ?? []
+            return ActivityLine(.quest, swaps.isEmpty ? "Gear check: best gear is already on" : "Gear check: better gear found",
+                                swaps.joined(separator: ", "))
+        case "auto_equip_would":
+            let swaps = (event["swaps"] as? [[String: Any]])?.compactMap { $0["equip"] as? String } ?? []
+            return ActivityLine(.quest, "Dry run: would equip", swaps.joined(separator: ", "))
+        case "auto_equip_start":
+            return ActivityLine(.quest, "Opening the backpack to change gear")
+        case "gear_equipped":
+            let changes = (event["changes"] as? [Any])?.compactMap(scalar).joined(separator: ", ") ?? ""
+            return ActivityLine(.quest, "Equipped \(text("item") ?? "an item")",
+                                join([text("replaced").map { "instead of \($0)" }, changes.isEmpty ? nil : changes]))
+        case "gear_undone":
+            return ActivityLine(.problem, "Took \(text("item") ?? "an item") off again", text("why") ?? "")
+        case "gear_equip_failed":
+            return ActivityLine(.problem, "Could not equip \(text("item") ?? "an item")", text("why") ?? "")
+        case "auto_equip_done":
+            let changes = (event["changes"] as? [Any])?.compactMap(scalar).joined(separator: ", ") ?? ""
+            return ActivityLine((event["complete"] as? Bool) == true ? .quest : .problem,
+                                (event["complete"] as? Bool) == true ? "Gear change finished" : "Gear change did not finish",
+                                join([changes.isEmpty ? nil : changes, text("why")]))
+        case "gear_stats", "gear_row":
+            return nil  // the same swap is told by "Equipped ..." a moment later
         case "potion_trip":
             return ActivityLine(.health, "Going to buy potions", (event["zone"] as? String).flatMap(prettyZone) ?? "")
         case "potion_trip_done":
