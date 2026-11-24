@@ -409,7 +409,38 @@ async def _wait_until_settled(client):
     _settle["last"] = time.time()
 
 
+# A jump the server pulled back, or one that could not be made, must not simply be asked
+# for again: the same target is refused for a while after two failures.
+SNAP_BACK_BLOCK_SECONDS = 120.0
+_last_jump = {"start": None, "target": None, "at": 0.0}
+_refused_targets = {}
+
+
+def _target_key(xyz):
+    return (round(xyz.x / 200), round(xyz.y / 200))
+
+
+def _note_refusal(xyz):
+    count, _ = _refused_targets.get(_target_key(xyz), (0, 0.0))
+    _refused_targets[_target_key(xyz)] = (count + 1, time.time())
+
+
 async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
+    with contextlib.suppress(Exception):
+        # Was the previous jump undone? He is back where it started and not where it went.
+        if _last_jump["target"] is not None and time.time() - _last_jump["at"] < 30:
+            here = await self.body.position()
+            if here.distance(_last_jump["start"]) < 300 and here.distance(_last_jump["target"]) > 600:
+                trail("teleport_snapped_back", to=_short(_last_jump["target"]))
+                _note_refusal(_last_jump["target"])
+            _last_jump["target"] = None
+        count, when = _refused_targets.get(_target_key(xyz), (0, 0.0))
+        if count >= 2 and time.time() - when < SNAP_BACK_BLOCK_SECONDS:
+            trail("teleport_blocked", to=_short(xyz), failures=count)
+            await asyncio.sleep(2)  # callers loop on this; do not let them spin
+            return
+        if count and time.time() - when >= SNAP_BACK_BLOCK_SECONDS:
+            _refused_targets.pop(_target_key(xyz), None)
     with contextlib.suppress(Exception):
         await _wait_until_settled(self)
     with contextlib.suppress(Exception):
@@ -439,7 +470,17 @@ async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
     except Exception:
         pass  # any trouble planning hops falls back to the plain teleport
     with contextlib.suppress(Exception):
+        here = await self.body.position()
+        if here.distance(xyz) > MAX_TELEPORT_HOP * 1.2:
+            # No chain of hops reached within range. The server undoes a jump this long, and
+            # the caller retrying it is how the client froze (2026-11-24, 36,000 units in
+            # Triton Avenue, three times in a row). Better not to move at all.
+            trail("teleport_too_far", distance=round(here.distance(xyz)), to=_short(xyz))
+            _note_refusal(xyz)
+            return
+    with contextlib.suppress(Exception):
         await remember_ground_near(self, xyz)
+    _last_jump.update(start=await self.body.position(), target=xyz, at=time.time())
     return await _direct_teleport(self, xyz, yaw, **kwargs)
 
 

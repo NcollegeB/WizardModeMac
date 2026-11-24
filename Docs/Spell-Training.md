@@ -27,7 +27,7 @@ Your own school's spells cost no training points. The game's tutorial says so ("
 
 After Yes, the spellbook must hold exactly one more spell and the training point counter must be unchanged. If not, the visit is reported as failed, nothing is recorded as learned, and no deck rebuild is asked for.
 
-Anything unexpected ends the visit without pressing Train. A failed visit is retried after ten minutes, at most three times per wizard level. A visit is limited to 150 seconds, under the engine's 180 second stall limit; if the engine restarts its loops in the middle of one anyway, the window is closed at the next look.
+Anything unexpected ends the visit without pressing Train. A failed visit is retried after ten minutes, at most three times per wizard level, and that count is kept in `spell-training.json`, so restarting the engine does not start it over. On every other turn the step hands straight back to questing and the deck update. A visit is limited to 150 seconds, under the engine's 180 second stall limit; if the engine restarts its loops in the middle of one anyway, the window is closed at the next look.
 
 ## The trainers and their lists
 
