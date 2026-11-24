@@ -923,6 +923,37 @@ async def go_to_quiet_realm(client):
                 await click_window_by_path(client, close_spellbook_path, True)
 
 
+TEAM_UP_BUTTON = ["WorldView", "NPCRangeWin", "imgBackground", "TeamUpButton"]
+TEAM_UP_HOLD_FILE = os.path.join(os.path.dirname(os.path.abspath(args.events)), "hold_at_team_up")
+TEAM_UP_HOLD_SECONDS = 180
+
+
+async def watch_team_up(client, key_name):
+    """Runs before every key. Reports a sigil that offers Team Up, and can hold the X that enters it.
+
+    Asked for on 2026-11-24 so the Team Up work can take over at the right moment: with the
+    file run/hold_at_team_up present, X is held back for up to three minutes (or until the
+    engine is told to stop) once the Team Up button is on screen.
+    """
+    if key_name != "X" or not await is_visible_by_path(client, TEAM_UP_BUTTON):
+        return
+    spot = (await client.zone_name(), await read_objective(client))
+    if state.get("team_up_seen") != spot:
+        state["team_up_seen"] = spot
+        hold = os.path.exists(TEAM_UP_HOLD_FILE)
+        emit("team_up_available", zone=spot[0], objective=(spot[1] or "")[:80], holding=hold)
+        notify("A Team Up sigil is in front of your wizard" + (": waiting before entering." if hold else "."))
+        waited = time.time()
+        while hold and state["stop"] is None and not os.path.exists(args.stop) and time.time() - waited < TEAM_UP_HOLD_SECONDS \
+                and os.path.exists(TEAM_UP_HOLD_FILE):
+            await asyncio.sleep(0.5)
+        if hold and (state["stop"] is not None or os.path.exists(args.stop)):
+            raise asyncio.CancelledError()  # stopping: do not enter
+
+
+mac_adapter.before_key = watch_team_up
+
+
 def request_stop(reason):
     if state["stop"] is None:
         state["stop"] = reason
