@@ -209,7 +209,7 @@ struct EnginePanel: View {
                     }
                     loginCard
                     Text("Runs in the background on the official game. Changes apply at once. Stays in Wizard City, one wizard, no speed changes. It hooks the game client, which can get an account banned.")
-                        .font(Theme.body(11, .medium)).foregroundStyle(Theme.starlight.opacity(0.6))
+                        .font(Theme.body(11, .medium)).foregroundStyle(Theme.onSky.opacity(0.85)).lift()
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 6)
                 }
@@ -217,14 +217,15 @@ struct EnginePanel: View {
             }
             .scrollIndicators(.never)
             .frame(width: 370)
-            Rectangle().fill(Theme.goldTrim).frame(width: 2).opacity(0.7)
+            Rectangle().fill(LinearGradient(colors: [.white.opacity(0), .white.opacity(0.6), .white.opacity(0)], startPoint: .top, endPoint: .bottom))
+                .frame(width: 1)
             ActivityLogView(model: activity, engineLive: session.running)
                 .frame(minWidth: 480)
         }
-        .background(NightSky())
+        .background(AeroBackdrop())
         .environment(\.colorScheme, .dark)
         .toggleStyle(OnOffToggleStyle())
-        .tint(Theme.gold)
+        .tint(Theme.deepSky)
         .frame(minWidth: 920, minHeight: 640)
         .task { await session.poll() }
         .task { await activity.run() }
@@ -232,25 +233,29 @@ struct EnginePanel: View {
 
     private var header: some View {
         HStack(spacing: 12) {
+            // A glass orb.
             ZStack {
-                Circle().fill(RadialGradient(colors: [Theme.hex(0x6C7BEA), Theme.hex(0x3A2A93), Theme.hex(0x1A1450)],
-                                             center: .topLeading, startRadius: 2, endRadius: 40))
+                Circle().fill(RadialGradient(colors: [Theme.hex(0x7FE3FF), Theme.hex(0x1E9BE0), Theme.hex(0x0B4F8A)],
+                                             center: UnitPoint(x: 0.5, y: 0.85), startRadius: 2, endRadius: 34))
+                Ellipse()
+                    .fill(LinearGradient(colors: [.white.opacity(0.85), .white.opacity(0.05)], startPoint: .top, endPoint: .bottom))
+                    .frame(width: 36, height: 22)
+                    .offset(y: -11)
                 Image(systemName: "wand.and.stars")
-                    .font(.system(size: 21, weight: .bold))
-                    .foregroundStyle(Theme.goldTrim)
-                    .shadow(color: Theme.goldLight.opacity(0.7), radius: 4)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .shadow(color: Theme.hex(0x0B4F8A, 0.9), radius: 1.5)
             }
-            .frame(width: 50, height: 50)
-            .overlay(Circle().strokeBorder(Theme.goldTrim, lineWidth: 3))
-            .overlay(Circle().strokeBorder(Theme.goldDark.opacity(0.6), lineWidth: 1).padding(4))
-            .shadow(color: .black.opacity(0.5), radius: 5, y: 3)
+            .frame(width: 48, height: 48)
+            .overlay(Circle().strokeBorder(.white.opacity(0.9), lineWidth: 1.5))
+            .shadow(color: Theme.hex(0x00304D, 0.4), radius: 6, y: 3)
             VStack(alignment: .leading, spacing: 0) {
                 Text("WizardModeMac")
-                    .font(Theme.title(21))
-                    .foregroundStyle(Theme.goldTrim)
-                    .shadow(color: .black.opacity(0.6), radius: 0, y: 1.5)
+                    .font(Theme.title(23))
+                    .foregroundStyle(Theme.onSky)
+                    .lift()
                     .lineLimit(1).minimumScaleFactor(0.8)
-                Text("Deimos for the Mac game").font(Theme.body(11.5, .medium)).foregroundStyle(Theme.starlight.opacity(0.75))
+                Text("Deimos for the Mac game").font(Theme.body(11.5, .medium)).foregroundStyle(Theme.onSky.opacity(0.9)).lift()
             }
             Spacer(minLength: 4)
             StatusPill(state: RunState(running: session.running, status: session.status))
@@ -264,10 +269,11 @@ struct EnginePanel: View {
                     .font(Theme.body(14.5, .bold)).foregroundStyle(Theme.ink)
                 if let objective = session.status?.displayObjective {
                     Label(objective, systemImage: "scroll.fill")
-                        .font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.School.myth.deep)
+                        .font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.School.ice.deep)
                         .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 }
             }
+            .halo()
             if let health = session.status?.health, let maximum = session.status?.maxHealth {
                 MeterBar(label: "Health", value: health, maximum: maximum, systemImage: "heart.fill", school: .fire)
             }
@@ -322,7 +328,7 @@ struct EnginePanel: View {
                 Text(session.savedUsername.map { "Saved in Keychain for \($0)" } ?? "Save a login")
                     .font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
             }
-            .tint(Theme.goldDark)
+            .tint(Theme.deepSky)
         }
     }
 }
