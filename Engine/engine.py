@@ -7,7 +7,7 @@ unmodified Quester, SprintyCombat and combat config from the pinned source.
 
 usage: engine.py --events out.jsonl --stop stopfile [--questing] [--combat] [--dialogue]
                  [--no-side-quests] [--until-objective-changes] [--max-minutes N]
-                 [--control control.json] [--status status.json]
+                 [--control control.json] [--status status.json] [--spell-training [--spell-training-live]]
 
 --questing/--combat/--dialogue are the starting toggle values. While the engine
 runs, the control file can change them: {"questing": true, "combat": true,
@@ -23,6 +23,9 @@ Differences from Deimos on Windows, all intentional for this user:
 - questing stops instead of using a Spiral door or leaving Wizard City.
 Potions follow the Deimos defaults (use them, and buy refills in the Commons with
 in-game gold) unless --no-potions is given or the control file turns them off.
+- spell training (not in Deimos, off unless --spell-training): at the levels where the
+  wizard's own school trainer in Ravenwood has a free spell for him, go there and learn it.
+  A dry run that buys nothing unless --spell-training-live is given. See spell_training.py.
 - health guard (not in Deimos, on unless --no-health-guard): below 70% health the
   wizard stops questing, collects health wisps, and rests where health regenerates
   (using the game's own dorm teleport if nothing else helps) until back at 95%.
@@ -42,6 +45,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bootstrap  # noqa: E402,F401
 import mac_adapter  # noqa: E402,F401
 import autologin  # noqa: E402
+import spell_training  # noqa: E402
 
 from loguru import logger  # noqa: E402
 from wizwalker import XYZ, Keycode, utils  # noqa: E402
@@ -81,6 +85,8 @@ parser.add_argument("--max-minutes", type=float, default=30)
 parser.add_argument("--control")
 parser.add_argument("--status")
 parser.add_argument("--credentials-stdin", action="store_true")
+parser.add_argument("--spell-training", action="store_true")
+parser.add_argument("--spell-training-live", action="store_true")
 args = parser.parse_args()
 
 # Game text can hold characters the runtime's console encoding lacks; printing one must
@@ -93,6 +99,9 @@ mac_adapter.set_trail_file(os.path.join(os.path.dirname(os.path.abspath(args.eve
 state = {"stop": None, "phase": "starting"}
 flags = {"questing": args.questing, "combat": args.combat, "dialogue": args.dialogue, "sideQuests": not args.no_side_quests,
          "potions": not args.no_potions, "healthGuard": not args.no_health_guard}
+# Spell training at the school's trainer (spell_training.py). Off unless asked for, and a dry
+# run that buys nothing unless --spell-training-live is given or the control file says so.
+flags.update(spellTraining=args.spell_training, spellTrainingDryRun=not args.spell_training_live)
 
 
 def emit(kind, **data):
@@ -110,6 +119,7 @@ def write_status(**fields):
             "recovering": recovery["active"], "autoLogin": bool(state.get("autoLogin")),
             "stuck": stuck["text"], "notice": state.get("notice")}
     body.update(flags)
+    body.update(spell_training.status())
     body.update(fields)
     tmp = args.status + ".tmp"
     with contextlib.suppress(OSError):
@@ -290,6 +300,10 @@ async def leave_dorm(client) -> bool:
     return False
 
 
+spell_training.configure(emit=emit, state=state, flags=flags, run_dir=os.path.dirname(os.path.abspath(args.events)),
+                         dorm_button=DORM_BUTTON, leave_dorm=leave_dorm)
+
+
 async def guarded_auto_quest_solo(self, *args_, **kwargs):
     if await self.client.zone_name() == DORM:
         await leave_dorm(self.client)
@@ -300,6 +314,8 @@ async def guarded_auto_quest_solo(self, *args_, **kwargs):
         await go_to_dorm(self.client, await self.client.stats.current_hitpoints())
         return
     if await health_guard(self.client):
+        return
+    if await spell_training.step(self.client):
         return
     return await _auto_quest_solo(self, *args_, **kwargs)
 
@@ -1048,8 +1064,8 @@ async def quest_menu_loop(client):
     not_quests = set()
     while True:
         await asyncio.sleep(0.5)
-        if not flags["dialogue"]:
-            continue
+        if not flags["dialogue"] or state.get("side_task"):
+            continue  # a side task (spell training, deck update) is using the NPC or its menu itself
         try:
             if not await is_visible_by_path(client, QUEST_MENU):
                 continue
