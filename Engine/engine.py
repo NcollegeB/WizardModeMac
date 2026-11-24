@@ -316,6 +316,70 @@ ZONE_SEARCH = os.environ.get("ENGINE_ZONE_SEARCH", "slow") != "off"  # ground po
 SEARCH_JUMP_PAUSE = 4.0
 
 
+class NavWalker:
+    """Walks the wizard along the zone's own navigation graph (zone.nav vertices and edges)."""
+
+    def __init__(self, client, vertices, edges):
+        self.client, self.vertices = client, vertices
+        self.links = {i: set() for i in range(len(vertices))}
+        for a, b in edges:
+            if a in self.links and b in self.links:
+                self.links[a].add(b)
+                self.links[b].add(a)
+        self.legs, self.started = 0, time.time()
+
+    @classmethod
+    async def for_zone(cls, client):
+        from src.teleport_math import load_wad, parse_nav_data
+        wad = await load_wad(await client.zone_name())
+        vertices, edges = parse_nav_data(await wad.get_file("zone.nav"))
+        return cls(client, vertices, edges)
+
+    def nearest(self, xyz):
+        return min(range(len(self.vertices)), key=lambda i: (self.vertices[i].x - xyz.x) ** 2 + (self.vertices[i].y - xyz.y) ** 2)
+
+    def route(self, start, goal):
+        import heapq
+        best, back, queue = {start: 0.0}, {}, [(0.0, start)]
+        while queue:
+            cost, here = heapq.heappop(queue)
+            if here == goal:
+                break
+            if cost > best.get(here, float("inf")):
+                continue
+            for other in self.links[here]:
+                step = cost + self.vertices[here].distance(self.vertices[other])
+                if step < best.get(other, float("inf")):
+                    best[other], back[other] = step, here
+                    heapq.heappush(queue, (step, other))
+        if goal not in back and goal != start:
+            return [goal]  # not connected in the graph: head straight there
+        path = [goal]
+        while path[-1] != start:
+            path.append(back[path[-1]])
+        return path[::-1]
+
+    async def leg(self, x, y):
+        waited = time.time()
+        while not await is_free(self.client) and time.time() - waited < 300:
+            await asyncio.sleep(0.5)  # a duel or a dialogue on the way: the other loops handle it
+        here = await self.client.body.position()
+        if ((here.x - x) ** 2 + (here.y - y) ** 2) ** 0.5 < 60:
+            return
+        mac_adapter.trail("walk", start=f"({here.x:.0f},{here.y:.0f})", to=f"({x:.0f},{y:.0f})")
+        await self.client.goto(x, y)
+        self.legs += 1
+
+    async def walk_to(self, xyz, *_args, **_kwargs):
+        here = await self.client.body.position()
+        for index in self.route(self.nearest(here), self.nearest(xyz)):
+            point = self.vertices[index]
+            await self.leg(point.x, point.y)
+        end = self.vertices[self.nearest(xyz)]
+        if ((end.x - xyz.x) ** 2 + (end.y - xyz.y) ** 2) ** 0.5 < 900:
+            await self.leg(xyz.x, xyz.y)  # the last stretch off the graph, e.g. up to a collectible
+
+
 async def travel_to_quest_zone(client, objective):
     """A collect quest has no arrow, so nothing in Deimos's questing leads to its zone.
 
@@ -357,11 +421,17 @@ async def guarded_auto_collect_rewrite(self, client):
     emit("zone_search", objective=objective, zone=zone)
     # Experiment and precaution in one: the losses came a second or two after a search
     # jump, with the scan of everything nearby started at once. Let the place load first.
-    mac_adapter.after_teleport_pause = SEARCH_JUMP_PAUSE
+    # Five client losses in a row happened a few jumps into this search, whatever the points
+    # and the pace (2026-11-23/24). So the search does not jump at all: for its duration the
+    # client's teleport is replaced by walking along the zone's navigation graph, the way a
+    # player would cover the street. Slower, and nothing a player's client is not built for.
+    walker = await NavWalker.for_zone(client)
+    client.teleport = walker.walk_to
     try:
         return await _auto_collect_rewrite(self, client)
     finally:
-        mac_adapter.after_teleport_pause = 0.0
+        client.__dict__.pop("teleport", None)
+        emit("zone_search_done", legs=walker.legs, seconds=round(time.time() - walker.started))
 
 
 # The search visits each point 550 units under the ground "to avoid pull / detection".
