@@ -83,6 +83,11 @@ parser.add_argument("--status")
 parser.add_argument("--credentials-stdin", action="store_true")
 args = parser.parse_args()
 
+# Game text can hold characters the runtime's console encoding lacks; printing one must
+# never take a loop down (it did, in a spell training step, on 2026-11-24).
+for _stream in (sys.stdout, sys.stderr):
+    with contextlib.suppress(Exception):
+        _stream.reconfigure(errors="replace")
 EVENTS = open(args.events, "a", encoding="utf-8")
 mac_adapter.set_trail_file(os.path.join(os.path.dirname(os.path.abspath(args.events)), "actions.log"))
 state = {"stop": None, "phase": "starting"}
