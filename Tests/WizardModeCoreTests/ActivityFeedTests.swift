@@ -84,6 +84,25 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(error.title, "Error in combat_loop")
     }
 
+    func testEventsDescribeGearChanges() throws {
+        var memory = ActivityText.Memory()
+        let equipped = try XCTUnwrap(ActivityText.parseEvent(#"{"changes": ["Death flat damage 2 \u2192 5", "Resist 0.3% \u2192 0.4%"], "gain": 46.0, "item": "Helm of Nightmares", "page": 0, "presses": 1, "replaced": "Martyr's Hat", "row": 3, "slot": "Hat", "kind": "gear_equipped", "t": "2026-11-24T20:36:35.960Z", "verdict": "better"}"#))
+        let line = try XCTUnwrap(ActivityText.describeEvent(equipped.object, memory: &memory))
+        XCTAssertEqual(line.title, "Equipped Helm of Nightmares")
+        XCTAssertEqual(line.detail, "instead of Martyr's Hat · Death flat damage 2 → 5, Resist 0.3% → 0.4%")
+        let plan = try XCTUnwrap(ActivityText.describeEvent(["kind": "gear_plan", "swaps": [["equip": "Helm of Nightmares"], ["equip": "Sturdy Blade"]]], memory: &memory))
+        XCTAssertEqual(plan.title, "Gear check: better gear found")
+        XCTAssertEqual(plan.detail, "Helm of Nightmares, Sturdy Blade")
+        XCTAssertEqual(ActivityText.describeEvent(["kind": "gear_plan", "swaps": [[String: Any]]()], memory: &memory)?.title, "Gear check: best gear is already on")
+        let undone = try XCTUnwrap(ActivityText.describeEvent(["kind": "gear_undone", "item": "New Hat", "why": "nothing in the game's totals went up with New Hat on"], memory: &memory))
+        XCTAssertEqual(undone.category, .problem)
+        XCTAssertEqual(undone.title, "Took New Hat off again")
+        XCTAssertNil(ActivityText.describeEvent(["kind": "gear_stats", "item": "New Hat"], memory: &memory))
+        let done = try XCTUnwrap(ActivityText.describeEvent(["kind": "auto_equip_done", "complete": true, "changes": ["Health 702 → 732"]], memory: &memory))
+        XCTAssertEqual(done.title, "Gear change finished")
+        XCTAssertEqual(done.detail, "Health 702 → 732")
+    }
+
     func testHookWritesAreInstallsAtAttachAndRemovalsAtDetach() throws {
         var memory = ActivityText.Memory()
         let write: [(String, String)] = [("address", "0x1417f0cd0"), ("size", "816"), ("ok", "True")]

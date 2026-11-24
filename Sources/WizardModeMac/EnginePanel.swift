@@ -269,6 +269,21 @@ struct EnginePanel: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
+                    Card(title: "Gear", systemImage: nil) {
+                        Toggle(isOn: $session.flags.autoEquip) {
+                            OptionLabel(title: "Wear the best gear", detail: "Damage first, from what is in the backpack",
+                                        systemImage: "shield.lefthalf.filled", school: .balance)
+                        }
+                        Toggle(isOn: $session.flags.autoEquipDryRun) {
+                            Text("Dry run: only report what it would put on").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
+                        }
+                        .disabled(!session.flags.autoEquip).padding(.leading, 38)
+                        if session.flags.autoEquip, let note = session.status?.autoEquipNote, !note.isEmpty {
+                            Label(note, systemImage: "sparkles")
+                                .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.inkSoft)
+                                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                        }
+                    }
                     DeckSection(engineRunning: session.running)
                     loginCard
                     Text("Runs in the background on the official game. Changes apply at once. Stays in Wizard City, one wizard, no speed changes. It hooks the game client, which can get an account banned.")

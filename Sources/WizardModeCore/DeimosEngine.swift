@@ -17,13 +17,19 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     public var spellTraining: Bool
     /// While on, spell training goes to the trainer and reports what it would learn, but buys nothing.
     public var spellTrainingDryRun: Bool
+    /// Not in Deimos: wear the best hat, robe, boots, wand, athame, amulet and ring the wizard already owns.
+    public var autoEquip: Bool
+    /// While on, auto equip only reports what it would put on and never opens the backpack.
+    public var autoEquipDryRun: Bool
 
     public init(questing: Bool = true, combat: Bool = true, dialogue: Bool = true, sideQuests: Bool = true,
                 potions: Bool = true, healthGuard: Bool = true, restartFrozenGame: Bool = false,
-                spellTraining: Bool = false, spellTrainingDryRun: Bool = true) {
+                spellTraining: Bool = false, spellTrainingDryRun: Bool = true,
+                autoEquip: Bool = false, autoEquipDryRun: Bool = true) {
         self.questing = questing; self.combat = combat; self.dialogue = dialogue; self.sideQuests = sideQuests
         self.potions = potions; self.healthGuard = healthGuard; self.restartFrozenGame = restartFrozenGame
         self.spellTraining = spellTraining; self.spellTrainingDryRun = spellTrainingDryRun
+        self.autoEquip = autoEquip; self.autoEquipDryRun = autoEquipDryRun
     }
 
     public init(from decoder: Decoder) throws {
@@ -37,6 +43,8 @@ public struct EngineFlags: Codable, Equatable, Sendable {
         restartFrozenGame = try values.decodeIfPresent(Bool.self, forKey: .restartFrozenGame) ?? false
         spellTraining = try values.decodeIfPresent(Bool.self, forKey: .spellTraining) ?? false
         spellTrainingDryRun = try values.decodeIfPresent(Bool.self, forKey: .spellTrainingDryRun) ?? true
+        autoEquip = try values.decodeIfPresent(Bool.self, forKey: .autoEquip) ?? false
+        autoEquipDryRun = try values.decodeIfPresent(Bool.self, forKey: .autoEquipDryRun) ?? true
     }
 
     /// Starting values for `Engine/engine.py`. The control file carries later changes.
@@ -45,6 +53,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
             + (sideQuests ? [] : ["--no-side-quests"]) + (potions ? [] : ["--no-potions"])
             + (healthGuard ? [] : ["--no-health-guard"]) + (restartFrozenGame ? ["--restart-frozen-game"] : [])
             + (spellTraining ? ["--spell-training"] : []) + (spellTrainingDryRun ? [] : ["--spell-training-live"])
+            + (autoEquip ? ["--auto-equip"] : []) + (autoEquipDryRun ? [] : ["--auto-equip-live"])
     }
 }
 
@@ -85,6 +94,10 @@ public struct EngineStatus: Codable, Equatable, Sendable {
     public var spellTrainingDryRun: Bool?
     /// The last thing spell training did or found, for display.
     public var spellTrainingNote: String?
+    public var autoEquip: Bool?
+    public var autoEquipDryRun: Bool?
+    /// The last thing auto equip did or found, for display.
+    public var autoEquipNote: String?
 
     /// The toggles a running engine reports, over `base` for any it does not report.
     public func flags(over base: EngineFlags) -> EngineFlags {
@@ -92,7 +105,8 @@ public struct EngineStatus: Codable, Equatable, Sendable {
                     sideQuests: sideQuests ?? base.sideQuests, potions: potions ?? base.potions,
                     healthGuard: healthGuard ?? base.healthGuard, restartFrozenGame: restartFrozenGame ?? base.restartFrozenGame,
                     spellTraining: spellTraining ?? base.spellTraining,
-                    spellTrainingDryRun: spellTrainingDryRun ?? base.spellTrainingDryRun)
+                    spellTrainingDryRun: spellTrainingDryRun ?? base.spellTrainingDryRun,
+                    autoEquip: autoEquip ?? base.autoEquip, autoEquipDryRun: autoEquipDryRun ?? base.autoEquipDryRun)
     }
 
     /// A status file left behind by an engine that has exited or died is not "running".

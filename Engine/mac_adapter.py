@@ -691,6 +691,12 @@ async def rescue_if_underground(client, depth: float = 300.0):
     """
     position = await client.body.position()
     _zone, vertices = await _zone_vertices(client)
+    if "/Interiors/" in (_zone or ""):
+        # Inside buildings the navigation points are not the floor: the Fire and Storm
+        # schools have them about 450 units above it, so a wizard standing at the door was
+        # "lifted" to 551 again and again (2026-11-24). Rooms have no under-the-map to fall
+        # into, so the rescue stays out of them.
+        return None
     near = _nearby_vertices(vertices, position, 800.0)
     if not near:
         return None
