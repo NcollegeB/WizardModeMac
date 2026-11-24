@@ -205,7 +205,6 @@ struct ActivityLogView: View {
             .padding(.vertical, 10)
             .background(LogScrollPin(follow: $model.follow))
         }
-        .defaultScrollAnchor(.bottom)
         .overlay {
             if rows.isEmpty { emptyState }
         }
