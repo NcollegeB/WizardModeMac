@@ -49,7 +49,7 @@ struct WizardModeMain {
 }
 
 /// The same engine control as the window, for a terminal:
-/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off spellTraining=on spellTrainingDryRun=off autoLogin=on]`,
+/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off spellTraining=on spellTrainingDryRun=off autoEquip=on autoEquipDryRun=off autoLogin=on]`,
 /// `--engine-set <name>=on|off ...`,
 /// `--engine-status`, `--engine-stop`.
 enum EngineCommand {
@@ -68,6 +68,8 @@ enum EngineCommand {
             case "healthGuard": flags.healthGuard = value
             case "spellTraining": flags.spellTraining = value
             case "spellTrainingDryRun": flags.spellTrainingDryRun = value
+            case "autoEquip": flags.autoEquip = value
+            case "autoEquipDryRun": flags.autoEquipDryRun = value
             default: break
             }
         }
@@ -79,6 +81,10 @@ enum EngineCommand {
         func mark(_ value: Bool?) -> String { value == true ? "on" : "off" }
         var lines = ["Engine: \(status.phase)" + (status.recovering == true ? ", recovering health" : "") + (status.stopReason.map { " (\($0))" } ?? "") + (status.isLive() ? "" : " [not running]")]
         lines.append("Questing \(mark(status.questing)) · Combat \(mark(status.combat)) · Dialogue \(mark(status.dialogue)) · Side quests \(mark(status.sideQuests)) · Potions \(mark(status.potions))")
+        if status.autoEquip == true {
+            lines.append("Auto equip on" + (status.autoEquipDryRun == false ? "" : " (dry run)")
+                         + (status.autoEquipNote.flatMap { $0.isEmpty ? nil : " · \($0)" } ?? ""))
+        }
         if status.spellTraining == true {
             lines.append("Spell training on" + (status.spellTrainingDryRun == false ? "" : " (dry run)")
                          + (status.spellTrainingNote.flatMap { $0.isEmpty ? nil : " · \($0)" } ?? ""))
