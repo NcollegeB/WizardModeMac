@@ -31,9 +31,20 @@ FREEZE_RESTART_SECONDS = 180    # with "restart a frozen game" on, close the cli
 POPUP_ATTEMPTS = 3              # presses per sighting before the engine gives up and tells the user
 POPUP_RETRY_SECONDS = 4.0
 
-# Kinds the engine may act on. "modal" (an unknown box), "disconnected" and "reported" are only reported.
-# "reconnect" is the game's "Unable to find your zone on server" box: its Reconnect is pressed.
-CLOSABLE_KINDS = {"endorse", "friend", "invitation", "upsell", "reconnect"}
+# User rule, 2026-11-24: any box that pops up is closed. Every kind the app reports is pressed with
+# a safe close button and logged. "reconnect" is the game's "Unable to find your zone on server"
+# box: its Reconnect is pressed.
+CLOSABLE_KINDS = {"endorse", "friend", "invitation", "upsell", "reconnect", "modal", "disconnected", "reported"}
+# Generic boxes may belong to something the engine is doing itself (a spell trainer or shop
+# confirm). Those are answered within seconds, so these kinds are only pressed once a box has
+# stayed up this long.
+LINGER_KINDS = {"modal", "disconnected", "reported"}
+LINGER_SECONDS = 15.0
+# The user hears about these even though they are closed.
+NOTIFY_KINDS = {
+    "disconnected": "The game showed a disconnect message. The engine is closing it.",
+    "reported": "The game says another player reported your account. The engine closed the warning and carried on.",
+}
 # Pressed in this order of preference. Never Accept, Yes, Join, Buy or similar.
 CLOSE_LABELS = ("close", "not now", "no thanks", "no", "decline", "ignore", "cancel", "skip", "later",
                 "dismiss", "exit", "done", "x", "ok")
@@ -185,6 +196,8 @@ class Watch:
         self.popup_attempts = 0
         self.popup_last = 0.0
         self.popup_given_up = set()
+        self.popup_first_seen = {}
+        self.popup_notified = set()
         self.freeze_noticed = False
         self.freeze_restarted = False
         self.static_while_moving_noted = False
@@ -222,6 +235,9 @@ class Watch:
             return False
         if pid != self.popup_id:
             self.popup_id, self.popup_attempts, self.popup_last = pid, 0, float("-inf")
+        first = self.popup_first_seen.setdefault(pid, now)
+        if popup.get("kind") in LINGER_KINDS and now - first < LINGER_SECONDS:
+            return False
         return now - self.popup_last >= POPUP_RETRY_SECONDS
 
     def popup_pressed(self, now):
@@ -238,14 +254,16 @@ async def handle_popup(client, report, watch, emit, notify, now=None):
     """Close the pop-up the screen shows, if it is one the engine may close."""
     popup = (report or {}).get("popup")
     now = time.time() if now is None else now
+    if popup and "quest" in (popup.get("text") or "").lower():
+        return None  # quest boxes belong to the questing loop (user rule, 2026-11-24)
     if popup and popup.get("kind") not in CLOSABLE_KINDS and popup.get("id") != watch.popup_id:
         watch.popup_id = popup.get("id")
         emit("screen_popup_seen", kind=popup.get("kind"), text=(popup.get("text") or "")[:200])
-        if popup.get("kind") == "disconnected":
-            notify("The game shows a disconnect message. Your wizard may need a hand.")
-        elif popup.get("kind") == "reported":
-            notify("The game says your account was reported by another player. Check the game; the engine leaves this box alone.")
         return None
+    if popup and popup.get("kind") in NOTIFY_KINDS and popup.get("id") not in watch.popup_notified:
+        watch.popup_notified.add(popup.get("id"))
+        emit("screen_popup_seen", kind=popup.get("kind"), text=(popup.get("text") or "")[:200])
+        notify(NOTIFY_KINDS[popup["kind"]])
     if not watch.popup_due(popup, now):
         return None
     found = await find_popup(client.root_window, popup.get("text") or "")

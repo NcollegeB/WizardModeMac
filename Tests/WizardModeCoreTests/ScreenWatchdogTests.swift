@@ -45,7 +45,12 @@ final class ScreenWatchdogTests: XCTestCase {
             line("and could result in account suspension.", y: 0.5),
             line("OK", y: 0.6)]))
         XCTAssertEqual(popup.kind, "reported")
-        XCTAssertNil(popup.button, "the user decides; nothing is pressed")
+        XCTAssertEqual(popup.button, "OK")
+    }
+
+    func testQuestBoxesAreLeftToTheQuestingLoop() {
+        XCTAssertNil(PopupClassifier.classify([line("Choose your next quest", y: 0.35), line("Colossal Trouble", y: 0.45),
+                                               line("Diego the Duelmaster", y: 0.5), line("OK", y: 0.62)]))
     }
 
     func testUnknownCentredBoxIsOnlyAModal() throws {

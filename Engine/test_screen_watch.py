@@ -118,28 +118,54 @@ class Popups(unittest.TestCase):
         self.assertEqual(watch.popup_attempts, sw.POPUP_ATTEMPTS)
         self.assertEqual(len(notes), 1)
 
-    def test_unknown_boxes_are_only_reported(self):
-        root, _, _ = endorse_ui()
-        client, events, notes = FakeClient(root), [], []
+    def test_disconnect_box_notifies_then_closes_after_lingering(self):
+        ok = FakeWindow("okButton", "OK")
+        box = FakeWindow("MessageBoxModalWindow", children=[FakeWindow("txt", "You have been disconnected"), ok])
+        client, events, notes = FakeClient(FakeWindow("root", children=[box])), [], []
         report = {"popup": {"id": "p3", "kind": "disconnected", "text": "You have been disconnected"}}
-        run(sw.handle_popup(client, report, sw.Watch(), lambda k, **d: events.append(k), notes.append, now=1))
-        self.assertEqual(client.mouse_handler.clicked, [])
+        watch = sw.Watch()
+        run(sw.handle_popup(client, report, watch, lambda k, **d: events.append(k), notes.append, now=1))
+        self.assertEqual(client.mouse_handler.clicked, [], "generic boxes wait in case the engine owns them")
         self.assertEqual(events, ["screen_popup_seen"])
         self.assertEqual(len(notes), 1)
+        run(sw.handle_popup(client, report, watch, lambda k, **d: events.append(k), notes.append, now=1 + sw.LINGER_SECONDS))
+        self.assertEqual(client.mouse_handler.clicked, [ok])
+        self.assertEqual(events, ["screen_popup_seen", "screen_popup_closed"])
+        self.assertEqual(len(notes), 1)
 
-
-    def test_reported_box_notifies_and_is_never_clicked(self):
+    def test_reported_box_is_closed_with_ok_and_the_user_told(self):
         ok = FakeWindow("okButton", "OK")
         box = FakeWindow("MessageBoxModalWindow", children=[FakeWindow("txt", "YOU HAVE BEEN REPORTED!"), ok])
-        client, events, notes = FakeClient(FakeWindow("root", children=[box])), [], []
-        report = {"popup": {"id": "r", "kind": "reported", "text": "YOU HAVE BEEN REPORTED!"}}
+        client, notes = FakeClient(FakeWindow("root", children=[box])), []
+        report = {"popup": {"id": "r", "kind": "reported", "text": "YOU HAVE BEEN REPORTED!", "button": "OK"}}
         watch = sw.Watch()
         for t in (1, 10, 20):
-            run(sw.handle_popup(client, report, watch, lambda k, **d: events.append(k), notes.append, now=t))
-        self.assertEqual(client.mouse_handler.clicked, [])
-        self.assertEqual(events, ["screen_popup_seen"])
+            run(sw.handle_popup(client, report, watch, lambda k, **d: None, notes.append, now=t))
+        self.assertEqual(client.mouse_handler.clicked, [ok])
         self.assertEqual(len(notes), 1)
         self.assertIn("reported", notes[0])
+
+    def test_quest_boxes_are_never_pressed(self):
+        ok = FakeWindow("okButton", "OK")
+        box = FakeWindow("MessageBoxModalWindow", children=[FakeWindow("txt", "New Quest: Colossal Trouble"), ok])
+        client = FakeClient(FakeWindow("root", children=[box]))
+        report = {"popup": {"id": "q", "kind": "modal", "text": "New Quest: Colossal Trouble"}}
+        watch = sw.Watch()
+        for t in (0, 20, 40):
+            run(sw.handle_popup(client, report, watch, lambda k, **d: None, lambda t: None, now=t))
+        self.assertEqual(client.mouse_handler.clicked, [])
+
+    def test_modal_never_gets_yes(self):
+        yes, no = FakeWindow("yesButton", "Yes"), FakeWindow("noButton", "No")
+        box = FakeWindow("MessageBoxModalWindow", children=[FakeWindow("txt", "Are you sure?"), yes, no])
+        client = FakeClient(FakeWindow("root", children=[box]))
+        report = {"popup": {"id": "m", "kind": "modal", "text": "Are you sure?"}}
+        run(sw.handle_popup(client, report, sw.Watch(), lambda k, **d: None, lambda t: None, now=100))
+        run(sw.handle_popup(client, report, sw.Watch(), lambda k, **d: None, lambda t: None, now=100))
+        watch = sw.Watch()
+        for t in (0, sw.LINGER_SECONDS):
+            run(sw.handle_popup(client, report, watch, lambda k, **d: None, lambda t: None, now=t))
+        self.assertEqual(client.mouse_handler.clicked, [no])
 
 
 class Reconnect(unittest.TestCase):
