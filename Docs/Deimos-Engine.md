@@ -16,6 +16,7 @@
 | `Engine/engine.py` | Headless single-wizard Deimos: the combat, dialogue and questing loop bodies from `Deimos.py`, plus a watchdog, live toggles and a status file. |
 | `Sources/WizardModeCore/DeimosEngine.swift`, `Sources/WizardModeMac/EnginePanel.swift` | The app side: starts and stops the engine and shows the toggles and status. |
 | `Engine/park.py` | Finishes any duel and teleports to the current quest marker. Use it before leaving the wizard idle. |
+| `Engine/auto_equip.py`, `Engine/gear_chooser.py`, `Engine/gear_data.py`, `Tools/GameData/gear.py` | Auto equip: wear the best gear the wizard already owns (not in Deimos, off by default, dry run first). See [Auto-Equip.md](Auto-Equip.md). |
 | `Engine/probe_*.py`, `Engine/console.py` | Live checks and a developer console used during bring-up. |
 | `Tools/Evidence/monitor.swift` | Records the frontmost app, pointer position and the game's duel log lines during a trial. |
 

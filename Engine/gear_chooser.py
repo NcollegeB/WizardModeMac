@@ -1,0 +1,277 @@
+"""Which of the wizard's own items to wear. Pure: no game, no files.
+
+Every item is given one number, in "health points": what its stats are worth to this wizard
+compared to plain extra health. For each slot the eligible item with the highest number wins,
+and the item being worn stays unless another one beats it by a clear margin.
+
+The exchange rates (one percent of the wizard's health is called a "unit" below):
+- health: 1 point each; mana: 0.3 each;
+- damage for the wizard's school, or for all schools: 1.5 units per percent; flat damage 4 each;
+- resistance to all schools: 1 unit per percent; to one school: a seventh of that;
+- accuracy (own school or all): 1 unit per percent; armor piercing 0.6; power pip chance 0.6;
+- incoming healing 0.3 and outgoing healing 0.2 units per percent;
+- critical rating (own school or all) 0.1 unit per point, block 0.08 (one school: a seventh);
+- a starting pip is worth 8 units and a starting power pip 12;
+- an item card is worth 0.3 units per copy, up to seven copies;
+- stats for other schools, energy, fishing luck and the like count for nothing.
+Tying the percent stats to the wizard's own health keeps the comparison sensible at any
+level: 3% damage matters little next to +60 health at level 5 and a lot at level 60.
+
+An item is only ever chosen when the game's own requirements for it (level, school) are
+understood and met. A requirement of a kind this module does not know makes the item
+ineligible; it is never guessed at.
+"""
+import dataclasses
+
+from gear_data import SCHOOLS, SLOTS, Item
+
+MIN_UNIT_HEALTH = 400      # a new wizard's health; below this a unit would make percent stats worthless
+SWAP_MARGIN_POINTS = 1.0   # a swap must gain at least this much...
+SWAP_MARGIN_SHARE = 0.02   # ...and at least this share of what the worn item is worth
+
+# stat -> (points, in units?, counts for "all schools", counts for own school, share for one other school)
+_PER_SCHOOL = {
+    "Damage": (1.5, True, 1.0, 1.0, 0.0),
+    "FlatDamage": (4.0, False, 1.0, 1.0, 0.0),
+    "Accuracy": (1.0, True, 1.0, 1.0, 0.0),
+    "ArmorPiercing": (0.6, True, 1.0, 1.0, 0.0),
+    "CriticalHit": (0.1, True, 1.0, 1.0, 0.0),
+    "PipConversion": (0.03, True, 1.0, 1.0, 0.0),
+    "ReduceDamage": (1.0, True, 1.0, 1 / 7, 1 / 7),
+    "FlatReduceDamage": (2.0, False, 1.0, 1 / 7, 1 / 7),
+    "Block": (0.08, True, 1.0, 1 / 7, 1 / 7),
+}
+_PLAIN = {
+    "MaxHealth": (1.0, False),
+    "MaxMana": (0.3, False),
+    "PowerPip": (0.6, True),
+    "IncHealing": (0.3, True),
+    "Healing": (0.2, True),
+    "StunResistance": (0.05, True),
+    "ShadowPipRating": (0.03, True),
+}
+PIP_UNITS = 8.0
+POWER_PIP_UNITS = 12.0
+CARD_UNITS = 0.3
+CARD_COPIES_COUNTED = 7
+
+
+@dataclasses.dataclass
+class Owned:
+    """One item the wizard has: `gid` tells two copies of the same template apart."""
+    gid: int
+    item: Item
+    equipped: bool = False
+
+
+@dataclasses.dataclass
+class Rated:
+    owned: Owned
+    score: float
+    eligible: bool
+    why: str = ""        # why not eligible, when it is not
+    parts: dict = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass
+class Swap:
+    slot: str
+    new: Rated
+    old: Rated = None    # None when the slot is empty
+
+    @property
+    def gain(self) -> float:
+        return self.new.score - (self.old.score if self.old else 0.0)
+
+
+@dataclasses.dataclass
+class Plan:
+    swaps: list
+    slots: dict          # slot -> [Rated, ...], best first
+    level: int
+    school: str
+    health: int
+
+
+def unit(health) -> float:
+    return max(int(health or 0), MIN_UNIT_HEALTH) / 100.0
+
+
+def meets(node, level, school):
+    """True or False when the requirement is understood, None when it is not."""
+    if node is None:
+        return True
+    kind = node.get("kind")
+    if kind == "list":
+        result = None
+        for child in node.get("items") or []:
+            value = meets(child, level, school)
+            if value is None:
+                return None
+            if result is None:
+                result = value
+            elif child.get("join") == "OR":
+                result = result or value
+            else:
+                result = result and value
+        result = True if result is None else result
+    elif kind == "level":
+        wanted, compare = node.get("value"), node.get("compare")
+        if not isinstance(wanted, (int, float)) or level is None:
+            return None
+        table = {">=": level >= wanted, ">": level > wanted, "<=": level <= wanted, "<": level < wanted,
+                 "==": level == wanted, "!=": level != wanted}
+        if compare not in table:
+            return None
+        result = table[compare]
+    elif kind == "school":
+        if not school or not node.get("school"):
+            return None
+        result = node["school"].casefold() == school.casefold()
+    else:
+        return None
+    return (not result) if node.get("not") else result
+
+
+def required_level(node) -> int:
+    """The lowest level the item asks for, for showing; 0 when it asks for none."""
+    if not node:
+        return 0
+    if node.get("kind") == "level" and node.get("compare") in (">=", ">") and not node.get("not"):
+        return int(node.get("value") or 0) + (1 if node.get("compare") == ">" else 0)
+    return max([required_level(child) for child in node.get("items") or []] or [0])
+
+
+def eligible(item, level, school):
+    """(True, "") when this wizard may wear the item, else (False, why)."""
+    if item is None or item.slot not in SLOTS:
+        return False, "not gear for a slot this fills"
+    if school not in SCHOOLS:
+        return False, "the wizard's school is not known"
+    verdict = meets(item.requirements, level, school)
+    if verdict is None:
+        return False, "it has a requirement this cannot check"
+    if not verdict:
+        return False, describe_requirements(item.requirements) or "its requirements are not met"
+    return True, ""
+
+
+def describe_requirements(node) -> str:
+    if not node:
+        return ""
+    kind = node.get("kind")
+    if kind == "list":
+        parts = [describe_requirements(child) for child in node.get("items") or []]
+        text = ", ".join(part for part in parts if part)
+    elif kind == "level":
+        text = f"level {node.get('compare')} {node.get('value'):g}"
+    elif kind == "school":
+        text = f"{node.get('school')} only"
+    else:
+        text = "an unknown requirement"
+    return f"not ({text})" if node.get("not") and text else text
+
+
+def score(item, school, health):
+    """(points, {stat: points}) for this wizard. See the module text for the exchange rates."""
+    one = unit(health)
+    parts = {}
+    for key, value in (item.stats or {}).items():
+        stat_school, _, stat = key.rpartition(".")
+        if stat in _PER_SCHOOL:
+            points, in_units, for_all, for_own, for_other = _PER_SCHOOL[stat]
+            share = for_all if stat_school == "All" else for_own if stat_school == school else for_other if stat_school in SCHOOLS else 0.0
+            worth = value * points * share * (one if in_units else 1.0)
+        elif stat in _PLAIN and not stat_school:
+            points, in_units = _PLAIN[stat]
+            worth = value * points * (one if in_units else 1.0)
+        else:
+            worth = 0.0
+        if worth:
+            parts[key] = round(worth, 2)
+    if item.pips:
+        parts["pips"] = round(item.pips * PIP_UNITS * one, 2)
+    if item.power_pips:
+        parts["power pips"] = round(item.power_pips * POWER_PIP_UNITS * one, 2)
+    copies = min(sum((item.cards or {}).values()), CARD_COPIES_COUNTED)
+    if copies:
+        parts["item cards"] = round(copies * CARD_UNITS * one, 2)
+    return round(sum(parts.values()), 2), parts
+
+
+def rate(owned, level, school, health) -> Rated:
+    ok, why = eligible(owned.item, level, school)
+    points, parts = score(owned.item, school, health)
+    return Rated(owned=owned, score=points, eligible=ok, why=why, parts=parts)
+
+
+def plan(owned, level, school, health) -> Plan:
+    """What to put on. `owned` is every item carried or worn; only SLOTS are looked at."""
+    slots, swaps = {}, []
+    for slot in SLOTS:
+        rated = [rate(entry, level, school, health) for entry in owned if entry.item is not None and entry.item.slot == slot]
+        if not rated:
+            continue
+        # Best first. Among equals the worn one, then the higher-level one, then a fixed order.
+        rated.sort(key=lambda r: (-r.score, not r.owned.equipped, -required_level(r.owned.item.requirements), r.owned.gid))
+        slots[slot] = rated
+        worn = next((r for r in rated if r.owned.equipped), None)
+        best = next((r for r in rated if r.eligible and not r.owned.equipped), None)
+        if best is None:
+            continue
+        if worn is None:
+            if best.score > 0:
+                swaps.append(Swap(slot=slot, new=best))
+            continue
+        margin = max(SWAP_MARGIN_POINTS, abs(worn.score) * SWAP_MARGIN_SHARE)
+        if best.score - worn.score >= margin:
+            swaps.append(Swap(slot=slot, new=best, old=worn))
+    return Plan(swaps=swaps, slots=slots, level=level, school=school, health=health)
+
+
+def describe_stats(item) -> str:
+    """"+45 health, +3% Death damage, 1 pip" for logs and notes."""
+    from gear_data import PERCENT_STATS
+    words = {"MaxHealth": "health", "MaxMana": "mana", "PowerPip": "power pip chance", "ReduceDamage": "resist",
+             "FlatReduceDamage": "flat resist", "FlatDamage": "flat damage", "CriticalHit": "critical", "ArmorPiercing": "pierce",
+             "IncHealing": "incoming healing", "Healing": "outgoing healing", "StunResistance": "stun resist"}
+    out = []
+    for key, value in (item.stats or {}).items():
+        stat_school, _, stat = key.rpartition(".")
+        label = words.get(stat, stat.lower())
+        if stat_school and stat_school != "All":
+            label = f"{stat_school} {label}"
+        out.append(f"{value:+d}{'%' if stat in PERCENT_STATS else ''} {label}")
+    if item.pips:
+        out.append(f"{item.pips} pip" + ("s" if item.pips != 1 else ""))
+    if item.power_pips:
+        out.append(f"{item.power_pips} power pip" + ("s" if item.power_pips != 1 else ""))
+    copies = sum((item.cards or {}).values())
+    if copies:
+        out.append(f"{copies} item card" + ("s" if copies != 1 else ""))
+    return ", ".join(out) or "no stats"
+
+
+def swap_json(swap) -> dict:
+    return {"slot": swap.slot, "equip": swap.new.owned.item.name, "equipStats": describe_stats(swap.new.owned.item),
+            "equipScore": swap.new.score, "replace": swap.old.owned.item.name if swap.old else None,
+            "replaceStats": describe_stats(swap.old.owned.item) if swap.old else None,
+            "replaceScore": swap.old.score if swap.old else None, "gain": round(swap.gain, 2)}
+
+
+def plan_json(found) -> dict:
+    """The whole comparison, for the event log: every candidate, its number, and why not."""
+    table = {}
+    for slot, rated in found.slots.items():
+        table[slot] = [{"name": r.owned.item.name, "score": r.score, "worn": r.owned.equipped, "eligible": r.eligible,
+                        **({"why": r.why} if r.why else {}), "stats": describe_stats(r.owned.item)} for r in rated]
+    return {"level": found.level, "school": found.school, "health": found.health,
+            "swaps": [swap_json(swap) for swap in found.swaps], "slots": table}
+
+
+def describe(found) -> str:
+    if not found.swaps:
+        return "Best gear is already on"
+    return "; ".join(f"{s.slot}: {s.new.owned.item.name} ({describe_stats(s.new.owned.item)})"
+                     + (f" over {s.old.owned.item.name} ({describe_stats(s.old.owned.item)})" if s.old else "")
+                     for s in found.swaps)

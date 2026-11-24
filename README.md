@@ -12,6 +12,7 @@ WizardModeMac runs the actual Deimos v3.14.1 engine (teleport, quest targeting, 
 | Auto Questing | Verified live in the background with Deimos's teleport: several Unicorn Way objectives in one unattended run. Stays in Wizard City and stops at the Spiral door. |
 | Auto Dialogue | Verified live in the background, including accepting quests from NPCs. |
 | Health | Deimos's wisp and potion logic, plus a guard that rests below 70% health. |
+| Auto equip | Not in Deimos, off by default with a dry run first: wears the best gear the wizard already owns. See [Docs/Auto-Equip.md](Docs/Auto-Equip.md). |
 | App window | Live toggles for Questing, Combat and Dialogue, a status readout, Start and Stop. |
 
 It works by reading and writing the game client's memory, like Deimos does on Windows. That is against the game's terms of use and can get an account banned.
@@ -22,6 +23,7 @@ The app targets macOS 14 or later and builds with Swift 5.10 or later. The offic
 
 ```sh
 swift test
+python3 -m unittest discover -s Tests/EngineTests
 Tools/DeimosRuntime/prepare.sh
 ./scripts/build-app.sh
 open .build/WizardModeMac.app

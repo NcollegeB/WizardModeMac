@@ -7,7 +7,7 @@ unmodified Quester, SprintyCombat and combat config from the pinned source.
 
 usage: engine.py --events out.jsonl --stop stopfile [--questing] [--combat] [--dialogue]
                  [--no-side-quests] [--until-objective-changes] [--max-minutes N]
-                 [--control control.json] [--status status.json]
+                 [--control control.json] [--status status.json] [--auto-equip [--auto-equip-live]]
 
 --questing/--combat/--dialogue are the starting toggle values. While the engine
 runs, the control file can change them: {"questing": true, "combat": true,
@@ -23,6 +23,9 @@ Differences from Deimos on Windows, all intentional for this user:
 - questing stops instead of using a Spiral door or leaving Wizard City.
 Potions follow the Deimos defaults (use them, and buy refills in the Commons with
 in-game gold) unless --no-potions is given or the control file turns them off.
+- auto equip (not in Deimos, off unless --auto-equip): when the backpack or the level changes,
+  compare the gear the wizard owns and put on what is clearly better. A dry run that only
+  reports unless --auto-equip-live is given. See auto_equip.py.
 - health guard (not in Deimos, on unless --no-health-guard): below 70% health the
   wizard stops questing, collects health wisps, and rests where health regenerates
   (using the game's own dorm teleport if nothing else helps) until back at 95%.
@@ -42,6 +45,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bootstrap  # noqa: E402,F401
 import mac_adapter  # noqa: E402,F401
 import autologin  # noqa: E402
+import auto_equip  # noqa: E402
 
 from loguru import logger  # noqa: E402
 from wizwalker import XYZ, Keycode, utils  # noqa: E402
@@ -81,6 +85,8 @@ parser.add_argument("--max-minutes", type=float, default=30)
 parser.add_argument("--control")
 parser.add_argument("--status")
 parser.add_argument("--credentials-stdin", action="store_true")
+parser.add_argument("--auto-equip", action="store_true")
+parser.add_argument("--auto-equip-live", action="store_true")
 args = parser.parse_args()
 
 # Game text can hold characters the runtime's console encoding lacks; printing one must
@@ -93,6 +99,9 @@ mac_adapter.set_trail_file(os.path.join(os.path.dirname(os.path.abspath(args.eve
 state = {"stop": None, "phase": "starting"}
 flags = {"questing": args.questing, "combat": args.combat, "dialogue": args.dialogue, "sideQuests": not args.no_side_quests,
          "potions": not args.no_potions, "healthGuard": not args.no_health_guard}
+# Auto equip (auto_equip.py). Off unless asked for, and a dry run that only reports unless
+# --auto-equip-live is given or the control file says so.
+flags.update(autoEquip=args.auto_equip, autoEquipDryRun=not args.auto_equip_live)
 
 
 def emit(kind, **data):
@@ -110,6 +119,7 @@ def write_status(**fields):
             "recovering": recovery["active"], "autoLogin": bool(state.get("autoLogin")),
             "stuck": stuck["text"], "notice": state.get("notice")}
     body.update(flags)
+    body.update(auto_equip.status())
     body.update(fields)
     tmp = args.status + ".tmp"
     with contextlib.suppress(OSError):
@@ -290,6 +300,9 @@ async def leave_dorm(client) -> bool:
     return False
 
 
+auto_equip.configure(emit=emit, state=state, flags=flags, run_dir=os.path.dirname(os.path.abspath(args.events)))
+
+
 async def guarded_auto_quest_solo(self, *args_, **kwargs):
     if await self.client.zone_name() == DORM:
         await leave_dorm(self.client)
@@ -300,6 +313,8 @@ async def guarded_auto_quest_solo(self, *args_, **kwargs):
         await go_to_dorm(self.client, await self.client.stats.current_hitpoints())
         return
     if await health_guard(self.client):
+        return
+    if await auto_equip.step(self.client):
         return
     return await _auto_quest_solo(self, *args_, **kwargs)
 
@@ -1162,7 +1177,16 @@ async def popup_loop(client):
             continue
 
 
-LOOPS = (in_combat_loop, combat_loop, dialogue_loop, quest_menu_loop, popup_loop, questing_loop)
+async def auto_equip_loop(client):
+    """Auto equip while Questing is off. With Questing on it runs between quest steps instead
+    (guarded_auto_quest_solo), so a backpack visit and a teleport never overlap."""
+    while True:
+        await asyncio.sleep(3)
+        if not flags["questing"]:
+            await auto_equip.step(client)
+
+
+LOOPS = (in_combat_loop, combat_loop, dialogue_loop, quest_menu_loop, popup_loop, questing_loop, auto_equip_loop)
 
 
 def start_loops(client):

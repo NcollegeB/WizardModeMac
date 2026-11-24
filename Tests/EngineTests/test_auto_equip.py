@@ -1,0 +1,783 @@
+"""Offline tests for auto equip: the data reader, the chooser and the backpack visit.
+
+Nothing here touches the game. The object files are built in the test in the game's own
+format; a second group of tests reads the installed game's real files and is skipped when the
+game is not installed.
+
+Run: python3 -m unittest discover -s Tests/EngineTests
+"""
+import asyncio
+import os
+import struct
+import sys
+import tempfile
+import unittest
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "..", "Engine"))
+
+import auto_equip  # noqa: E402
+import gear_chooser as chooser  # noqa: E402
+import gear_data as data  # noqa: E402
+from gear_chooser import Owned  # noqa: E402
+from gear_data import Item  # noqa: E402
+
+
+# --- building object files in the game's format -------------------------------------------------
+
+class Bits:
+    """Writes the "BINd" layout: sizes in bits, a bool is one bit, headers start on a byte."""
+
+    def __init__(self):
+        self.buf, self.pos = bytearray(), 0
+
+    def align(self):
+        self.pos = (self.pos + 7) & ~7
+        assert len(self.buf) * 8 == self.pos
+
+    def raw(self, chunk):
+        self.align()
+        self.buf += chunk
+        self.pos += len(chunk) * 8
+
+    def value(self, value):
+        if isinstance(value, bool):
+            self.align()
+            self.buf.append(1 if value else 0)
+            self.pos += 1
+        elif isinstance(value, Obj):
+            self.obj(value)
+        elif isinstance(value, list):
+            self.raw(bytes([len(value) << 1]))
+            for entry in value:
+                self.obj(entry)
+        else:
+            self.raw(value)
+
+    def obj(self, obj):
+        self.align()
+        self.buf += struct.pack("<II", obj.kind, 0)
+        size_at, start = len(self.buf) - 4, self.pos + 32
+        self.pos += 64
+        for name, value in obj.fields:
+            begin = self.pos
+            self.align()
+            header = len(self.buf)
+            self.buf += struct.pack("<II", 0, name)
+            self.pos += 64
+            self.value(value)
+            struct.pack_into("<I", self.buf, header, self.pos - begin)
+        struct.pack_into("<I", self.buf, size_at, self.pos - start)
+
+
+class Obj:
+    def __init__(self, kind, *fields):
+        self.kind, self.fields = kind, list(fields)
+
+
+def text(value):
+    raw = value.encode()
+    return bytes([len(raw) << 1]) + raw
+
+
+def texts(*values):
+    return bytes([len(values) << 1]) + b"".join(text(v) for v in values)
+
+
+def i32(value):
+    return struct.pack("<i", value)
+
+
+def f32(value):
+    return struct.pack("<f", value)
+
+
+def file_bytes(obj):
+    writer = Bits()
+    writer.buf += b"BINd" + struct.pack("<I", 7)
+    writer.pos = 64
+    writer.obj(obj)
+    return bytes(writer.buf)
+
+
+def stat(name, value):
+    return Obj(data.T_STAT_EFFECT, (data.P_EFFECT_NAME, text(name)), (data.P_STAT_VALUE, i32(value)))
+
+
+def level_req(level, compare="OPERATOR_GREATER_THAN_EQ", negate=False):
+    return Obj(data.T_REQ_LEVEL, (data.P_REQ_NOT, negate), (data.P_REQ_JOIN, text("ROP_AND")), (data.P_REQ_NUMBER, f32(level)),
+               (data.P_REQ_COMPARE, text(compare)), (data.P_REQ_SCHOOL, text("Fire")))
+
+
+def school_req(school, negate=False, join="ROP_AND"):
+    return Obj(data.T_REQ_SCHOOL, (data.P_REQ_NOT, negate), (data.P_REQ_JOIN, text(join)), (data.P_REQ_SCHOOL, text(school)))
+
+
+def req_list(*children):
+    return Obj(data.T_REQ_LIST, (data.P_REQ_NOT, False), (data.P_REQ_JOIN, text("ROP_AND")), (data.P_REQ_CHILDREN, list(children)))
+
+
+def item_file(template_id, name, slot, effects, requirements=None, school="Death", extra_words=()):
+    fields = [(data.P_OBJECT_NAME, text(name)), (data.P_TEMPLATE_ID, i32(template_id)),
+              (data.P_ADJECTIVES, texts(name + ".AdjRef", slot, *extra_words)), (0x56E57813, False),
+              (data.P_DISPLAY_KEY, text("WizardEquipment_" + name))]
+    if requirements is not None:
+        fields.append((data.P_REQUIREMENTS, requirements))
+    fields += [(data.P_EFFECTS, list(effects)), (data.P_SCHOOL, text(school))]
+    return file_bytes(Obj(data.T_ITEM, *fields))
+
+
+def wad_bytes(files):
+    names = list(files)
+    table_size = sum(21 + len(name) + 1 for name in names)
+    offset = 5 + 8 + 1 + table_size
+    table, body = b"", b""
+    for name in names:
+        packed = zlib.compress(files[name])
+        table += struct.pack("<IIIBII", offset + len(body), len(files[name]), len(packed), 1, 0, len(name) + 1) + name.encode() + b"\0"
+        body += packed
+    return b"KIWAD" + struct.pack("<II", 2, len(names)) + b"\0" + table + body
+
+
+def manifest_bytes(entries):
+    payload = b"\x01\x02\x03\x04"
+    for template_id, name in entries:
+        payload += data.M_FILE_NAME + text(name) + b"\x60\x00\x00\x00" + data.M_TEMPLATE_ID + struct.pack("<I", template_id) + b"\x44\xd6\x3c\x43"
+    return b"BINd" + struct.pack("<I", 0x0F) + b"\x01" + struct.pack("<I", len(payload)) + zlib.compress(payload)
+
+
+def lang_bytes(entries):
+    lines = ["header"]
+    for key, shown in entries.items():
+        lines += [key, "0", shown]
+    return ("\r\n".join(lines) + "\r\n").encode("utf-16")
+
+
+# --- gear_data ----------------------------------------------------------------------------------
+
+class ReadingItems(unittest.TestCase):
+    def test_an_item_file_becomes_an_item(self):
+        raw = item_file(4697, "Athame-T1-010", "Athame",
+                        [stat("CanonicalMaxMana", 9), stat("CanonicalMaxHealth", 11), stat("CanonicalDeathDamage", 103),
+                         stat("CanonicalAllReduceDamage", 102), stat("CanonicalPowerPip", 105), stat("CanonicalAllBlock", 1),
+                         stat("CanonicalLifeHealing", 108), stat("CanonicalIncHealing", 96),
+                         Obj(data.T_PIPS_EFFECT, (data.P_EFFECT_NAME, text("StartingPips")), (data.P_PIPS, i32(1)), (data.P_POWER_PIPS, i32(0))),
+                         Obj(data.T_SPELL_EFFECT, (data.P_EFFECT_NAME, text("ProvideSpell")), (data.P_SPELL_NAME, text("Wand Hit")),
+                             (data.P_SPELL_COPIES, i32(5))),
+                         Obj(0x740998AB, (data.P_EFFECT_NAME, text("SpeedBuff")), (0x01EFF512, i32(4)))],
+                        req_list(level_req(5), school_req("Death")), extra_words=("FLAG_NoAuction",))
+        item = data.parse_item(data.load_object(raw), "Offset Dagger")
+        self.assertEqual((item.template_id, item.object_name, item.name, item.slot, item.school),
+                         (4697, "Athame-T1-010", "Offset Dagger", "Athame", "Death"))
+        self.assertEqual(item.stats, {"MaxMana": 9, "MaxHealth": 11, "Death.Damage": 3, "All.ReduceDamage": 2, "PowerPip": 5,
+                                      "All.Block": 1, "Healing": 8, "IncHealing": -4})
+        self.assertEqual((item.pips, item.power_pips, item.cards), (1, 0, {"Wand Hit": 5}))
+        self.assertEqual(item.other_effects, ["SpeedBuff"])
+        self.assertEqual(item.flags, ["FLAG_NoAuction"])
+        self.assertEqual(item.requirements["kind"], "list")
+        self.assertEqual([(node["kind"], node.get("value"), node.get("school")) for node in item.requirements["items"]],
+                         [("level", 5.0, None), ("school", None, "Death")])
+        self.assertEqual(Item.from_json(item.to_json()), item, "an item survives the cache file")
+
+    def test_the_number_one_is_not_taken_for_an_empty_string(self):
+        # 01 00 00 00 is the number 1 and also a valid empty long string; a reader that guesses reads it wrong.
+        item = data.parse_item(data.load_object(item_file(7, "Ring-1", "Ring", [stat("CanonicalAllBlock", 1)])))
+        self.assertEqual(item.stats, {"All.Block": 1})
+
+    def test_a_stored_zero_percent_is_no_effect(self):
+        item = data.parse_item(data.load_object(item_file(7, "Ring-1", "Ring", [stat("CanonicalAllReduceDamage", 0)])))
+        self.assertEqual(item.stats, {"All.ReduceDamage": 0})
+
+    def test_things_that_are_not_gear_get_no_gear_slot(self):
+        for slot in ("Deck", "Pet", "Mount", "Housing"):
+            item = data.parse_item(data.load_object(item_file(9, "Thing", slot, [])))
+            self.assertNotIn(item.slot, data.SLOTS)
+
+    def test_unknown_requirements_are_kept_as_unknown(self):
+        odd = Obj(0x387E3881, (data.P_REQ_NOT, False), (data.P_REQ_JOIN, text("ROP_AND")), (0x8319347D, text("FEMALE")))
+        item = data.parse_item(data.load_object(item_file(9, "Hat-9", "Hat", [], req_list(level_req(1), odd))))
+        self.assertEqual(item.requirements["items"][1]["kind"], "unknown")
+
+    def test_split_stat(self):
+        self.assertEqual(data.split_stat("CanonicalDeathDamage"), ("Death", "Damage"))
+        self.assertEqual(data.split_stat("CanonicalAllReduceDamage"), ("All", "ReduceDamage"))
+        self.assertEqual(data.split_stat("CanonicalMaxHealth"), ("", "MaxHealth"))
+        self.assertEqual(data.split_stat("CanonicalLifeHealing"), ("", "Healing"), "outgoing healing is not a Life stat")
+        self.assertEqual(data.split_stat("CanonicalLifeDamage"), ("Life", "Damage"))
+        self.assertEqual(data.split_stat("CanonicalIncHealing"), ("", "IncHealing"))
+        self.assertEqual(data.split_stat("CanonicalShadowPipRating"), ("", "ShadowPipRating"))
+        self.assertEqual(data.split_stat("CanonicalShadowDamage"), ("Shadow", "Damage"))
+
+
+class TheLibrary(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        files = {
+            "ObjectData/Hats/Hat-1.xml": item_file(101, "Hat-1", "Hat", [stat("CanonicalMaxHealth", 30)], req_list(level_req(5))),
+            "ObjectData/Hats/Hat-2.xml": item_file(102, "Hat-2", "Hat", [stat("CanonicalMaxHealth", 60)], req_list(level_req(10))),
+            "ObjectData/Wrong.xml": item_file(999, "Wrong", "Hat", []),
+            "ObjectData/Other.xml": b"<Objects></Objects>",
+            "TemplateManifest.xml": manifest_bytes([(1, "ObjectData/Other.xml"), (101, "ObjectData/Hats/Hat-1.xml"),
+                                                    (102, "ObjectData/Hats/Hat-2.xml"), (103, "ObjectData/Wrong.xml"),
+                                                    (104, "ObjectData/Missing.xml")]),
+            "Locale/en-US/WizardEquipment.lang": lang_bytes({"Hat-1": "Cap of Vigor", "Hat-2": "Helm of Might"}),
+        }
+        with open(os.path.join(self.folder.name, "Root.wad"), "wb") as f:
+            f.write(wad_bytes(files))
+        self.cache = os.path.join(self.folder.name, "gear-cache.json")
+
+    def test_items_are_found_by_template_id_and_named_in_english(self):
+        library = data.GearLibrary(self.folder.name, self.cache)
+        self.assertTrue(library.available())
+        hat = library.item(102)
+        self.assertEqual((hat.name, hat.slot, hat.stats, hat.file), ("Helm of Might", "Hat", {"MaxHealth": 60}, "ObjectData/Hats/Hat-2.xml"))
+        self.assertEqual(library.item(101).name, "Cap of Vigor")
+        self.assertIsNone(library.item(1), "a file that is not an object file is not an item")
+        self.assertIsNone(library.item(103), "a file whose own id differs from the manifest's is not trusted")
+        self.assertIsNone(library.item(104), "a manifest entry with no file")
+        self.assertIsNone(library.item(55555), "an id the manifest does not list")
+        library.close()
+
+    def test_the_cache_is_used_and_dropped_when_the_game_updates(self):
+        first = data.GearLibrary(self.folder.name, self.cache)
+        first.item(102)
+        first.item(55555)
+        first.close()
+        second = data.GearLibrary(self.folder.name, self.cache)
+        second._root = lambda: self.fail("the archive was opened although the cache had the answer")
+        self.assertEqual(second.item(102).name, "Helm of Might")
+        self.assertIsNone(second.item(55555))
+        with open(os.path.join(self.folder.name, "Root.wad"), "ab") as f:
+            f.write(b"\0")  # a game update: the archive changed
+        third = data.GearLibrary(self.folder.name, self.cache)
+        self.assertEqual(third._items, {})
+        self.assertEqual(third.item(101).name, "Cap of Vigor")
+        third.close()
+
+    def test_no_game_data_means_not_available(self):
+        empty = tempfile.TemporaryDirectory()
+        self.addCleanup(empty.cleanup)
+        found = data.find_game_data
+        data.find_game_data = lambda explicit=None: None
+        self.addCleanup(setattr, data, "find_game_data", found)
+        library = data.GearLibrary(empty.name)
+        self.assertFalse(library.available())
+        self.assertIsNone(library.item(101))
+
+
+@unittest.skipUnless(data.find_game_data(), "the game is not installed on this machine")
+class TheInstalledGame(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.library = data.GearLibrary()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.library.close()
+
+    def test_an_item_whose_card_is_well_known(self):
+        robe = self.library.item(819563)
+        self.assertEqual((robe.name, robe.slot, robe.school), ("Hades' Armor of Mortality", "Robe", "Death"))
+        self.assertEqual(robe.stats, {"MaxHealth": 479, "Death.Damage": 20, "PowerPip": 8, "Death.CriticalHit": 83,
+                                      "All.ArmorPiercing": 4, "Healing": 8, "Death.Accuracy": 2})
+        self.assertEqual(chooser.eligible(robe, 90, "Death"), (True, ""))
+        self.assertFalse(chooser.eligible(robe, 89, "Death")[0])
+        self.assertFalse(chooser.eligible(robe, 130, "Fire")[0])
+
+    def test_a_wand_with_a_pip_and_cards(self):
+        staff = self.library.item(819698)
+        self.assertEqual((staff.slot, staff.pips, staff.power_pips, staff.cards), ("Weapon", 1, 0, {"Wand-Storm-Zeus-L30": 5}))
+
+    def test_a_sample_of_every_kind_of_item_reads(self):
+        root = self.library._root()
+        names = sorted(name for name in root.files if name.startswith("ObjectData/") and name.endswith(".xml"))[::97]
+        slots, unknown = {}, 0
+        for name in names:
+            raw = root.read(name)
+            if raw[:4] != b"BINd":
+                continue
+            item = data.parse_item(data.load_object(raw), file=name)
+            slots[item.slot] = slots.get(item.slot, 0) + 1
+            if item.slot in data.SLOTS:
+                self.assertTrue(all(isinstance(value, int) and abs(value) < 5000 for value in item.stats.values()), (name, item.stats))
+                unknown += chooser.meets(item.requirements, 200, "Death") is None
+        self.assertGreater(sum(slots.get(slot, 0) for slot in data.SLOTS), 100)
+        self.assertLess(unknown, 20, "requirements of gear are nearly always level and school")
+
+
+# --- gear_chooser -------------------------------------------------------------------------------
+
+def gear(name, slot="Hat", level=1, school=None, stats=None, pips=0, power_pips=0, cards=None, requirements="auto", template=0):
+    if requirements == "auto":
+        nodes = [{"kind": "level", "compare": ">=", "value": float(level), "not": False, "join": "AND"}]
+        if school:
+            nodes.append({"kind": "school", "school": school, "not": False, "join": "AND"})
+        requirements = {"kind": "list", "not": False, "join": "AND", "items": nodes}
+    return Item(template_id=template or abs(hash(name)) % 100000 + 1, object_name=name, name=name, slot=slot, school=school or "All",
+                requirements=requirements, stats=dict(stats or {}), pips=pips, power_pips=power_pips, cards=dict(cards or {}))
+
+
+class Requirements(unittest.TestCase):
+    def test_level_and_school(self):
+        hat = gear("Hat", level=10, school="Death")
+        self.assertEqual(chooser.eligible(hat, 10, "Death"), (True, ""))
+        self.assertEqual(chooser.eligible(hat, 9, "Death"), (False, "level >= 10, Death only"))
+        self.assertFalse(chooser.eligible(hat, 10, "Fire")[0])
+        self.assertEqual(chooser.required_level(hat.requirements), 10)
+
+    def test_no_requirements_at_all(self):
+        self.assertTrue(chooser.eligible(gear("Hat", requirements=None), 1, "Death")[0])
+
+    def test_inverted_and_joined_requirements(self):
+        not_fire = {"kind": "school", "school": "Fire", "not": True, "join": "AND"}
+        self.assertTrue(chooser.meets(not_fire, 5, "Death"))
+        self.assertFalse(chooser.meets(not_fire, 5, "Fire"))
+        either = {"kind": "list", "not": False, "join": "AND", "items": [
+            {"kind": "school", "school": "Fire", "not": False, "join": "AND"},
+            {"kind": "school", "school": "Death", "not": False, "join": "OR"}]}
+        self.assertTrue(chooser.meets(either, 5, "Death"))
+        self.assertFalse(chooser.meets(either, 5, "Ice"))
+
+    def test_what_cannot_be_checked_is_never_eligible(self):
+        odd = {"kind": "list", "not": False, "join": "AND", "items": [{"kind": "unknown", "type": "0x387e3881", "not": False, "join": "AND"}]}
+        self.assertIsNone(chooser.meets(odd, 50, "Death"))
+        self.assertEqual(chooser.eligible(gear("Hat", requirements=odd), 50, "Death"), (False, "it has a requirement this cannot check"))
+        strange = {"kind": "level", "compare": "?", "value": 5.0, "not": False, "join": "AND"}
+        self.assertIsNone(chooser.meets(strange, 50, "Death"))
+        self.assertFalse(chooser.eligible(gear("Hat"), 50, None)[0], "an unread school makes nothing eligible")
+
+    def test_only_the_seven_gear_slots(self):
+        for slot in ("Deck", "Pet", "Mount", ""):
+            self.assertFalse(chooser.eligible(gear("Thing", slot=slot), 50, "Death")[0])
+
+
+class Scoring(unittest.TestCase):
+    def test_health_is_the_yardstick(self):
+        self.assertEqual(chooser.score(gear("Hat", stats={"MaxHealth": 45}), "Death", 700)[0], 45)
+        self.assertEqual(chooser.score(gear("Hat", stats={"MaxHealth": 45, "MaxMana": 10}), "Death", 700)[0], 48)
+
+    def test_percent_stats_scale_with_the_wizards_health(self):
+        low = chooser.score(gear("Hat", stats={"Death.Damage": 3}), "Death", 700)[0]
+        high = chooser.score(gear("Hat", stats={"Death.Damage": 3}), "Death", 3000)[0]
+        self.assertAlmostEqual(low, 3 * 1.5 * 7.0)
+        self.assertAlmostEqual(high, 3 * 1.5 * 30.0)
+        self.assertEqual(chooser.unit(120), 4.0, "a brand new wizard's percent stats are not worth nothing")
+
+    def test_other_schools_stats_count_for_nothing(self):
+        self.assertEqual(chooser.score(gear("Hat", stats={"Fire.Damage": 9, "Fire.Accuracy": 5, "Storm.CriticalHit": 40}), "Death", 700)[0], 0)
+        self.assertGreater(chooser.score(gear("Hat", stats={"All.Damage": 2}), "Death", 700)[0], 0)
+        own = chooser.score(gear("Hat", stats={"Death.ReduceDamage": 7}), "Death", 700)[0]
+        other = chooser.score(gear("Hat", stats={"Fire.ReduceDamage": 7}), "Death", 700)[0]
+        everything = chooser.score(gear("Hat", stats={"All.ReduceDamage": 7}), "Death", 700)[0]
+        self.assertAlmostEqual(own, other)
+        self.assertAlmostEqual(everything, own * 7, places=1)
+
+    def test_pips_and_cards(self):
+        points, parts = chooser.score(gear("Wand", slot="Weapon", pips=1, power_pips=1, cards={"Hit": 6, "Other": 6}), "Death", 1000)
+        self.assertEqual(parts, {"pips": 80.0, "power pips": 120.0, "item cards": 21.0})
+        self.assertEqual(points, 221.0)
+
+    def test_a_negative_stat_counts_against_the_item(self):
+        self.assertLess(chooser.score(gear("Hat", stats={"MaxHealth": 10, "Death.Damage": -5}), "Death", 700)[0], 0)
+
+    def test_describe_stats(self):
+        hat = gear("Hat", stats={"MaxHealth": 45, "Death.Damage": 3, "All.ReduceDamage": 2, "PowerPip": 5, "All.Block": 12}, pips=1, cards={"Hit": 5})
+        self.assertEqual(chooser.describe_stats(hat), "+45 health, +3% Death damage, +2% resist, +5% power pip chance, +12 block, 1 pip, 5 item cards")
+        self.assertEqual(chooser.describe_stats(gear("Hat")), "no stats")
+
+
+class Planning(unittest.TestCase):
+    def plan(self, owned, level=10, school="Death", health=700):
+        return chooser.plan(owned, level, school, health)
+
+    def test_a_clearly_better_item_replaces_the_worn_one(self):
+        worn = Owned(1, gear("Old Hat", stats={"MaxHealth": 20}), True)
+        better = Owned(2, gear("New Hat", level=10, stats={"MaxHealth": 60}))
+        found = self.plan([worn, better])
+        self.assertEqual([(s.slot, s.new.owned.gid, s.old.owned.gid, s.gain) for s in found.swaps], [("Hat", 2, 1, 40.0)])
+        self.assertEqual(chooser.describe(found), "Hat: New Hat (+60 health) over Old Hat (+20 health)")
+
+    def test_nothing_changes_for_a_gain_inside_the_margin(self):
+        worn = Owned(1, gear("Old Hat", stats={"MaxHealth": 60}), True)
+        same = Owned(2, gear("Twin Hat", stats={"MaxHealth": 60}))
+        hair_better = Owned(3, gear("Hair Better", stats={"MaxHealth": 61}))
+        self.assertEqual(self.plan([worn, same]).swaps, [])
+        self.assertEqual(self.plan([worn, same, hair_better]).swaps, [], "one point on sixty is under the two percent margin")
+        self.assertEqual(chooser.describe(self.plan([worn, same])), "Best gear is already on")
+
+    def test_too_high_a_level_or_another_school_is_passed_over(self):
+        worn = Owned(1, gear("Old Hat", stats={"MaxHealth": 20}), True)
+        too_high = Owned(2, gear("Level 15 Hat", level=15, stats={"MaxHealth": 200}))
+        wrong_school = Owned(3, gear("Fire Hat", school="Fire", stats={"MaxHealth": 150}))
+        fine = Owned(4, gear("Fine Hat", level=8, school="Death", stats={"MaxHealth": 40}))
+        found = self.plan([worn, too_high, wrong_school, fine])
+        self.assertEqual([s.new.owned.gid for s in found.swaps], [4])
+        table = {r.owned.gid: (r.eligible, r.why) for r in found.slots["Hat"]}
+        self.assertEqual(table[2], (False, "level >= 15"))
+        self.assertEqual(table[3], (False, "level >= 1, Fire only"))
+        self.assertEqual([s.new.owned.gid for s in self.plan([worn, too_high, wrong_school, fine], level=15).swaps], [2])
+
+    def test_an_empty_slot_is_filled(self):
+        ring = Owned(5, gear("Ring", slot="Ring", stats={"MaxHealth": 12}))
+        useless = Owned(6, gear("Plain Ring", slot="Ring"))
+        found = self.plan([ring, useless])
+        self.assertEqual([(s.slot, s.new.owned.gid, s.old) for s in found.swaps], [("Ring", 5, None)])
+        self.assertEqual(self.plan([useless]).swaps, [], "an item worth nothing is not put on for the sake of it")
+
+    def test_each_slot_is_decided_on_its_own_and_decks_are_left_alone(self):
+        owned = [Owned(1, gear("Hat A", stats={"MaxHealth": 10}), True), Owned(2, gear("Hat B", stats={"MaxHealth": 50})),
+                 Owned(3, gear("Robe A", slot="Robe", stats={"MaxHealth": 90}), True), Owned(4, gear("Robe B", slot="Robe", stats={"MaxHealth": 40})),
+                 Owned(5, gear("Deck A", slot="Deck"), True), Owned(6, gear("Deck B", slot="Deck", stats={"MaxHealth": 500})),
+                 Owned(7, gear("Pet", slot="Pet", stats={"MaxHealth": 500}))]
+        found = self.plan(owned)
+        self.assertEqual([(s.slot, s.new.owned.gid) for s in found.swaps], [("Hat", 2)])
+        self.assertEqual(sorted(found.slots), ["Hat", "Robe"])
+
+    def test_a_worn_item_this_cannot_check_is_still_compared_by_its_stats(self):
+        odd = {"kind": "unknown", "type": "0x1", "not": False, "join": "AND"}
+        worn = Owned(1, gear("Odd Hat", requirements=odd, stats={"MaxHealth": 80}), True)
+        weaker = Owned(2, gear("Weaker Hat", stats={"MaxHealth": 50}))
+        stronger = Owned(3, gear("Stronger Hat", stats={"MaxHealth": 120}))
+        self.assertEqual(self.plan([worn, weaker]).swaps, [])
+        self.assertEqual([s.new.owned.gid for s in self.plan([worn, weaker, stronger]).swaps], [3])
+
+    def test_damage_beats_a_little_health_only_when_it_is_worth_more(self):
+        worn = Owned(1, gear("Health Hat", stats={"MaxHealth": 40}), True)
+        damage = Owned(2, gear("Damage Hat", school="Death", stats={"Death.Damage": 3, "MaxHealth": 15}))
+        self.assertEqual([s.new.owned.gid for s in self.plan([worn, damage], health=700).swaps], [2])   # 15 + 31.5 > 40
+        self.assertEqual(self.plan([worn, damage], health=400).swaps, [])                                # 15 + 18 < 40
+
+    def test_the_plan_as_json_lists_every_candidate(self):
+        found = self.plan([Owned(1, gear("Old Hat", stats={"MaxHealth": 20}), True), Owned(2, gear("Level 30 Hat", level=30, stats={"MaxHealth": 99}))])
+        body = chooser.plan_json(found)
+        self.assertEqual(body["swaps"], [])
+        self.assertEqual([(row["name"], row["worn"], row["eligible"]) for row in body["slots"]["Hat"]],
+                         [("Level 30 Hat", False, False), ("Old Hat", True, True)])
+
+
+# --- auto_equip ---------------------------------------------------------------------------------
+
+class FakeLibrary:
+    def __init__(self, items):
+        self.items = items
+
+    def available(self):
+        return True
+
+    def item(self, template):
+        return self.items.get(template)
+
+    def save_cache(self):
+        pass
+
+
+class FakeGame:
+    """A backpack: per slot a list of rows (gids, eight to a page) in the order the tab shows them."""
+
+    def __init__(self, things, level=10, school="Death", health=700):
+        self.things = {gid: dict(entry) for gid, entry in things.items()}   # gid -> {"item", "worn"}
+        self.level_, self.school_, self.health_ = level, school, health
+        self.rows = {}
+        for gid, entry in self.things.items():
+            self.rows.setdefault(entry["item"].slot, []).append(gid)
+        self.open, self.tab, self.page_index, self.selected = False, None, 0, None
+        self.is_free, self.mobs, self.box, self.opens_ok, self.refuses = True, False, False, True, set()
+        self.log, self.zone_ = [], "WizardCity/WC_Hub"
+        self.unreadable = False
+        self.resort = False
+
+    def worn(self, slot):
+        return next((gid for gid, e in self.things.items() if e["worn"] and e["item"].slot == slot), None)
+
+    async def free(self):
+        return self.is_free
+
+    async def zone(self):
+        return self.zone_
+
+    async def level(self):
+        return self.level_
+
+    async def max_health(self):
+        return self.health_
+
+    async def school(self):
+        return 78318724, self.school_
+
+    async def raw_items(self):
+        if self.unreadable:
+            return None
+        return [{"gid": gid, "template": e["item"].template_id, "worn": e["worn"]} for gid, e in self.things.items()]
+
+    async def mobs_near(self, _distance):
+        return self.mobs
+
+    async def message_box(self):
+        return self.box
+
+    async def prepare(self):
+        return []
+
+    async def backpack_open(self):
+        return self.open
+
+    async def open_backpack(self):
+        self.log.append("open")
+        self.open = self.opens_ok
+        return self.open
+
+    async def close_backpack(self):
+        if self.open:
+            self.log.append("close")
+        self.open = False
+        return True
+
+    async def show_slot(self, slot):
+        self.log.append(f"tab {slot}")
+        self.tab, self.page_index, self.selected = slot, 0, None
+        return True
+
+    def _shown(self):
+        rows = self.rows.get(self.tab, [])
+        return rows[self.page_index * 8:self.page_index * 8 + 8]
+
+    async def first_page(self):
+        self.page_index = 0
+
+    async def next_page(self):
+        if (self.page_index + 1) * 8 < len(self.rows.get(self.tab, [])):
+            self.page_index += 1
+            self.selected = None
+            return True
+        return False
+
+    async def row_count(self):
+        return 8
+
+    async def select_row(self, row):
+        shown = self._shown()
+        self.selected = shown[row] if row < len(shown) else None
+
+    async def equip_ready(self):
+        return self.selected is not None
+
+    async def press_equip(self):
+        gid = self.selected
+        self.log.append(f"equip {gid}")
+        if gid is None or gid in self.refuses:
+            return
+        entry = self.things[gid]
+        if entry["worn"]:
+            entry["worn"] = False
+            return
+        for other in self.things.values():
+            if other["worn"] and other["item"].slot == entry["item"].slot:
+                other["worn"] = False
+        entry["worn"] = True
+
+
+class Visits(unittest.TestCase):
+    def setUp(self):
+        self.events = []
+        self.state, self.flags = {}, {"autoEquip": True, "autoEquipDryRun": False}
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        auto_equip.configure(emit=lambda kind, **body: self.events.append((kind, body)), state=self.state, flags=self.flags,
+                             run_dir=self.folder.name)
+        self.clock = [1000.0]
+
+        async def no_sleep(_seconds):
+            self.clock[0] += 0.01
+
+        self.addCleanup(setattr, auto_equip, "_sleep", auto_equip._sleep)
+        self.addCleanup(setattr, auto_equip, "_now", auto_equip._now)
+        auto_equip._sleep = no_sleep
+        auto_equip._now = lambda: self.clock[0]
+
+    def game(self, *entries, **settings):
+        """entries: (gid, item, worn). Rows of a tab are in the order given."""
+        things = {gid: {"item": item, "worn": worn} for gid, item, worn in entries}
+        auto_equip._run["library"] = FakeLibrary({item.template_id: item for _gid, item, _worn in entries})
+        return FakeGame(things, **settings)
+
+    def step(self, game):
+        return asyncio.run(auto_equip._step(game))
+
+    def kinds(self):
+        return [kind for kind, _body in self.events]
+
+    def last(self, kind):
+        return next(body for name, body in reversed(self.events) if name == kind)
+
+    def hats(self):
+        return [(1, gear("Old Hat", stats={"MaxHealth": 20}, template=11), True),
+                (2, gear("Plain Hat", stats={"MaxHealth": 5}, template=12), False),
+                (3, gear("New Hat", level=10, stats={"MaxHealth": 60}, template=13), False)]
+
+    def test_the_better_hat_is_put_on_and_checked_in_memory(self):
+        game = self.game(*self.hats())
+        self.assertTrue(self.step(game))
+        self.assertEqual(game.worn("Hat"), 3)
+        self.assertFalse(game.open, "the backpack is closed again")
+        self.assertIsNone(self.state["side_task"])
+        done = self.last("auto_equip_done")
+        self.assertTrue(done["complete"])
+        self.assertEqual(done["equipped"], ["New Hat"])
+        self.assertEqual(auto_equip.status()["autoEquipNote"], "Equipped New Hat")
+        self.assertEqual(self.last("gear_equipped")["replaced"], "Old Hat")
+        # The worn hat's row came first: pressing Equip there took it off, and the search went on.
+        self.assertEqual([line for line in game.log if line.startswith("equip")], ["equip 1", "equip 2", "equip 3"])
+
+    def test_afterwards_nothing_more_happens_until_something_changes(self):
+        game = self.game(*self.hats())
+        self.step(game)
+        game.log.clear()
+        self.assertFalse(self.step(game))   # plans afresh (the worn item changed): nothing better
+        self.assertFalse(self.step(game))   # settled: not even planned
+        self.assertEqual(game.log, [])
+        self.assertEqual(self.kinds().count("gear_plan"), 2)
+        self.assertEqual(auto_equip.status()["autoEquipNote"], "Best gear is already on")
+        game.level_ = 11                     # a level gained: look again
+        self.step(game)
+        self.assertEqual(self.kinds().count("gear_plan"), 3)
+
+    def test_a_dry_run_reports_and_never_opens_the_backpack(self):
+        self.flags["autoEquipDryRun"] = True
+        game = self.game(*self.hats())
+        self.assertFalse(self.step(game))
+        self.assertEqual(game.log, [])
+        self.assertEqual(game.worn("Hat"), 1)
+        self.assertEqual([swap["equip"] for swap in self.last("auto_equip_would")["swaps"]], ["New Hat"])
+        self.assertEqual(auto_equip.status()["autoEquipNote"], "Dry run: would equip Hat: New Hat (+60 health) over Old Hat (+20 health)")
+        self.assertFalse(self.step(game))
+        self.assertEqual(self.kinds().count("auto_equip_would"), 1, "said once per backpack state")
+        self.assertTrue(os.path.exists(os.path.join(self.folder.name, auto_equip.RECORD_FILE)))
+
+    def test_off_means_off(self):
+        self.flags["autoEquip"] = False
+        game = self.game(*self.hats())
+        self.assertFalse(asyncio.run(auto_equip.step(game)))
+        self.assertEqual((game.log, self.events), ([], []))
+
+    def test_nothing_is_pressed_in_a_duel_or_with_a_mob_close_by(self):
+        game = self.game(*self.hats())
+        game.is_free = False
+        self.assertFalse(self.step(game))
+        self.assertEqual(self.events, [])
+        game.is_free, game.mobs = True, True
+        self.assertFalse(self.step(game))
+        self.assertEqual(game.log, [])
+        self.assertIn("waiting for a spot with no monsters", auto_equip.status()["autoEquipNote"])
+        game.mobs = False
+        self.assertTrue(self.step(game))
+        self.assertEqual(game.worn("Hat"), 3)
+
+    def test_the_players_own_open_backpack_is_left_alone(self):
+        game = self.game(*self.hats())
+        game.open = True
+        self.assertFalse(self.step(game))
+        self.assertTrue(game.open)
+        self.assertEqual(game.log, [])
+
+    def test_outside_wizard_city_nothing_happens(self):
+        game = self.game(*self.hats())
+        game.zone_ = "Krokotopia/KT_Hub"
+        self.assertFalse(self.step(game))
+        self.assertEqual(self.events, [])
+
+    def test_several_slots_in_one_visit_and_a_second_page(self):
+        rings = [(100 + i, gear(f"Ring {i}", slot="Ring", stats={"MaxHealth": i}, template=200 + i), i == 0) for i in range(11)]
+        game = self.game(*self.hats(), *rings)
+        self.assertTrue(self.step(game))
+        self.assertEqual((game.worn("Hat"), game.worn("Ring")), (3, 110))
+        self.assertEqual(game.log.count("open"), 1)
+        self.assertEqual(self.last("gear_equipped")["page"], 1)
+        self.assertEqual(self.last("gear_equipped")["row"], 2)
+
+    def test_an_item_the_game_refuses_leaves_the_old_one_on(self):
+        game = self.game(*self.hats())
+        game.refuses = {3}
+        self.assertTrue(self.step(game))
+        self.assertEqual(game.worn("Hat"), 1, "the hat worn before is back on")
+        failed = self.last("gear_equip_failed")
+        self.assertEqual((failed["item"], failed["restored"]), ("New Hat", True))
+        done = self.last("auto_equip_done")
+        self.assertFalse(done["complete"])
+        self.assertIn("could not be put on", auto_equip.status()["autoEquipNote"])
+        game.log.clear()
+        self.assertFalse(self.step(game), "not tried again straight away")
+        self.assertEqual(game.log, [])
+
+    def test_a_failed_plan_is_tried_three_times_and_then_left(self):
+        game = self.game(*self.hats())
+        game.refuses = {3}
+        visits = 0
+        for _ in range(8):
+            self.clock[0] += auto_equip.RETRY_AFTER + 1
+            visits += bool(self.step(game))
+        self.assertEqual(visits, auto_equip.MAX_FAILURES)
+        self.assertEqual(game.worn("Hat"), 1)
+
+    def test_a_backpack_that_does_not_open(self):
+        game = self.game(*self.hats())
+        game.opens_ok, game.box = False, True
+        self.assertTrue(self.step(game))
+        self.assertEqual(self.last("auto_equip_done")["why"], "the backpack did not open while a message box is on screen")
+        self.assertEqual(game.worn("Hat"), 1)
+        self.assertIsNone(self.state["side_task"])
+
+    def test_items_that_cannot_be_read_wait(self):
+        game = self.game(*self.hats())
+        game.unreadable = True
+        self.assertFalse(self.step(game))
+        self.assertEqual(self.kinds(), ["auto_equip_no_items"])
+        self.assertFalse(self.step(game))
+        self.assertEqual(self.kinds(), ["auto_equip_no_items"], "said once")
+
+    def test_an_unreadable_school_turns_it_off(self):
+        game = self.game(*self.hats(), school=None)
+        self.assertFalse(self.step(game))
+        self.assertEqual(self.kinds(), ["auto_equip_unknown_school"])
+        self.assertEqual(game.log, [])
+
+    def test_a_visit_cut_short_still_closes_the_backpack_and_clears_the_mark(self):
+        game = self.game(*self.hats())
+
+        async def stuck(_row):
+            await asyncio.sleep(3600)
+
+        game.select_row = stuck
+        self.addCleanup(setattr, auto_equip, "VISIT_SECONDS", auto_equip.VISIT_SECONDS)
+        auto_equip.VISIT_SECONDS = 0.05
+        self.assertTrue(self.step(game))
+        self.assertFalse(game.open)
+        self.assertIsNone(self.state["side_task"])
+        self.assertEqual(self.last("auto_equip_done")["why"], "the visit took too long")
+
+    def test_step_never_raises(self):
+        game = self.game(*self.hats())
+
+        async def broken():
+            raise RuntimeError("memory read failed")
+
+        game.level = broken
+        client = object()
+        original = auto_equip.Game
+        self.addCleanup(setattr, auto_equip, "Game", original)
+        auto_equip.Game = lambda _client: game
+        self.assertFalse(asyncio.run(auto_equip.step(client)))
+        self.assertEqual(self.kinds(), ["auto_equip_error"])
+
+    def test_signature(self):
+        raw = [{"gid": 1, "template": 11, "worn": True}, {"gid": 2, "template": 12, "worn": False}]
+        same = auto_equip.signature(10, list(reversed(raw)))
+        self.assertEqual(auto_equip.signature(10, raw), same)
+        self.assertNotEqual(auto_equip.signature(11, raw), same)
+        self.assertNotEqual(auto_equip.signature(10, raw[:1]), same)
+        self.assertNotEqual(auto_equip.signature(10, [dict(raw[0], worn=False), raw[1]]), same)
+
+
+if __name__ == "__main__":
+    unittest.main()
