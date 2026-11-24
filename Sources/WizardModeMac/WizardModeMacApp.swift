@@ -38,12 +38,18 @@ struct WizardModeMain {
             NSApplication.shared.setActivationPolicy(.prohibited)
             exit(await EngineCommand.run(command, arguments: CommandLine.arguments))
         }
+        if let command = CommandLine.arguments.first(where: { $0.hasPrefix("--deck-") }) {
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            let result = DeckCommand.run(command, arguments: CommandLine.arguments)
+            print(result.output)
+            exit(result.code)
+        }
         WizardModeApplication.main()
     }
 }
 
 /// The same engine control as the window, for a terminal:
-/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off teamUpAfterLoss=on spellTraining=on spellTrainingDryRun=off autoLogin=on]`,
+/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off teamUpAfterLoss=on spellTraining=on spellTrainingDryRun=off autoEquip=on autoEquipDryRun=off autoLogin=on]`,
 /// `--engine-set <name>=on|off ...`,
 /// `--engine-status`, `--engine-stop`.
 enum EngineCommand {
@@ -63,6 +69,8 @@ enum EngineCommand {
             case "teamUpAfterLoss": flags.teamUpAfterLoss = value
             case "spellTraining": flags.spellTraining = value
             case "spellTrainingDryRun": flags.spellTrainingDryRun = value
+            case "autoEquip": flags.autoEquip = value
+            case "autoEquipDryRun": flags.autoEquipDryRun = value
             default: break
             }
         }
@@ -76,6 +84,10 @@ enum EngineCommand {
         lines.append("Questing \(mark(status.questing)) · Combat \(mark(status.combat)) · Dialogue \(mark(status.dialogue)) · Side quests \(mark(status.sideQuests)) · Potions \(mark(status.potions))"
                      + (status.teamUpAfterLoss == true ? " · Team Up after a loss" : ""))
         if let teamUp = status.teamUp { lines.append(teamUp) }
+        if status.autoEquip == true {
+            lines.append("Auto equip on" + (status.autoEquipDryRun == false ? "" : " (dry run)")
+                         + (status.autoEquipNote.flatMap { $0.isEmpty ? nil : " · \($0)" } ?? ""))
+        }
         if status.spellTraining == true {
             lines.append("Spell training on" + (status.spellTrainingDryRun == false ? "" : " (dry run)")
                          + (status.spellTrainingNote.flatMap { $0.isEmpty ? nil : " · \($0)" } ?? ""))

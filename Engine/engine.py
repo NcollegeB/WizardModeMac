@@ -8,6 +8,7 @@ unmodified Quester, SprintyCombat and combat config from the pinned source.
 usage: engine.py --events out.jsonl --stop stopfile [--questing] [--combat] [--dialogue]
                  [--no-side-quests] [--until-objective-changes] [--max-minutes N]
                  [--control control.json] [--status status.json] [--spell-training [--spell-training-live]]
+                 [--auto-equip [--auto-equip-live]]
 
 --questing/--combat/--dialogue are the starting toggle values. While the engine
 runs, the control file can change them: {"questing": true, "combat": true,
@@ -26,6 +27,9 @@ in-game gold) unless --no-potions is given or the control file turns them off.
 - spell training (not in Deimos, off unless --spell-training): at the levels where the
   wizard's own school trainer in Ravenwood has a free spell for him, go there and learn it.
   A dry run that buys nothing unless --spell-training-live is given. See spell_training.py.
+- auto equip (not in Deimos, off unless --auto-equip): when the backpack or the level changes,
+  compare the gear the wizard owns and put on what is better, damage first. A dry run that
+  only reports unless --auto-equip-live is given. See auto_equip.py.
 - health guard (not in Deimos, on unless --no-health-guard): below 70% health the
   wizard stops questing, collects health wisps, and rests where health regenerates
   (using the game's own dorm teleport if nothing else helps) until back at 95%.
@@ -50,6 +54,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bootstrap  # noqa: E402,F401
 import mac_adapter  # noqa: E402,F401
 import autologin  # noqa: E402
+import auto_equip  # noqa: E402
+import deck_update  # noqa: E402
 import spell_training  # noqa: E402
 
 from loguru import logger  # noqa: E402
@@ -95,6 +101,8 @@ parser.add_argument("--status")
 parser.add_argument("--credentials-stdin", action="store_true")
 parser.add_argument("--spell-training", action="store_true")
 parser.add_argument("--spell-training-live", action="store_true")
+parser.add_argument("--auto-equip", action="store_true")
+parser.add_argument("--auto-equip-live", action="store_true")
 args = parser.parse_args()
 
 # Game text can hold characters the runtime's console encoding lacks; printing one must
@@ -111,6 +119,9 @@ flags = {"questing": args.questing, "combat": args.combat, "dialogue": args.dial
 # Spell training at the school's trainer (spell_training.py). Off unless asked for, and a dry
 # run that buys nothing unless --spell-training-live is given or the control file says so.
 flags.update(spellTraining=args.spell_training, spellTrainingDryRun=not args.spell_training_live)
+# Auto equip (auto_equip.py). Off unless asked for, and a dry run that only reports unless
+# --auto-equip-live is given or the control file says so.
+flags.update(autoEquip=args.auto_equip, autoEquipDryRun=not args.auto_equip_live)
 
 
 def emit(kind, **data):
@@ -130,6 +141,7 @@ def write_status(**fields):
             "teamUp": team_up["status"]}
     body.update(flags)
     body.update(spell_training.status())
+    body.update(auto_equip.status())
     body.update(fields)
     tmp = args.status + ".tmp"
     with contextlib.suppress(OSError):
@@ -314,6 +326,9 @@ spell_training.configure(emit=emit, state=state, flags=flags, run_dir=os.path.di
                          dorm_button=DORM_BUTTON, leave_dorm=leave_dorm)
 
 
+auto_equip.configure(emit=emit, state=state, flags=flags, run_dir=os.path.dirname(os.path.abspath(args.events)))
+
+
 async def guarded_auto_quest_solo(self, *args_, **kwargs):
     if await self.client.zone_name() == DORM:
         await leave_dorm(self.client)
@@ -331,6 +346,12 @@ async def guarded_auto_quest_solo(self, *args_, **kwargs):
     if not in_team_up_instance(await self.client.zone_name()) and await health_guard(self.client):
         return
     if await spell_training.step(self.client):
+        return
+    # After training, so the trainer's window and the spellbook are never open together.
+    if await deck_update.step(self.client):
+        return
+    # The backpack is a page of the same book as the deck, so one after the other.
+    if await auto_equip.step(self.client):
         return
     return await _auto_quest_solo(self, *args_, **kwargs)
 
@@ -1631,6 +1652,26 @@ async def popup_loop(client):
 LOOPS = (in_combat_loop, combat_loop, dialogue_loop, quest_menu_loop, popup_loop, questing_loop, team_up_button_loop)
 
 
+async def deck_idle_loop(client):
+    """Deck updates while questing is switched off; with questing on, the questing loop runs them."""
+    await deck_update.idle_loop(client, lambda: flags["questing"])
+
+
+LOOPS += (deck_idle_loop,)
+
+
+async def auto_equip_loop(client):
+    """Auto equip while Questing is off. With Questing on it runs between quest steps instead
+    (guarded_auto_quest_solo), so a backpack visit and a teleport never overlap."""
+    while True:
+        await asyncio.sleep(3)
+        if not flags["questing"]:
+            await auto_equip.step(client)
+
+
+LOOPS += (auto_equip_loop,)
+
+
 def start_loops(client):
     return [asyncio.create_task(contained(loop(client)), name=loop.__name__) for loop in LOOPS]
 
@@ -1734,7 +1775,11 @@ async def watchdog(client):
         if time.time() - state.get("underground_checked", 0) > 3:
             state["underground_checked"] = time.time()
             with contextlib.suppress(Exception):
-                if await is_free(client):
+                # Not while a side task is placing the wizard: inside the Fire school the zone's
+                # navigation points sit 450 units above the floor, so the wizard standing at
+                # the door read as "under the map", was lifted out of the room, and the trip
+                # to the professor and this rescue then moved him against each other (2026-11-24).
+                if await is_free(client) and not state.get("side_task"):
                     lifted = await mac_adapter.rescue_if_underground(client)
                     if lifted is not None:
                         emit("lifted_from_under_the_map", to_height=round(lifted.z, 1))
@@ -2042,6 +2087,8 @@ async def main():
         state["phase"] = "stopped"
         write_status()
         return
+    # Automatic deck updating keeps its own settings and status files next to the events file.
+    deck_update.configure(emit, state, os.path.dirname(os.path.abspath(args.events)))
     credentials = autologin.read_credentials_from_stdin() if args.credentials_stdin else None
     state["autoLogin"] = credentials is not None
     relaunches = []
