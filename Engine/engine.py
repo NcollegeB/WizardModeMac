@@ -317,6 +317,46 @@ SEARCH_JUMP_PAUSE = 2.0
 SEARCH_ON_FOOT = os.environ.get("ENGINE_SEARCH_ON_FOOT", "1") == "1"  # runs of teleports are what kills the client
 
 
+class CollectibleTaken(Exception):
+    """Ends a zone search early: the item was found by name and picked up."""
+
+
+async def collect_by_name(quester, client, walker):
+    """Deimos's matcher misses some collectibles that are right there.
+
+    2026-11-24: a cog lay a few hundred units from the wizard, label "COG" on screen, and
+    the search walked past it. Its display name could not be looked up, and the fallback
+    compares the whole object name ("...TritonCog...") to "cog" with a threshold it just
+    fails. Here an object counts when the quest's item word is part of its object name or
+    its display name.
+    """
+    wanted = (await quester.get_collect_quest_object_name() or "").strip().lower()
+    if len(wanted) < 3:
+        return
+    skip = ("player", "wisp", "duelcircle", "basic positional", "basic ambient", "teleportpad")
+    for entity in await client.get_base_entity_list():
+        names = []
+        with contextlib.suppress(Exception):
+            template = await entity.object_template()
+            names.append(str(await template.object_name()))
+            with contextlib.suppress(Exception):
+                names.append(await client.cache_handler.get_langcode_name(await template.display_name()))
+        text = " ".join(n for n in names if n).lower()
+        if not text or any(word in text for word in skip):
+            continue
+        if wanted in text.replace("_", " ").replace("-", " ") or wanted in text:
+            where = await entity.location()
+            emit("collectible_found", wanted=wanted, names=names, at=str(where))
+            walker.collecting = True
+            try:
+                taken = await quester.collect_entity(entity)
+            finally:
+                walker.collecting = False
+            emit("collectible_tried", taken=bool(taken), objective=await read_objective(client))
+            if taken:
+                raise CollectibleTaken()
+
+
 class NavWalker:
     """Walks the wizard along the zone's own navigation graph (zone.nav vertices and edges)."""
 
@@ -329,6 +369,7 @@ class NavWalker:
                 self.links[b].add(a)
         self.legs, self.skipped, self.started, self.zone = 0, 0, time.time(), None
         self.blocked, self.last_jump, self.jumps = 0, 0.0, 0
+        self.on_arrival, self.collecting = None, False
 
     @classmethod
     async def for_zone(cls, client):
@@ -415,6 +456,8 @@ class NavWalker:
         end = self.vertices[self.nearest(xyz)]
         if ((end.x - xyz.x) ** 2 + (end.y - xyz.y) ** 2) ** 0.5 < 900:
             await self.leg(xyz.x, xyz.y)  # the last stretch off the graph, e.g. up to a collectible
+        if self.on_arrival and not self.collecting:
+            await self.on_arrival()
 
 
 def known_travel_zones():
@@ -499,9 +542,12 @@ async def guarded_auto_collect_rewrite(self, client):
             mac_adapter.after_teleport_pause = 0.0
             emit("zone_search_done", on_foot=False, seconds=round(time.time() - started))
     walker = await NavWalker.for_zone(client)
+    walker.on_arrival = lambda: collect_by_name(self, client, walker)
     client.teleport = walker.walk_to
     try:
         return await _auto_collect_rewrite(self, client)
+    except CollectibleTaken:
+        return
     finally:
         client.__dict__.pop("teleport", None)
         emit("zone_search_done", on_foot=True, legs=walker.legs, blocked=walker.blocked, jumps=walker.jumps, unreachable=walker.skipped, seconds=round(time.time() - walker.started))
