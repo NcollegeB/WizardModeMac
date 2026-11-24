@@ -20,8 +20,9 @@ The exchange rates (one percent of the wizard's health is called a "unit" below)
   for a Life wizard, who heals);
 - critical rating (own school or all) 0.1 unit per point, block 0.08 (one school: a seventh);
 - a starting pip is worth 8 units and a starting power pip 12;
-- item cards count for nothing (the user, 2026-11-24: "I dont really care about item cards on
-  equipment"), so an item that gives only a card is never put on for its own sake;
+- an item card is worth 0.2 points per copy, next to nothing (the user, 2026-11-24: item
+  cards are out "unless its the only thing I have"): an item that gives only a card goes
+  into an otherwise empty slot and never replaces anything;
 - stats for other schools, energy, fishing luck and the like count for nothing.
 Tying the percent stats to the wizard's own health keeps the comparison sensible at any
 level: 3% damage matters little next to +60 health at level 5 and a lot at level 60.
@@ -63,6 +64,7 @@ _PLAIN = {
 # Where a school plays differently: a Life wizard heals, so outgoing healing is worth to him
 # what accuracy is worth to anyone.
 SCHOOL_PLAIN = {"Life": {"Healing": (1.0, True)}}
+CARD_POINTS = 0.2   # per copy, not scaled: under the one-point margin a worn item needs to be beaten by
 PIP_UNITS = 8.0
 POWER_PIP_UNITS = 12.0
 
@@ -209,6 +211,9 @@ def score(item, school, health):
         parts["pips"] = round(item.pips * PIP_UNITS * one, 2)
     if item.power_pips:
         parts["power pips"] = round(item.power_pips * POWER_PIP_UNITS * one, 2)
+    copies = sum((item.cards or {}).values())
+    if copies:
+        parts["item cards"] = round(min(copies, 4) * CARD_POINTS, 2)   # never a whole point
     return round(sum(parts.values()), 2), parts
 
 

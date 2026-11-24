@@ -61,7 +61,7 @@ For that, `Engine/gear_chooser.py` gives every item one number in "health points
 | Critical rating, own school or all | 0.1 unit per point |
 | Block rating, all schools | 0.08 unit per point (one school: a seventh) |
 | Starting pip / power pip | 8 / 12 units each |
-| Item cards | nothing (the user does not care for them), so an item that only gives a card is never put on for its own sake |
+| Item cards | 0.2 per copy, at most 0.8: next to nothing. An item that only gives a card goes into an otherwise empty slot and never replaces anything |
 | Other schools' damage, accuracy, critical and pierce; energy; fishing luck | nothing |
 
 The user's own test case: of Wizard's hats, Helm of Nightmares (+3 Death damage, +3% Death resist) wins over Sapphyra's Studded Helm (+35 health), and of his robes Martyr's Raiment (+2 Death damage) wins over Onyx Studded Cloak (+44 health).

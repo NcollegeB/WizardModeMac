@@ -400,11 +400,18 @@ class Scoring(unittest.TestCase):
 
     def test_pips_and_cards(self):
         points, parts = chooser.score(gear("Wand", slot="Weapon", pips=1, power_pips=1, cards={"Hit": 6, "Other": 6}), "Death", 1000)
-        self.assertEqual(parts, {"pips": 80.0, "power pips": 120.0}, "item cards count for nothing")
-        self.assertEqual(points, 200.0)
-        self.assertEqual(chooser.score(gear("Choker", slot="Amulet", cards={"Troll": 1}), "Death", 1000)[0], 0)
-        self.assertEqual(chooser.plan([Owned(1, gear("Choker", slot="Amulet", cards={"Troll": 1}))], 10, "Death", 700).swaps, [],
-                         "an item that only gives a card is not put on")
+        self.assertEqual(parts, {"pips": 80.0, "power pips": 120.0, "item cards": 0.8}, "item cards count for next to nothing")
+        self.assertEqual(points, 200.8)
+        choker = Owned(1, gear("Choker", slot="Amulet", cards={"Troll": 1}))
+        self.assertEqual(chooser.score(choker.item, "Death", 1000)[0], 0.2)
+        self.assertEqual([s.new.owned.gid for s in chooser.plan([choker], 10, "Death", 700).swaps], [1],
+                         "an item that only gives a card goes into an empty slot")
+        plain = Owned(2, gear("Plain Amulet", slot="Amulet"), True)
+        many = Owned(3, gear("Card Amulet", slot="Amulet", cards={"A": 9, "B": 9}))
+        self.assertEqual(chooser.plan([plain, many], 10, "Death", 700).swaps, [], "but cards alone never take anything off")
+        health = Owned(4, gear("Health Amulet", slot="Amulet", stats={"MaxHealth": 1}))
+        self.assertEqual([s.new.owned.gid for s in chooser.plan([choker, health], 10, "Death", 700).swaps], [4],
+                         "and one point of health goes before any card")
 
     def test_a_negative_stat_counts_against_the_item(self):
         self.assertLess(chooser.score(gear("Hat", stats={"MaxHealth": 10, "Death.Damage": -5}), "Death", 700)[0], 0)
