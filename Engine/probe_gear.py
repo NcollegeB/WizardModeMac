@@ -7,7 +7,7 @@ tab, points at and selects rows (selecting is all it does: the Equip button is n
 pressed), and closes the backpack again. Refuses to run while an engine is attached, and
 restores every hook.
 
-usage: Tools/DeimosRuntime/run-engine.sh Engine/probe_gear.py [--no-window]
+usage: Tools/DeimosRuntime/run-engine.sh Engine/probe_gear.py [--no-window] [--out FILE]
 """
 import asyncio, contextlib, ctypes, json, os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -24,8 +24,18 @@ GAME_LOG = r"C:\ProgramData\KingsIsle Entertainment\Wizard101\Bin\WizardClient.l
 TABS = ("Hat", "Robe", "Shoes", "Weapon", "Athame", "Amulet", "Ring")
 
 
+OUT = None
+if "--out" in sys.argv:
+    OUT = open(sys.argv[sys.argv.index("--out") + 1], "w", encoding="utf-8")
+
+
 def say(*parts):
-    print(*parts, flush=True)
+    line = " ".join(str(part) for part in parts)
+    if OUT is not None:
+        OUT.write(line + "\n")
+        OUT.flush()
+    with contextlib.suppress(Exception):
+        print(line.encode("ascii", "replace").decode(), flush=True)
 
 
 def client_is_crashing() -> bool:
@@ -224,6 +234,7 @@ async def main():
             for name in ("fist", "lock0", "lock1", "crowns0", "crowns1", "pvp0", "rental0", "crafted0"):
                 for window in await page.get_windows_with_name(name):
                     say("   ", await describe(window))
+            say("  rows as the engine reads them:", json.dumps(await game.rows(), default=str))
             rows = await game.row_points()
             say("  row points:", rows)
             say("  equip button before any click:", json.dumps(await game.equip_button_state(), default=str))
@@ -233,7 +244,8 @@ async def main():
                 await asyncio.sleep(0.7)
                 base_after = await show_new(c, base, f"row {row} pointed at")
                 await c.hook_handler.write_mouse_position(mac_adapter.PARKED, mac_adapter.PARKED)
-                await game.select_row(row)
+                await c.mouse_handler.click(*point)
+                await asyncio.sleep(0.5)
                 say(f"    row {row} selected; equip button:", json.dumps(await game.equip_button_state(), default=str))
                 for name in ("Trash_Item", "Lock_Item", "Socket_Item", "btnFeedPet", "QuickSell_Item"):
                     found_windows = await page.get_windows_with_name(name)

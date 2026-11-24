@@ -27,7 +27,11 @@ import dataclasses
 import json
 import os
 import struct
-import zlib
+
+try:
+    import zlib
+except ImportError:  # a runtime built without it: the library then reports "not available"
+    zlib = None
 
 WINDOWS_GAME_DATA = r"C:\ProgramData\KingsIsle Entertainment\Wizard101\Data\GameData"
 MAC_GAME_DATA = os.path.expanduser("~/Library/Application Support/Wizard101/Bottles/wizard101/drive_c/ProgramData/"
@@ -77,6 +81,8 @@ COMPARE = {"OPERATOR_GREATER_THAN_EQ": ">=", "OPERATOR_GREATER_THAN": ">", "OPER
 
 def find_game_data(explicit=None):
     """The GameData folder: inside the runtime it is on drive C, in tests on the Mac's disk."""
+    if zlib is None:
+        return None
     for path in (explicit, os.environ.get("WIZARD101_GAME_DATA"), WINDOWS_GAME_DATA, MAC_GAME_DATA):
         if path and os.path.isfile(os.path.join(path, "Root.wad")):
             return path
@@ -437,7 +443,7 @@ class GearLibrary:
             try:
                 lines = self._root().read(f"Locale/en-US/{file_name}.lang").decode("utf-16").replace("\r\n", "\n").split("\n")
                 table = {lines[i].strip(): lines[i + 2] for i in range(1, len(lines) - 2, 3)}
-            except (KeyError, UnicodeError, zlib.error):
+            except Exception:
                 pass
             self._lang[file_name] = table
         return self._lang[file_name].get(entry)
@@ -459,7 +465,7 @@ class GearLibrary:
                     item = self.load_file(name)
                     if item.template_id != template_id:
                         item = None  # the manifest and the file disagree: trust neither
-            except (OSError, ValueError, KeyError, zlib.error, struct.error, IndexError):
+            except Exception:  # a file this cannot read is not an item; nothing is ever chosen from a guess
                 item = None
         self._items[template_id] = item
         self._dirty = True

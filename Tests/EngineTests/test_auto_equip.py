@@ -493,14 +493,14 @@ class FakeGame:
     def __init__(self, things, level=10, school="Death", health=700):
         self.things = {gid: dict(entry) for gid, entry in things.items()}   # gid -> {"item", "worn"}
         self.level_, self.school_, self.health_ = level, school, health
-        self.rows = {}
+        self.order = {}
         for gid, entry in self.things.items():
-            self.rows.setdefault(entry["item"].slot, []).append(gid)
+            self.order.setdefault(entry["item"].slot, []).append(gid)
         self.open, self.tab, self.page_index, self.selected = False, None, 0, None
         self.is_free, self.mobs, self.box, self.opens_ok, self.refuses = True, False, False, True, set()
         self.log, self.zone_ = [], "WizardCity/WC_Hub"
         self.unreadable = False
-        self.resort = False
+        self.names_shown = True
 
     def worn(self, slot):
         return next((gid for gid, e in self.things.items() if e["worn"] and e["item"].slot == slot), None)
@@ -554,21 +554,24 @@ class FakeGame:
         return True
 
     def _shown(self):
-        rows = self.rows.get(self.tab, [])
+        rows = self.order.get(self.tab, [])
         return rows[self.page_index * 8:self.page_index * 8 + 8]
 
     async def first_page(self):
         self.page_index = 0
 
     async def next_page(self):
-        if (self.page_index + 1) * 8 < len(self.rows.get(self.tab, [])):
+        if (self.page_index + 1) * 8 < len(self.order.get(self.tab, [])):
             self.page_index += 1
             self.selected = None
             return True
         return False
 
-    async def row_count(self):
-        return 8
+    async def rows(self):
+        if not self.names_shown:
+            return [{"row": row, "texts": []} for row in range(8)]
+        return [{"row": row, "texts": [f"<center>{self.things[gid]['item'].name}</center>", "Lvl 5+"]}
+                for row, gid in enumerate(self._shown())]
 
     async def select_row(self, row):
         shown = self._shown()
@@ -641,8 +644,47 @@ class Visits(unittest.TestCase):
         self.assertEqual(done["equipped"], ["New Hat"])
         self.assertEqual(auto_equip.status()["autoEquipNote"], "Equipped New Hat")
         self.assertEqual(self.last("gear_equipped")["replaced"], "Old Hat")
+        self.assertEqual([line for line in game.log if line.startswith("equip")], ["equip 3"], "only the named row is pressed")
+        self.assertEqual(game.log, ["open", "tab Hat", "equip 3", "close"])
+
+    def test_no_row_with_the_items_name_means_nothing_is_pressed(self):
+        game = self.game(*self.hats())
+        game.order["Hat"] = [1, 2]          # the page does not list the new hat
+        self.assertTrue(self.step(game))
+        self.assertEqual([line for line in game.log if line.startswith("equip")], [])
+        self.assertEqual(game.worn("Hat"), 1)
+        self.assertEqual(self.last("auto_equip_done")["why"], "no row on the Hat tab is named New Hat")
+        self.assertEqual(self.last("gear_rows_seen")["rows"][0][:2], [0, 0])
+
+    def test_two_rows_with_the_same_name_are_told_apart_by_what_memory_says(self):
+        twin = gear("New Hat", level=10, stats={"MaxHealth": 31}, template=14)
+        game = self.game(self.hats()[0], (4, twin, False), self.hats()[2])
+        self.assertTrue(self.step(game))
+        self.assertEqual(game.worn("Hat"), 3)
+        self.assertEqual([line for line in game.log if line.startswith("equip")], ["equip 4", "equip 3"])
+
+    def test_rows_that_show_no_text_are_tried_one_by_one(self):
+        game = self.game(*self.hats())
+        game.names_shown = False
+        self.assertTrue(self.step(game))
+        self.assertEqual(game.worn("Hat"), 3)
         # The worn hat's row came first: pressing Equip there took it off, and the search went on.
         self.assertEqual([line for line in game.log if line.startswith("equip")], ["equip 1", "equip 2", "equip 3"])
+
+    def test_rows_with_no_text_and_an_item_the_game_refuses_end_with_the_old_hat_back_on(self):
+        game = self.game(*self.hats())
+        game.names_shown, game.refuses = False, {3}
+        self.assertTrue(self.step(game))
+        self.assertEqual(game.worn("Hat"), 1)
+        self.assertTrue(self.last("gear_equip_failed")["restored"])
+
+    def test_name_match(self):
+        self.assertEqual(auto_equip.plain("<center>Cap  of\nVigor</center>"), "cap of vigor")
+        self.assertEqual(auto_equip.name_match(["<center>Cap of Vigor</center>", "Lvl 5+"], "Cap of Vigor"), 2)
+        self.assertEqual(auto_equip.name_match(["Cap of Vigor (Equipped)"], "Cap of Vigor"), 1)
+        self.assertEqual(auto_equip.name_match(["Cap of Vigour"], "Cap of Vigor"), 0)
+        self.assertEqual(auto_equip.name_match([], "Cap of Vigor"), 0)
+        self.assertEqual(auto_equip.name_match(["anything"], ""), 0)
 
     def test_afterwards_nothing_more_happens_until_something_changes(self):
         game = self.game(*self.hats())

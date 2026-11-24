@@ -11,8 +11,8 @@ only ever presses two things in the backpack: an item's row and the Equip button
 
 What keeps the wrong thing from being worn:
 - an item is chosen only if its level and school requirements are understood and met;
-- after every press of Equip the worn items are read back from memory; a press that put on
-  anything but the chosen item is undone by pressing Equip on the right one, and a slot that
+- the row to select is found by the item's name, and nothing is pressed when no row carries it;
+- after every press of Equip the worn items are read back from memory, and a slot that
   cannot be brought to the chosen item is put back to what was worn before;
 - nothing is pressed while a duel, a dialogue or a loading screen is up, or with a mob close by;
 - a plan that failed is not tried again until the backpack or the level changes.
@@ -293,45 +293,88 @@ async def _press_and_read(game, slot, by_gid, before):
     return worn
 
 
-async def _seek(game, slot, target, by_gid, tried):
-    """Go through the rows of this slot's tab until `target` is worn.
+def plain(text) -> str:
+    """Window text without its markup ("<center>Cap of Vigor</center>" -> "cap of vigor")."""
+    out, depth = [], 0
+    for ch in text or "":
+        if ch == "<":
+            depth += 1
+        elif ch == ">" and depth:
+            depth -= 1
+        elif not depth:
+            out.append(ch)
+    return " ".join("".join(out).split()).casefold()
 
-    The backpack does not say which row holds which item in a way the engine can read, so each
-    row is selected and Equip pressed, and memory says what that put on. A row already tried
-    is skipped. Returns (worn now, row, page, presses)."""
-    presses = 0
+
+def name_match(texts, name) -> int:
+    """2 when one of a row's texts is the item's name, 1 when one contains it, else 0."""
+    wanted = plain(name)
+    pieces = [plain(text) for text in texts]
+    if not wanted:
+        return 0
+    if wanted in pieces:
+        return 2
+    return 1 if any(wanted in piece for piece in pieces) else 0
+
+
+async def _survey(game, slot):
+    """Every row of this slot's tab: [(page, row, texts)], first page first. None if the tab is not there."""
     if not await game.show_slot(slot):
-        return await _worn_in_slot(game, slot, by_gid), None, None, presses
+        return None
     await game.first_page()
+    seen = []
     for page in range(MAX_PAGES):
-        rows = await game.row_count()
-        for row in range(rows):
-            if (page, row) in tried:
-                continue
-            if not await game.free() or not await game.backpack_open():
-                return await _worn_in_slot(game, slot, by_gid), None, None, presses
-            before = await _worn_in_slot(game, slot, by_gid)
-            await game.select_row(row)
-            state = await game.equip_ready()
-            if not state:
-                tried.add((page, row))
-                continue
-            worn = await _press_and_read(game, slot, by_gid, before)
-            presses += 1
-            _emit("gear_row", slot=slot, page=page, row=row, before=before, worn=worn, wanted=target)
-            if worn == target:
-                return worn, row, page, presses
-            if worn == before:
-                tried.add((page, row))  # nothing changed: an empty row, or an item the game refused
-            elif worn is None:
-                # That row was the worn item and the press took it off. It stays a candidate
-                # for putting things back, so it is not marked as tried.
-                pass
-            else:
-                tried.add((page, row))
+        for entry in await game.rows():
+            seen.append((page, entry["row"], entry["texts"]))
         if not await game.next_page():
             break
+    return seen
+
+
+async def _press_rows(game, slot, target, by_gid, places):
+    """Select each (page, row) in turn and press Equip until `target` is worn; memory says
+    what each press put on. Returns (worn now, row, page, presses)."""
+    presses, current = 0, None
+    for page, row in places:
+        if not await game.free() or not await game.backpack_open():
+            break
+        if page != current:
+            await game.first_page()
+            for _ in range(page):
+                await game.next_page()
+            current = page
+        before = await _worn_in_slot(game, slot, by_gid)
+        if before == target:
+            return before, None, None, presses
+        await game.select_row(row)
+        if not await game.equip_ready():
+            continue
+        worn = await _press_and_read(game, slot, by_gid, before)
+        presses += 1
+        _emit("gear_row", slot=slot, page=page, row=row, before=before, worn=worn, wanted=target)
+        if worn == target:
+            return worn, row, page, presses
     return await _worn_in_slot(game, slot, by_gid), None, None, presses
+
+
+async def _put_on(game, slot, target, name, by_gid):
+    """Put `target` on. Rows are found by the item's name; if the rows show no text at all,
+    every row is tried in turn and memory decides. Returns (worn, row, page, presses, why)."""
+    seen = await _survey(game, slot)
+    if seen is None:
+        return await _worn_in_slot(game, slot, by_gid), None, None, 0, f"the {slot} tab was not found in the backpack"
+    readable = any(texts for _page, _row, texts in seen)
+    if readable:
+        ranked = sorted(((name_match(texts, name), page, row) for page, row, texts in seen), key=lambda found: (-found[0], found[1], found[2]))
+        places = [(page, row) for match, page, row in ranked if match]
+        if not places:
+            _emit("gear_rows_seen", slot=slot, wanted=name, rows=[[page, row, texts[:3]] for page, row, texts in seen][:40])
+            return await _worn_in_slot(game, slot, by_gid), None, None, 0, f"no row on the {slot} tab is named {name}"
+    else:
+        places = [(page, row) for page, row, _texts in seen]
+    worn, row, page, presses = await _press_rows(game, slot, target, by_gid, places)
+    why = None if worn == target else f"{name} could not be put on from the {slot} tab"
+    return worn, row, page, presses, why
 
 
 async def _equip_one(game, swap) -> dict:
@@ -345,17 +388,17 @@ async def _equip_one(game, swap) -> dict:
             by_gid[entry["gid"]] = slot
     if target not in by_gid:
         return {"slot": slot, "item": name, "result": "failed", "why": "the item is no longer in the backpack"}
-    worn, row, page, presses = await _seek(game, slot, target, by_gid, set())
+    worn, row, page, presses, why = await _put_on(game, slot, target, name, by_gid)
     if worn == target:
         return {"slot": slot, "item": name, "result": "equipped", "row": row, "page": page, "presses": presses}
-    # Not found. Leave the slot as it was before this visit touched it.
+    # Leave the slot as it was before this visit touched it.
     restored = worn == original
     if not restored and original is not None and await game.backpack_open() and await game.free():
-        worn, _row, _page, more = await _seek(game, slot, original, by_gid, set())
+        worn, _row, _page, more, _why = await _put_on(game, slot, original, swap.old.owned.item.name, by_gid)
         presses += more
         restored = worn == original
     return {"slot": slot, "item": name, "result": "failed", "presses": presses, "restored": restored, "stop": not restored,
-            "why": f"{name} could not be put on from the {slot} tab" + ("" if restored else "; the slot could not be put back as it was")}
+            "why": why + ("" if restored else "; the slot could not be put back as it was")}
 
 
 # --- the game -----------------------------------------------------------------------------------
@@ -613,12 +656,10 @@ class Game:
                 return
 
     async def row_points(self) -> list:
-        """Where each of the page's eight rows is on screen.
-
-        The rows are drawn by the client and are not windows of their own, but each row has a
-        lock marker at its left end and a crowns marker at its right end that are (named
-        lock0..7, crowns0..7 in GUI/InventorySpellbookPage.gui). A row is clicked midway
-        between its two markers."""
+        """Where each of the page's eight rows is on screen, for a page whose rows cannot be
+        found as windows: each row has a lock marker at its left end and a crowns marker at
+        its right end (lock0..7, crowns0..7 in GUI/InventorySpellbookPage.gui), and is clicked
+        midway between the two."""
         page = await self.page()
         points = []
         if page is None:
@@ -631,14 +672,45 @@ class Game:
             points.append((int((a.x2 + b.x1) / 2), int((a.y1 + a.y2) / 2)))
         return points
 
-    async def row_count(self) -> int:
-        return len(await self.row_points())
+    async def rows(self) -> list:
+        """The rows on this page: [{"row": 0..7, "texts": [...]}].
+
+        The client makes one window per listed item, named Item_1 .. Item_8 (the game's own
+        equipment tutorial, Scripts/Tutorials/Equipment/TutorialEquipment.lua, points its
+        arrow at "Item_1"). The texts are whatever the row and the windows inside it show."""
+        page = await self.page()
+        self._row_windows, out = {}, []
+        if page is None:
+            return out
+        for number in range(1, ROWS_PER_PAGE + 1):
+            window = await _named(page, f"Item_{number}")
+            if window is None or not await window.is_visible():
+                continue
+            texts, pending = [], [window]
+            while pending and len(texts) < 8:
+                current = pending.pop(0)
+                with contextlib.suppress(Exception):
+                    text = (await current.maybe_text() or "").strip()
+                    if text and plain(text):
+                        texts.append(text[:80])
+                with contextlib.suppress(Exception):
+                    pending.extend(await current.children())
+            self._row_windows[number - 1] = window
+            out.append({"row": number - 1, "texts": texts})
+        if not out:
+            out = [{"row": row, "texts": []} for row in range(len(await self.row_points()))]
+        return out
 
     async def select_row(self, row):
-        points = await self.row_points()
-        if row < len(points):
+        window = getattr(self, "_row_windows", {}).get(row)
+        if window is not None:
+            await self._click(window)
+        else:
+            points = await self.row_points()
+            if row >= len(points):
+                return
             await self.client.mouse_handler.click(*points[row])
-            await _sleep(0.5)
+        await _sleep(0.5)
 
     async def _equip_button(self):
         page = await self.page()

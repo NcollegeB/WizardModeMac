@@ -11,6 +11,7 @@ It is off by default and starts as a dry run that only reports what it would put
 - An item is chosen only when the game's own requirements for it (level, school) are understood and met. A requirement of a kind the code does not know makes the item ineligible.
 - The item being worn stays unless another one beats it by at least one point and two percent.
 - Nothing is pressed during a duel, a dialogue or a loading screen, with a monster within 1500 units, or while you have the backpack open yourself.
+- The row to select is found by the item's name; when no row carries it, nothing is pressed.
 - After every press of Equip the worn items are read back from the client's memory. If the chosen item cannot be put on, the slot is put back to what was worn before, and the same plan is tried at most three times.
 
 ## Where the numbers come from
@@ -49,7 +50,7 @@ Every comparison is written to the event log as a `gear_plan` event: each candid
 
 ## How it equips
 
-With Questing on, the check runs between quest steps (`engine.guarded_auto_quest_solo`), so a backpack visit and a teleport never overlap; with Questing off it runs from a loop of its own. A visit presses B, clicks the slot's tab (`Tab_Hat` … `Tab_Ring`), selects a row, presses `Equip_Item`, and closes the backpack with B. Window names are from the game's `GUI/InventorySpellbookPage.gui`. The rows are drawn by the client and are not windows of their own; a row is clicked midway between its `lockN` and `crownsN` markers.
+With Questing on, the check runs between quest steps (`engine.guarded_auto_quest_solo`), so a backpack visit and a teleport never overlap; with Questing off it runs from a loop of its own. A visit presses B, clicks the slot's tab (`Tab_Hat` … `Tab_Ring`), finds the row that carries the item's name, selects it, presses `Equip_Item`, and closes the backpack with B. Window names are from the game's `GUI/InventorySpellbookPage.gui`; the rows are the windows the game's own equipment tutorial (`Scripts/Tutorials/Equipment/TutorialEquipment.lua`) calls `Item_1` … `Item_8`. When no row carries the item's name, nothing is pressed. Should the rows show no text at all, each row is tried in turn and memory decides which press was the right one; a row is then clicked midway between its `lockN` and `crownsN` markers.
 
 ## Files
 
