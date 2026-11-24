@@ -273,6 +273,9 @@ async def main():
             behavior = await c.client_object.try_get_deck_behavior()
             contents = await behavior.deck_contents() if behavior else None
             print("deck from memory:", contents)
+            with contextlib.suppress(Exception):
+                # Item cards (from the wand and other gear) are in the deck unless listed here.
+                print("item cards left out of the deck (spell id, copies):", await behavior.exclusion_list())
             memory_deck_size = sum(entry["quantity"] for entry in contents) if contents else None
             EXPECTED_COUNTS[:] = sorted({len(await game.spellbook_ids() or []), memory_deck_size or 0, len(contents or []), 64, 16, 8} - {0})
         print("monster close by:", await game.mobs_near(deck_update.MOB_DISTANCE))

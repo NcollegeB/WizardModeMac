@@ -31,26 +31,28 @@ The engine fights with the default combat config, which each round plays the fir
 
 | Slot | Share of the deck | Most copies | Which card |
 | --- | --- | --- | --- |
-| Attack | 65% | as many as the deck allows | see the ranking rule |
+| Attack | 60% | as many as the deck allows | see the ranking rule |
 | Blade | 15% | 3 | blades that boost the wizard's school, each different one before a second copy |
-| Trap | 10% | 2 | traps that boost the wizard's school, same rule |
+| Trap | 15% | 3 | traps that boost the wizard's school, same rule |
 | Heal | 10% | 2 | the biggest heal the wizard can cast on himself |
 
-Whatever a slot cannot use goes to attacks, and a slot that attacks cannot fill stays empty: a deck is never padded with blades, traps or heals, so with few spells known it is smaller than the deck allows. Shields, minions, auras, polymorphs and outclassed attacks are left out. Treasure cards and item cards are never touched.
+Whatever a slot cannot use goes to attacks, and a slot that attacks cannot fill stays empty: a deck is never padded with blades, traps or heals, so with few spells known it is smaller than the deck allows. Shields, minions, auras and polymorphs are left out. Treasure cards and item cards are never touched.
 
-Attacks weigh this much because a duel is only won with them. On November 24, 2026 a deck of 3 Pixie, 3 Death Trap, 3 Dream Shield, 2 Dark Sprite and 3 Ghoul ran out in a boss fight and left a hand of traps and shields. Combat also plays every blade and trap it holds before it attacks, so each extra one costs a round. (The first version of this table had 60% attacks and up to 3 heals; the owner then asked for the small attacks to go and for more blades.)
+Attacks weigh this much because a duel is only won with them. On November 24, 2026 a deck of 3 Pixie, 3 Death Trap, 3 Dream Shield, 2 Dark Sprite and 3 Ghoul ran out in a boss fight and left a hand of traps and shields. Combat also plays every blade and trap it holds before it attacks, so each extra one costs a round. (The numbers were set with the owner over that day: more attacks first, then more blades, then a third trap. A trap costs no pips, so it is something to cast in a round spent saving pips for a big attack, and each one is used up by the next hit.)
 
 ### Ranking rule for attacks
 
 1. Strength of an attack is **average damage × accuracy**, and **× 1.5 if it hits every enemy**. The numbers are read from the card in the game, so a newer, higher-rank spell ranks above an older one because it hits harder, not because of its level.
 2. Own-school attacks come first, strongest first. Each gets as many copies as the deck allows before the next one is used.
 3. One attack slot in three is held for the strongest attack that costs **at most two pips**, so the opening rounds have something to cast.
-4. **Outclassed attacks are left out.** An attack whose strength is under 40% of the wizard's strongest is one he has outgrown. A round spent on it is a round not spent on the big one, and the wand already supplies a set of small one-pip attacks as item cards. Outclassed attacks stay only as far as needed to keep six attacks in the deck.
-5. Attacks from other schools only fill slots the wizard's own school cannot, and the same 40% line applies to them.
+4. **Outclassed attacks go last.** An attack whose strength is under 40% of the wizard's strongest is one he has outgrown. It comes after every copy of the stronger attacks, so it fills what they leave free and is the first to fall out when the deck is full. It is not dropped to leave slots empty.
+5. Attacks from other schools come after all of those, and the same 40% line orders them.
 
-"Outclassed" is judged per cast, not per pip. Per pip Dark Sprite (85) beats Ghoul (80 per pip), yet Ghoul (160) is the card worth a round next to Banshee (275), and Dark Sprite is not.
+"Outclassed" is judged per cast, not per pip. Per pip Dark Sprite (85) beats Ghoul (80 per pip), yet Ghoul (160) is the card worth a round next to Banshee (275).
 
-Example for a Death wizard who knows Dark Sprite, Ghoul, Banshee, Death Trap and Pixie, three copies each allowed: Banshee × 3, Ghoul × 3, Death Trap × 2, Pixie × 2. Ten cards, plus the wand's item cards. Once he learns Deathblade, three of those join.
+Why they are not dropped: for an hour on November 24, 2026 they were. The deck went from 13 cards to 10 (Banshee × 3, Ghoul × 3, Death Trap × 2, Pixie × 2), and in the next boss fight, 15 rounds long, the wizard passed 5 rounds holding cards he had no pips for and cast one Banshee. A one-pip attack is exactly what fills such a round.
+
+Example for a Death wizard who knows Dark Sprite, Ghoul, Banshee, Death Trap and Pixie, three copies each allowed: Banshee × 3, Ghoul × 3, Dark Sprite × 3, Death Trap × 3, Pixie × 2. Fourteen cards. Once he learns Deathblade, three of those join.
 
 A card counts as an attack, blade, trap or heal by the same tests the combat code applies to it in a duel, so the deck never carries a "blade" that combat would not play as one.
 
