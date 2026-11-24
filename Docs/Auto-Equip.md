@@ -9,7 +9,7 @@ It is off by default and starts as a dry run that only reports what it would put
 - It only ever presses two things in the backpack: an item's row and the Equip button. It never buys, sells, trashes, feeds or sockets anything.
 - It fills seven slots: hat, robe, boots, wand, athame, amulet, ring. Decks are left alone on purpose (each deck item holds its own cards, so swapping it would throw away the deck in use), and so are pets and mounts.
 - An item is chosen only when the game's own requirements for it (level, school) are understood and met. A requirement of a kind the code does not know makes the item ineligible.
-- The item being worn stays unless another one beats it by at least one point and two percent.
+- The item being worn stays unless another one gives more damage, or the same damage and at least one point and two percent more of everything else.
 - Nothing is pressed during a duel, a dialogue or a loading screen, with a monster within 1500 units, or while you have the backpack open yourself.
 - The row to select is found by the item's name; when no row carries it, nothing is pressed.
 - After every press of Equip the worn items are read back from the client's memory. If the chosen item cannot be put on, the slot is put back to what was worn before, and the same plan is tried at most three times.
@@ -21,7 +21,8 @@ Before and after every swap the wizard's own totals are read from the game (what
 
 The totals are then rated with the same exchange rates as the items:
 
-- worth more afterwards: the swap stays;
+- more damage afterwards: the swap stays, whatever else moved; less damage: it is undone;
+- with the damage unchanged, worth more afterwards: the swap stays;
 - worth less: the old item goes back on (or the new one comes off an empty slot), and that item is not offered again in this run;
 - nothing moved although the item's stats said something should (the game is given six seconds): treated the same way, as "no gain";
 - nothing moved and nothing was expected to (an item that only gives a card): the swap stays;
@@ -41,7 +42,9 @@ python3 Tools/GameData/gear.py --school Death --level 10 --health 700 "offset da
 
 ## How items are compared
 
-`Engine/gear_chooser.py` gives every item one number in "health points": what its stats are worth to this wizard compared to plain extra health. One percent of the wizard's own maximum health is called a unit, so percent stats matter little to a new wizard and a lot later on.
+**Damage comes first, always** (the user, 2026-11-24: "damage should go over health for sure"). For each slot the item that gives the wizard the most damage wins: damage percent and flat damage for his own school or for all schools. Only between items that give the same damage does everything else decide.
+
+For that, `Engine/gear_chooser.py` gives every item one number in "health points": what its stats are worth to this wizard compared to plain extra health. One percent of the wizard's own maximum health is called a unit, so percent stats matter little to a new wizard and a lot later on. The same rates weigh damage percent against flat damage when two items give different kinds of damage.
 
 | Stat | Worth |
 | --- | --- |
@@ -61,7 +64,7 @@ python3 Tools/GameData/gear.py --school Death --level 10 --health 700 "offset da
 | Item cards | 0.3 units per copy, up to seven |
 | Other schools' damage, accuracy, critical and pierce; energy; fishing luck | nothing |
 
-Damage counts double what an even trade against health would give. That is the user's wish (2026-11-24): of Wizard's hats, Helm of Nightmares (+3 Death damage, +3% Death resist) was to win over Sapphyra's Studded Helm (+35 health).
+The user's own test case: of Wizard's hats, Helm of Nightmares (+3 Death damage, +3% Death resist) wins over Sapphyra's Studded Helm (+35 health), and of his robes Martyr's Raiment (+2 Death damage) wins over Onyx Studded Cloak (+44 health).
 
 Every comparison is written to the event log as a `gear_plan` event: each candidate per slot, its number, whether the wizard may wear it and why not.
 

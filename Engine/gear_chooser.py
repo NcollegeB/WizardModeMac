@@ -1,14 +1,16 @@
 """Which of the wizard's own items to wear. Pure: no game, no files.
 
-Every item is given one number, in "health points": what its stats are worth to this wizard
-compared to plain extra health. For each slot the eligible item with the highest number wins,
-and the item being worn stays unless another one beats it by a clear margin.
+Damage comes first, always (the user, 2026-11-24: "damage should go over health for sure").
+For each slot the eligible item that gives the wizard the most damage wins: damage percent
+and flat damage for his own school or for all schools. Only between items that give the same
+damage does everything else decide, as one number in "health points": what an item's stats
+are worth to this wizard compared to plain extra health. The item being worn stays unless
+another one gives more damage, or the same damage and clearly more of the rest.
 
 The exchange rates (one percent of the wizard's health is called a "unit" below):
 - health: 1 point each; mana: 0.3 each;
-- damage for the wizard's school, or for all schools: 3 units per percent. Damage counts
-  double what an even trade against health would give, at the user's wish (2026-11-24: a
-  helm with +3 damage was to win over one with +35 health);
+- damage for the wizard's school, or for all schools: 3 units per percent (this is also what
+  weighs damage percent against flat damage when two items give different kinds);
 - flat damage 15 each and flat resistance 6 each, at any level (a typical hit is about a
   fifth of the wizard's health, so one point of flat damage is as much damage as 500/health
   percent, which at 3 units per percent is always 15 points; likewise for hits taken);
@@ -33,6 +35,7 @@ from gear_data import SCHOOLS, SLOTS, Item
 MIN_UNIT_HEALTH = 400      # a new wizard's health; below this a unit would make percent stats worthless
 SWAP_MARGIN_POINTS = 1.0   # a swap must gain at least this much...
 SWAP_MARGIN_SHARE = 0.02   # ...and at least this share of what the worn item is worth
+DAMAGE_EPSILON = 0.01      # damage scores closer than this are the same damage
 
 # stat -> (points, in units?, counts for "all schools", counts for own school, share for one other school)
 _PER_SCHOOL = {
@@ -76,6 +79,7 @@ class Rated:
     eligible: bool
     why: str = ""        # why not eligible, when it is not
     parts: dict = dataclasses.field(default_factory=dict)
+    damage: float = 0.0  # the part of the score that is damage for this wizard; compared first
 
 
 @dataclasses.dataclass
@@ -87,6 +91,10 @@ class Swap:
     @property
     def gain(self) -> float:
         return self.new.score - (self.old.score if self.old else 0.0)
+
+    @property
+    def damage_gain(self) -> float:
+        return self.new.damage - (self.old.damage if self.old else 0.0)
 
 
 @dataclasses.dataclass
@@ -236,12 +244,22 @@ def totals_changes(before, after, school) -> list:
 def judge(before, after, expects_change) -> tuple:
     """(verdict, gain) from the game's totals before and after a swap.
 
-    "better": the totals are worth more. "worse": worth less. "same": nothing moved and
-    nothing was expected to (an item that only gives cards). "no gain": nothing moved though
-    the item's stats said something should. "unread": the totals could not be read."""
+    Damage first, as in the plan: more damage is "better" and less is "worse" whatever else
+    moved. With the damage unchanged: "better" when the totals are worth more, "worse" when
+    worth less, "same" when nothing moved and nothing was expected to (an item that only
+    gives cards), "no gain" when nothing moved though the item's stats said something should.
+    "unread": the totals could not be read."""
     if not before or not after or "health" not in before or "health" not in after:
         return "unread", 0.0
     gain = round(totals_worth(after, before["health"]) - totals_worth(before, before["health"]), 2)
+    damage = {key: value for key, value in TOTALS.items() if key in ("damage", "flatDamage")}
+    one = unit(before["health"])
+    damage_gain = round(sum((after.get(key, 0.0) - before.get(key, 0.0)) * points * (one if in_units else 1.0)
+                            for key, (points, in_units) in damage.items() if key in before and key in after), 2)
+    if damage_gain > DAMAGE_EPSILON:
+        return "better", gain
+    if damage_gain < -DAMAGE_EPSILON:
+        return "worse", gain
     if gain > 0.01:
         return "better", gain
     if gain < -0.01:
@@ -265,10 +283,15 @@ def measurable(item, school) -> bool:
     return False
 
 
+def damage_part(parts) -> float:
+    """The damage in an item's score: damage percent and flat damage, own school or all."""
+    return round(sum(worth for key, worth in parts.items() if key.rpartition(".")[2] in ("Damage", "FlatDamage")), 2)
+
+
 def rate(owned, level, school, health) -> Rated:
     ok, why = eligible(owned.item, level, school)
     points, parts = score(owned.item, school, health)
-    return Rated(owned=owned, score=points, eligible=ok, why=why, parts=parts)
+    return Rated(owned=owned, score=points, eligible=ok, why=why, parts=parts, damage=damage_part(parts))
 
 
 def plan(owned, level, school, health) -> Plan:
@@ -278,8 +301,9 @@ def plan(owned, level, school, health) -> Plan:
         rated = [rate(entry, level, school, health) for entry in owned if entry.item is not None and entry.item.slot == slot]
         if not rated:
             continue
-        # Best first. Among equals the worn one, then the higher-level one, then a fixed order.
-        rated.sort(key=lambda r: (-r.score, not r.owned.equipped, -required_level(r.owned.item.requirements), r.owned.gid))
+        # Most damage first, then the highest number. Among equals the worn one, then the
+        # higher-level one, then a fixed order.
+        rated.sort(key=lambda r: (-r.damage, -r.score, not r.owned.equipped, -required_level(r.owned.item.requirements), r.owned.gid))
         slots[slot] = rated
         worn = next((r for r in rated if r.owned.equipped), None)
         best = next((r for r in rated if r.eligible and not r.owned.equipped), None)
@@ -290,7 +314,9 @@ def plan(owned, level, school, health) -> Plan:
                 swaps.append(Swap(slot=slot, new=best))
             continue
         margin = max(SWAP_MARGIN_POINTS, abs(worn.score) * SWAP_MARGIN_SHARE)
-        if best.score - worn.score >= margin:
+        more_damage = best.damage - worn.damage > DAMAGE_EPSILON
+        same_damage = abs(best.damage - worn.damage) <= DAMAGE_EPSILON
+        if more_damage or (same_damage and best.score - worn.score >= margin):
             swaps.append(Swap(slot=slot, new=best, old=worn))
     return Plan(swaps=swaps, slots=slots, level=level, school=school, health=health)
 
@@ -322,14 +348,15 @@ def swap_json(swap) -> dict:
     return {"slot": swap.slot, "equip": swap.new.owned.item.name, "equipStats": describe_stats(swap.new.owned.item),
             "equipScore": swap.new.score, "replace": swap.old.owned.item.name if swap.old else None,
             "replaceStats": describe_stats(swap.old.owned.item) if swap.old else None,
-            "replaceScore": swap.old.score if swap.old else None, "gain": round(swap.gain, 2)}
+            "replaceScore": swap.old.score if swap.old else None, "gain": round(swap.gain, 2),
+            "damageGain": round(swap.damage_gain, 2)}
 
 
 def plan_json(found) -> dict:
     """The whole comparison, for the event log: every candidate, its number, and why not."""
     table = {}
     for slot, rated in found.slots.items():
-        table[slot] = [{"name": r.owned.item.name, "score": r.score, "worn": r.owned.equipped, "eligible": r.eligible,
+        table[slot] = [{"name": r.owned.item.name, "damage": r.damage, "score": r.score, "worn": r.owned.equipped, "eligible": r.eligible,
                         **({"why": r.why} if r.why else {}), "stats": describe_stats(r.owned.item)} for r in rated]
     return {"level": found.level, "school": found.school, "health": found.health,
             "swaps": [swap_json(swap) for swap in found.swaps], "slots": table}
