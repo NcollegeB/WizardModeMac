@@ -89,6 +89,11 @@ parser.add_argument("--spell-training", action="store_true")
 parser.add_argument("--spell-training-live", action="store_true")
 args = parser.parse_args()
 
+# Game text can hold characters the runtime's console encoding lacks; printing one must
+# never take a loop down (it did, in a spell training step, on 2026-11-24).
+for _stream in (sys.stdout, sys.stderr):
+    with contextlib.suppress(Exception):
+        _stream.reconfigure(errors="replace")
 EVENTS = open(args.events, "a", encoding="utf-8")
 mac_adapter.set_trail_file(os.path.join(os.path.dirname(os.path.abspath(args.events)), "actions.log"))
 state = {"stop": None, "phase": "starting"}
@@ -327,6 +332,28 @@ ZONE_SEARCH = os.environ.get("ENGINE_ZONE_SEARCH", "slow") != "off"  # ground po
 SEARCH_JUMP_PAUSE = 4.0
 
 
+async def travel_to_quest_zone(client, objective):
+    """A collect quest has no arrow, so nothing in Deimos's questing leads to its zone.
+
+    wizsprinter's navigator (the one behind Deimos's zone commands) knows the way between
+    zones; it is asked for the place the objective names ("... in Triton Avenue").
+    """
+    place = objective.split(" in ")[-1].split("(")[0].split("<")[0].strip()
+    if not place or time.time() - state.get("travel_tried", {}).get(place, 0) < 300:
+        return
+    state.setdefault("travel_tried", {})[place] = time.time()
+    emit("travel_to_quest_zone", place=place, start=await client.zone_name())
+    from wizwalker.extensions.wizsprinter.wiz_navigator import toZoneDisplayName
+    result = None
+    try:
+        result = await asyncio.wait_for(toZoneDisplayName([client], "WC " + place), 180)
+    except (asyncio.TimeoutError, KeyboardInterrupt, Exception) as exc:
+        if asyncio.current_task().cancelling():
+            raise asyncio.CancelledError() from None
+        result = type(exc).__name__
+    emit("travel_to_quest_zone_done", place=place, result=result, zone=await client.zone_name())
+
+
 async def guarded_auto_collect_rewrite(self, client):
     objective = (await read_objective(client) or "").lower()
     plain_defeat = objective.startswith("defeat ") and " collect " not in objective
@@ -339,6 +366,8 @@ async def guarded_auto_collect_rewrite(self, client):
         if state.get("search_skip_reported") != (objective, zone):
             state["search_skip_reported"] = (objective, zone)
             emit("zone_search_skipped", objective=objective, zone=zone, in_quest_zone=in_quest_zone)
+        if ZONE_SEARCH and not in_quest_zone and " in " in objective and not (objective.startswith(ARROW_QUEST_PREFIXES) or plain_defeat):
+            await travel_to_quest_zone(client, objective)
         await asyncio.sleep(2)
         return
     emit("zone_search", objective=objective, zone=zone)

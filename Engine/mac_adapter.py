@@ -803,3 +803,33 @@ async def rescue_if_underground(client, depth: float = 300.0):
     if lifted is not None:
         trail("lifted", to=_short(lifted))
     return lifted
+
+
+# --- 11. short window texts ---------------------------------------------------------------
+#
+# The client keeps strings of up to seven characters inside the string object itself and
+# longer ones behind a pointer. wizwalker's Window.maybe_text always follows the pointer,
+# so "Yes", "No", "OK" and "Train" came back empty or as stray symbols: quest menus with
+# short labels were skipped and declining buttons were never recognised (found by the
+# spell training work, 2026-11-24). Capacity sits at +24; below 8 the text is inline.
+from wizwalker.memory.memory_objects.window import Window as _Window
+
+_pointer_maybe_text = _Window.maybe_text
+
+
+async def _maybe_text_with_inline(self, *, check_type: bool = False) -> str:
+    try:
+        offset = 712 if await self.maybe_read_type_name() in ("ControlText", "ControlList") else 736
+        base = await self.read_base_address() + offset
+        length = await self.read_typed(base + 16, Primitive.int32)
+        capacity = await self.read_typed(base + 24, Primitive.int32)
+        if length == 0:
+            return ""
+        if 0 < length <= 4096 and 0 <= capacity < 8:
+            return (await self.read_bytes(base, length * 2)).decode("utf-16-le", errors="replace")
+    except Exception:
+        pass
+    return await _pointer_maybe_text(self, check_type=check_type)
+
+
+_Window.maybe_text = _maybe_text_with_inline
