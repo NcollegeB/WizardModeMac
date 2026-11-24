@@ -96,9 +96,7 @@ final class EngineSession: ObservableObject {
             running = true
             if let latest, latest.phase == "running" {
                 adopting = true
-                flags = EngineFlags(questing: latest.questing ?? flags.questing, combat: latest.combat ?? flags.combat,
-                                    dialogue: latest.dialogue ?? flags.dialogue, sideQuests: latest.sideQuests ?? flags.sideQuests,
-                                    potions: latest.potions ?? flags.potions, healthGuard: latest.healthGuard ?? flags.healthGuard)
+                flags = latest.flags(over: flags)
                 adopting = false
             }
         }
@@ -115,9 +113,7 @@ final class EngineSession: ObservableObject {
         }
         if alive, let latest, latest.phase == "running", Date().timeIntervalSince(lastLocalEdit) > 2 {
             // Toggles changed somewhere else (a terminal, another window): show what the engine has.
-            let current = EngineFlags(questing: latest.questing ?? flags.questing, combat: latest.combat ?? flags.combat,
-                                      dialogue: latest.dialogue ?? flags.dialogue, sideQuests: latest.sideQuests ?? flags.sideQuests,
-                                      potions: latest.potions ?? flags.potions, healthGuard: latest.healthGuard ?? flags.healthGuard)
+            let current = latest.flags(over: flags)
             if current != flags { adopting = true; flags = current; adopting = false }
         }
         guard alive, !stopping, let latest else { return }
@@ -184,6 +180,21 @@ struct EnginePanel: View {
                         Toggle(isOn: $session.flags.healthGuard) {
                             OptionLabel(title: "Recover before fights", detail: "Wisps and rest below 70% health",
                                         systemImage: "heart.fill", school: .life)
+                        }
+                    }
+                    Card(title: "Spell training", systemImage: nil) {
+                        Toggle(isOn: $session.flags.spellTraining) {
+                            OptionLabel(title: "Learn school spells", detail: "Visits the trainer when a new spell opens up",
+                                        systemImage: "book.closed.fill", school: .death)
+                        }
+                        Toggle(isOn: $session.flags.spellTrainingDryRun) {
+                            Text("Dry run: only report what it would learn").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
+                        }
+                        .disabled(!session.flags.spellTraining).padding(.leading, 38)
+                        if session.flags.spellTraining, let note = session.status?.spellTrainingNote, !note.isEmpty {
+                            Label(note, systemImage: "sparkles")
+                                .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.inkSoft)
+                                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                         }
                     }
                     loginCard

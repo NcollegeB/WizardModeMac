@@ -1,0 +1,524 @@
+"""Spell training against a stand-in for the game. Run: python3 -m unittest discover -s Tests/Engine
+
+The stand-in models the trainer window as the game's GUI/NPCTraining.gui lays it out: rows
+with a name, a level and a cost, a preview pane, a Train button and a Yes/No box.
+"""
+import asyncio
+import json
+import os
+import sys
+import tempfile
+import types
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "Engine"))
+import spell_plan  # noqa: E402
+import spell_training  # noqa: E402
+from spell_plan import PLANS, Row  # noqa: E402
+
+DEATH, FIRE = 78318724, 2343174
+RAVENWOOD = "WizardCity/WC_Ravenwood"
+
+
+class FakeGame:
+    """A Death wizard and Malorn Ashthorn's window. `known` are the spells he has."""
+
+    def __init__(self, level=6, known=("Dark Sprite",), zone="WizardCity/WC_Streets/WC_Unicorn", school_id=DEATH):
+        self.level_now, self.known, self.zone_now, self.school_id = level, list(known), zone, school_id
+        self.points = 2
+        self.costs = {}                 # spell -> cost text, default "Free"
+        self.menu = None                # NPC menu texts shown before the window, or None
+        self.greetings = 0              # dialogue boxes before anything opens
+        self.opens = True               # the trainer window opens at all
+        self.preview_override = None
+        self.title_override = None
+        self.caption = "Are you sure you want to add this spell to your spellbook?"
+        self.buttons = [("leftButton", "<center>Yes</center>", True), ("rightButton", "<center>No</center>", True), ("centerButton", "OK", False)]
+        self.charge_on_train = 0        # training points the "game" takes although the row said Free
+        self.is_free = True
+        self.dorm_button_works, self.home_key_works = True, True
+        self.at_trainer = False         # the trainer's interact prompt is already showing
+        self.menu_already_open = False  # the NPC's menu was left open by an earlier visit
+        self.window = self.box = False
+        self.selected = None
+        self.calls = []
+        self.x_presses = 0
+
+    # --- what the engine reads
+    async def free(self): return self.is_free
+    async def zone(self): return self.zone_now
+    async def level(self): return self.level_now
+    async def school(self): return self.school_id, spell_plan.SCHOOL_IDS.get(self.school_id)
+    async def wizard_key(self): return "42"
+    async def spell_count(self): return len(self.known)
+    async def training_points(self): return self.points if self.window else None
+
+    async def loading(self): return False
+    async def prepare(self): return []
+
+    async def press_dorm_button(self):
+        self.calls.append(("dorm button",))
+        if self.dorm_button_works:
+            self.zone_now = spell_training.DORM
+        return "clicked"
+
+    async def press_home_key(self):
+        self.calls.append(("home key",))
+        if self.home_key_works:
+            self.zone_now = spell_training.DORM
+        return "pressed twice"
+
+    async def wait_for_zone_change(self, old, seconds): return self.zone_now
+
+    async def leave_dorm(self):
+        self.calls.append(("leave dorm",))
+        self.zone_now = RAVENWOOD
+
+    async def visible_windows(self): return ["WorldView", "WorldView/windowHUD", "WorldView/SomePopup"]
+
+    async def approach(self, plan, attempt):
+        self.calls.append(("approach", plan["trainer"], attempt))
+        return {"prompt": True, "title": plan["trainer"], "foundInZone": True, "position": list(plan["position"])}
+
+    async def prompt(self):
+        return {"prompt": self.at_trainer, "title": "Malorn Ashthorn" if self.at_trainer else "", "foundInZone": None, "position": None}
+
+    async def interact(self):
+        self.x_presses += 1
+        if self.greetings:
+            return
+        if self.menu is None and self.opens:
+            self.window = True
+
+    async def trainer_window_open(self): return self.window
+    async def npc_menu_options(self):
+        shown = self.menu is not None and not self.window and not self.greetings and (self.x_presses or self.menu_already_open)
+        return self.menu if shown else None
+
+    async def choose_npc_menu(self, index):
+        self.calls.append(("menu", self.menu[index]))
+        self.window, self.menu = self.opens, None
+
+    async def close_npc_menu(self): self.calls.append(("close menu",)); self.menu = None
+    async def dialogue_open(self): return self.greetings > 0 and self.x_presses > 0
+    async def advance_dialogue(self): self.greetings -= 1
+
+    def _rows(self):
+        rows = []
+        for spell in PLANS["Death"]["spells"]:
+            if spell["name"] in self.known:
+                continue  # this stand-in hides learned spells
+            cost = self.costs.get(spell["name"], "Free")
+            rows.append(Row(slot=len(rows) + 1, name=spell["name"], level=spell["level"], cost=spell_plan.parse_cost(cost),
+                            greyed=spell["requires"] not in self.known or spell["level"] > self.level_now, level_text=str(spell["level"]), cost_text=cost))
+        return rows
+
+    async def read_rows(self): return self._rows() if self.window else []
+    async def first_page(self): pass
+    async def next_page(self): return False
+
+    async def select(self, slot):
+        self.selected = next(row.name for row in self._rows() if row.slot == slot)
+        self.calls.append(("select", self.selected))
+
+    async def selection(self):
+        slot = next((row.slot for row in self._rows() if row.name == self.selected), None)
+        return self.preview_override if self.preview_override is not None else self.selected, [slot] if slot else []
+
+    async def train_button(self): return "ready" if self.selected else "greyed out"
+
+    async def press_train(self):
+        self.calls.append(("train", self.selected))
+        self.box = True
+
+    async def confirmation(self): return (self.caption, self.buttons) if self.box else None
+    async def box_title(self): return self.title_override if self.title_override is not None else (self.selected or "")
+
+    async def press_box_button(self, name):
+        self.calls.append(("box", name))
+        self.box = False
+        if name == "leftButton" and "add this spell" in self.caption:
+            self.known.append(self.selected)
+            self.points -= self.charge_on_train
+            self.selected = None
+
+    async def decline_box(self): self.calls.append(("box", "declined")); self.box = False
+    async def dismiss_notice(self): pass
+
+    async def close_trainer(self):
+        if self.window:
+            self.calls.append(("close",))
+        self.window = False
+        return True
+
+    def did(self, what): return [call for call in self.calls if call[0] == what]
+
+
+class SpellTrainingTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.events, self.state, self.clock = [], {}, [1000.0]
+        self.flags = {"spellTraining": True, "spellTrainingDryRun": False, "dialogue": True, "sideQuests": True}
+        spell_training.configure(emit=lambda kind, **data: self.events.append((kind, data)), state=self.state, flags=self.flags,
+                                 run_dir=self.directory.name)
+
+        async def no_sleep(_seconds):
+            pass
+        spell_training._sleep = no_sleep
+        spell_training._now = lambda: self.clock[0]
+        self.rebuilds = []
+        deck = types.ModuleType("deck_update")
+        deck.request_rebuild = self.rebuilds.append
+        sys.modules["deck_update"] = deck
+        self.addCleanup(sys.modules.pop, "deck_update", None)
+
+    def run_step(self, game):
+        return asyncio.run(spell_training._step(game))
+
+    def kinds(self): return [kind for kind, _data in self.events]
+    def event(self, kind): return next(data for name, data in self.events if name == kind)
+    def record(self):
+        with open(os.path.join(self.directory.name, "spell-training.json"), encoding="utf-8") as f:
+            return json.load(f)["wizards"]["Death:42"]
+
+    def test_dry_run_reports_and_buys_nothing(self):
+        self.flags["spellTrainingDryRun"] = True
+        game = FakeGame(level=6)
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.calls[:2], [("dorm button",), ("leave dorm",)])
+        self.assertEqual(game.zone_now, RAVENWOOD)
+        self.assertEqual(game.did("select"), [("select", "Ghoul")])
+        self.assertEqual(game.did("train"), [], "a dry run never presses Train")
+        self.assertEqual(game.known, ["Dark Sprite"])
+        self.assertEqual(self.event("spell_training_would_train"), {"spell": "Ghoul", "level": 5, "cost": 0, "trainingPoints": 2, "selectionConfirmed": True})
+        self.assertFalse(game.window, "the trainer window is closed again")
+        self.assertIsNone(self.state["side_task"])
+        self.assertEqual(spell_training.status()["spellTrainingNote"], "Dry run: would learn Ghoul from Malorn Ashthorn (free)")
+        self.assertEqual(self.rebuilds, [])
+        self.assertFalse(self.run_step(game), "the same dry run is not repeated at the same level")
+        self.flags["spellTrainingDryRun"] = False
+        self.assertTrue(self.run_step(game), "switching dry run off makes the real visit")
+        self.assertEqual(game.known, ["Dark Sprite", "Ghoul"])
+
+    def test_learns_the_free_spell_and_asks_for_a_deck_rebuild(self):
+        game = FakeGame(level=6)
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.did("train"), [("train", "Ghoul")])
+        self.assertEqual(game.did("box"), [("box", "leftButton")])
+        self.assertEqual(game.known, ["Dark Sprite", "Ghoul"])
+        self.assertEqual(game.points, 2)
+        learned = self.event("spell_learned")
+        self.assertEqual((learned["spell"], learned["cost"], learned["trainingPoints"], learned["spells"]), ("Ghoul", 0, [2, 2], [1, 2]))
+        self.assertTrue(learned["deckRebuildRequested"])
+        self.assertEqual(self.rebuilds, ["spell learned: Ghoul"])
+        self.assertEqual(self.record()["learned"], ["Ghoul"])
+        self.assertEqual(spell_training.status()["spellTrainingNote"], "Learned Ghoul from Malorn Ashthorn")
+        self.assertFalse(self.run_step(game), "nothing more until the next listed level")
+        game.level_now = 7
+        self.assertFalse(self.run_step(game))
+        game.level_now = 8
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.known, ["Dark Sprite", "Ghoul", "Dream Shield"])
+
+    def test_catches_up_in_one_visit_in_the_games_order(self):
+        game = FakeGame(level=10)
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.did("train"), [("train", "Ghoul"), ("train", "Dream Shield"), ("train", "Banshee")])
+        self.assertEqual(len(game.did("leave dorm")), 1)
+        self.assertEqual(self.record()["learned"], ["Ghoul", "Dream Shield", "Banshee"])
+
+    def test_a_spell_already_known_costs_one_look_only(self):
+        game = FakeGame(level=6, known=("Dark Sprite", "Ghoul"))
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.did("train"), [])
+        self.assertEqual(self.record()["settled"]["Ghoul"]["result"], "not offered")
+        game.level_now = 7
+        self.assertFalse(self.run_step(game), "no visit per level for a spell the trainer does not list")
+        game.level_now = 8
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.did("train"), [("train", "Dream Shield")])
+        self.assertEqual(self.record()["learned"], ["Dream Shield", "Ghoul"], "being sold Dream Shield proves Ghoul was known")
+
+    def test_a_row_that_costs_a_training_point_is_never_bought(self):
+        game = FakeGame(level=6)
+        game.costs["Ghoul"] = "1"
+        self.assertTrue(self.run_step(game))
+        self.assertEqual((game.did("select"), game.did("train")), ([], []))
+        self.assertEqual(self.record()["settled"]["Ghoul"]["result"], "costs 1 training point")
+        self.assertFalse(self.run_step(game))
+
+    def test_a_cost_that_is_not_free_or_a_number_is_refused(self):
+        game = FakeGame(level=6)
+        game.costs["Ghoul"] = "Required"
+        self.run_step(game)
+        self.assertEqual(game.did("train"), [])
+        self.assertEqual(self.record()["settled"]["Ghoul"]["result"], "cost not readable")
+
+    def test_a_preview_naming_another_spell_stops_before_train(self):
+        game = FakeGame(level=6)
+        game.preview_override = "Banshee"
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.did("train"), [])
+        self.assertEqual(game.known, ["Dark Sprite"])
+        self.assertIn("could not be confirmed", self.event("spell_training_done")["why"])
+        self.assertFalse(self.run_step(game), "a failed visit is not repeated straight away")
+        self.clock[0] += spell_training.RETRY_AFTER + 1
+        self.assertTrue(self.run_step(game))
+
+    def test_an_unexpected_box_is_declined(self):
+        game = FakeGame(level=6)
+        game.caption = "Are you sure you want to buy back Training Points?"
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.did("box"), [("box", "declined")])
+        self.assertEqual(game.known, ["Dark Sprite"])
+
+    def test_a_box_headed_with_another_spell_is_declined(self):
+        game = FakeGame(level=6)
+        game.title_override = "Banshee"
+        self.run_step(game)
+        self.assertEqual(game.did("box"), [("box", "declined")])
+        self.assertEqual(game.known, ["Dark Sprite"])
+
+    def test_a_box_without_a_single_yes_is_declined(self):
+        game = FakeGame(level=6)
+        game.buttons = [("centerButton", "OK", True)]
+        self.run_step(game)
+        self.assertEqual(game.did("box"), [("box", "declined")])
+
+    def test_a_training_point_taken_anyway_is_reported_not_recorded(self):
+        game = FakeGame(level=6)
+        game.charge_on_train = 1
+        self.assertTrue(self.run_step(game))
+        self.assertNotIn("spell_learned", self.kinds())
+        self.assertIn("training points 2 to 1", self.event("spell_training_done")["why"])
+        self.assertEqual(self.record()["learned"], [])
+        self.assertEqual(self.rebuilds, [])
+
+    def test_gets_through_a_greeting_and_the_npc_menu(self):
+        game = FakeGame(level=6)
+        game.greetings, game.menu = 2, ["Quests", "Train"]
+        self.flags["dialogue"] = False
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.did("menu"), [("menu", "Train")])
+        self.assertEqual(game.known, ["Dark Sprite", "Ghoul"])
+
+    def test_picks_the_unlabelled_entry_next_to_a_quest(self):
+        game = FakeGame(level=8, known=("Dark Sprite", "Ghoul"))
+        game.menu = ["The Buried Truth", ""]
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.did("menu"), [("menu", "")])
+        self.assertEqual(game.known, ["Dark Sprite", "Ghoul", "Dream Shield"])
+
+    def test_a_menu_left_open_is_used_without_teleporting_or_pressing_x(self):
+        game = FakeGame(level=8, known=("Dark Sprite", "Ghoul"), zone=RAVENWOOD)
+        game.menu, game.menu_already_open = ["The Buried Truth", ""], True
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.did("approach"), [], "the game holds the wizard while the menu is up: no teleport")
+        self.assertEqual(game.x_presses, 0)
+        self.assertEqual(game.known, ["Dark Sprite", "Ghoul", "Dream Shield"])
+
+    def test_no_teleport_when_the_trainers_prompt_is_already_showing(self):
+        game = FakeGame(level=8, known=("Dark Sprite", "Ghoul"), zone=RAVENWOOD)
+        game.at_trainer = True
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.did("approach"), [])
+        self.assertEqual(game.x_presses, 1)
+        self.assertEqual(game.known, ["Dark Sprite", "Ghoul", "Dream Shield"])
+
+    def test_a_menu_without_training_is_closed(self):
+        game = FakeGame(level=6)
+        game.menu = ["Quests", "Shop"]
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.did("close menu"), [("close menu",)])
+        self.assertEqual(self.event("spell_training_done")["why"], "the trainer's menu has no training entry")
+
+    def test_gives_up_after_three_failed_visits_at_a_level(self):
+        game = FakeGame(level=6)
+        game.opens = False
+        for _ in range(spell_training.MAX_FAILURES):
+            self.assertTrue(self.run_step(game))
+            self.clock[0] += spell_training.RETRY_AFTER + 1
+        self.assertFalse(self.run_step(game))
+        self.assertEqual(spell_training.status()["spellTrainingNote"], "Spell training did not finish: the trainer window did not open")
+        game.level_now, game.opens = 7, True
+        self.assertTrue(self.run_step(game), "a new level is a new chance")
+
+    def test_stays_put_when_there_is_nothing_to_do_or_it_is_not_safe(self):
+        self.assertFalse(self.run_step(FakeGame(level=4)), "below the first listed level")
+        self.assertFalse(self.run_step(FakeGame(level=6, zone="WizardCity/WC_Streets/Interiors/WC_Unicorn_HedgeMaze")), "inside a tower")
+        self.assertFalse(self.run_step(FakeGame(level=6, zone="Krokotopia/KT_Hub")), "outside Wizard City")
+        busy = FakeGame(level=6)
+        busy.is_free = False
+        self.assertFalse(self.run_step(busy), "in a duel, loading or talking")
+        dorm = FakeGame(level=6, zone=spell_training.DORM)
+        self.assertTrue(self.run_step(dorm), "the dorm is a fine place to start from")
+        self.assertEqual(dorm.calls[0], ("leave dorm",))
+        self.assertEqual(self.kinds().count("spell_training_visit"), 1)
+
+    def test_unknown_school_and_indoor_trainers_do_nothing(self):
+        self.assertFalse(self.run_step(FakeGame(level=6, school_id=1)))
+        self.assertEqual(self.event("spell_training_unknown_school"), {"school_id": 1})
+        fire = FakeGame(level=6, school_id=FIRE)
+        self.assertFalse(self.run_step(fire))
+        self.assertFalse(self.run_step(fire))
+        self.assertEqual(self.kinds().count("spell_training_trainer_indoors"), 1)
+        self.assertEqual(fire.calls, [])
+        self.assertIn("Dalia Falmea teaches inside the Fire school", spell_training.status()["spellTrainingNote"])
+
+    def test_a_cancelled_visit_takes_its_mark_off_and_closes_the_window_next_time(self):
+        game = FakeGame(level=6)
+        hits = []
+
+        async def cancel_twice(self_game=game):
+            hits.append(1)
+            raise asyncio.CancelledError()  # the engine restarting its loops, asking a second time
+        original_select, original_close = game.select, game.close_trainer
+
+        async def cancelled_select(slot):
+            raise asyncio.CancelledError()
+        game.select, game.close_trainer = cancelled_select, cancel_twice
+        with self.assertRaises(asyncio.CancelledError):
+            self.run_step(game)
+        self.assertIsNone(self.state["side_task"], "the quest menu loop is not left paused")
+        self.assertTrue(game.window, "the window is still open")
+        game.select, game.close_trainer = original_select, original_close
+        self.clock[0] += 1
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.calls.count(("close",)), 2, "closed first, then the normal visit")
+        self.assertEqual(game.known, ["Dark Sprite", "Ghoul"])
+
+    def test_the_home_key_is_the_second_way_into_the_dorm(self):
+        game = FakeGame(level=6)
+        game.dorm_button_works = False
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.calls[:3], [("dorm button",), ("home key",), ("leave dorm",)])
+        self.assertEqual(game.known, ["Dark Sprite", "Ghoul"])
+        ways = [(data["how"], data["zone"]) for kind, data in self.events if kind == "spell_training_travel"]
+        self.assertEqual(ways, [("dorm button", "WizardCity/WC_Streets/WC_Unicorn"), ("home key", spell_training.DORM)])
+
+    def test_a_visit_that_cannot_leave_reports_what_is_on_screen(self):
+        game = FakeGame(level=6)
+        game.dorm_button_works = game.home_key_works = False
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.calls, [("dorm button",), ("home key",), ("dorm button",)])
+        self.assertEqual(self.event("spell_training_travel_blocked")["windows"], ["WorldView", "WorldView/windowHUD", "WorldView/SomePopup"])
+        self.assertEqual(self.event("spell_training_done")["why"], "could not get to Ravenwood")
+
+    def test_starting_in_ravenwood_or_the_dorm_skips_the_trip_home(self):
+        there = FakeGame(level=6, zone=RAVENWOOD)
+        self.assertTrue(self.run_step(there))
+        self.assertEqual(there.calls[0], ("approach", "Malorn Ashthorn", 0))
+
+    def test_a_failing_event_log_does_not_cut_a_visit_short(self):
+        def emit(kind, **data):
+            self.events.append((kind, data))
+            if kind == "spell_trainer_confirmation":
+                raise UnicodeEncodeError("charmap", "x", 0, 1, "character maps to <undefined>")  # as seen live
+        spell_training._engine["emit"] = emit
+        game = FakeGame(level=6)
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.did("box"), [("box", "leftButton")])
+        self.assertEqual(game.known, ["Dark Sprite", "Ghoul"])
+
+    def test_only_text_that_reads_like_text_is_kept(self):
+        self.assertEqual(spell_training._plain("Yes"), "Yes")
+        self.assertEqual(spell_training._plain("Train\x00"), "Train")
+        self.assertEqual(spell_training._plain("\u01ce\u03c0"), "", "what the No button read as before the fix")
+        self.assertEqual(spell_training._plain("Are you sure you want to add this spell to your spellbook?"),
+                         "Are you sure you want to add this spell to your spellbook?")
+        self.assertEqual(spell_training._plain(None), "")
+
+    def test_says_so_once_when_the_trainer_has_nothing_left(self):
+        game = FakeGame(level=16)
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.known, ["Dark Sprite", "Ghoul", "Dream Shield", "Banshee", "Vampire"])
+        game.level_now = 20
+        self.assertFalse(self.run_step(game))
+        self.assertFalse(self.run_step(game))
+        self.assertEqual(self.kinds().count("spell_training_finished"), 1)
+        self.assertEqual(spell_training.status()["spellTrainingNote"],
+                         "Malorn Ashthorn has nothing more to teach. Later Death spells come from Dworgyn in Nightside, from level 18, and from quests.")
+        self.assertEqual(len(game.did("leave dorm")), 1, "no further trips")
+
+    def test_the_mark_stays_on_while_a_window_left_open_is_closed(self):
+        game = FakeGame(level=4, zone=RAVENWOOD)
+        game.window = True
+        spell_training._run["left_open"] = True
+        seen = []
+
+        async def close():
+            seen.append(self.state.get("side_task"))
+            game.window = False
+            return True
+        game.close_trainer = close
+        self.assertFalse(self.run_step(game))
+        self.assertEqual(seen, ["spell training"])
+        self.assertIsNone(self.state["side_task"])
+        self.assertFalse(spell_training._run["left_open"])
+
+    def test_the_toggle_off_never_touches_the_game(self):
+        self.flags["spellTraining"] = False
+        self.assertFalse(asyncio.run(spell_training.step(object())))
+
+
+class SpellPlanTests(unittest.TestCase):
+    def test_every_list_is_a_chain_in_level_order(self):
+        self.assertEqual(sorted(PLANS), ["Balance", "Death", "Fire", "Ice", "Life", "Myth", "Storm"])
+        self.assertEqual(sorted(spell_plan.SCHOOL_IDS.values()), sorted(PLANS))
+        for school, plan in PLANS.items():
+            levels = [spell["level"] for spell in plan["spells"]]
+            self.assertEqual(levels, [5, 8, 10, 16], school)
+            for before, after in zip(plan["spells"], plan["spells"][1:]):
+                self.assertEqual(after["requires"], before["name"], school)
+        self.assertEqual([s for s in PLANS if spell_plan.reachable(PLANS[s])], ["Death", "Balance"])
+
+    def test_row_checks(self):
+        ghoul = PLANS["Death"]["spells"][0]
+        ok = Row(1, "<center>Ghoul</center>", 5, 0, False)
+        self.assertEqual(spell_plan.choose_row([ok], ghoul, 6), (ok, "ok"))
+        self.assertEqual(spell_plan.choose_row([ok], ghoul, 4)[1], "needs level 5")
+        self.assertEqual(spell_plan.choose_row([Row(1, "Ghoul", 6, 0, False)], ghoul, 9)[1], "the game lists level 6, the plan says 5")
+        self.assertEqual(spell_plan.choose_row([ok, Row(2, "ghoul", 5, 0, False)], ghoul, 6)[1], "listed more than once")
+        self.assertEqual(spell_plan.choose_row([Row(1, "Ghoul", 5, 0, True)], ghoul, 6)[1], "greyed out by the game")
+        self.assertEqual(spell_plan.choose_row([Row(1, "Ghoulish", 5, 0, False)], ghoul, 6)[1], "not offered")
+        self.assertEqual(spell_plan.choose_row([Row(1, "Ghoul", 5, 2, False)], ghoul, 6)[1], "costs 2 training points")
+        self.assertEqual(spell_plan.choose_row([Row(1, "Ghoul", 5, 2, False)], ghoul, 6, training_points_allowed=2)[1], "ok")
+
+    def test_texts(self):
+        self.assertEqual(spell_plan.parse_cost("<center>Free</center>"), 0)
+        self.assertEqual(spell_plan.parse_cost(" 2 "), 2)
+        for odd in ("", "Required", "1 TP", "-1", None):
+            self.assertIsNone(spell_plan.parse_cost(odd), odd)
+        self.assertEqual(spell_plan.parse_number("<center>12</center>"), 12)
+        self.assertIsNone(spell_plan.parse_number("1/3"))
+        self.assertTrue(spell_plan.selection_confirmed("Ghoul", "<center>ghoul</center>", [], 1))
+        self.assertFalse(spell_plan.selection_confirmed("Ghoul", "Banshee", [1], 1))
+        self.assertTrue(spell_plan.selection_confirmed("Ghoul", "", [1], 1))
+        self.assertFalse(spell_plan.selection_confirmed("Ghoul", "", [1, 2], 1))
+        self.assertFalse(spell_plan.selection_confirmed("Ghoul", "", [], 1))
+        self.assertEqual(spell_plan.yes_button([("leftButton", "Yes", True), ("rightButton", "No", True)]), "leftButton")
+        self.assertIsNone(spell_plan.yes_button([("leftButton", "Yes", False), ("rightButton", "No", True)]))
+        self.assertIsNone(spell_plan.yes_button([("leftButton", "Yes", True), ("rightButton", "Yes", True)]))
+        self.assertEqual(spell_plan.training_option(["Quests", "Train"]), 1)
+        self.assertEqual(spell_plan.training_option(["Learn Spells"]), 0)
+        self.assertIsNone(spell_plan.training_option(["Train", "Train pets"]))
+        self.assertIsNone(spell_plan.training_option(["Quests", "Restrain"]))
+        self.assertEqual(spell_plan.training_option(["The Buried Truth", ""]), 1, "Malorn Ashthorn at level 8, as read live")
+        self.assertEqual(spell_plan.training_option(["The Buried Truth", "<string;GUI_Training>"]), 1)
+        self.assertEqual(spell_plan.training_option(["<string;GUI_Training>", "<string;GUI_RespecService>", "A Quest"]), 0)
+        self.assertIsNone(spell_plan.training_option(["", ""]), "two unlabelled entries: no guess")
+        self.assertIsNone(spell_plan.training_option([""]), "a lone unlabelled entry is not known to be training")
+        self.assertIsNone(spell_plan.training_option(["The Buried Truth", "Another Quest"]))
+
+    def test_learned_needs_one_more_spell_at_the_expected_price(self):
+        self.assertTrue(spell_plan.learned_confirmed(3, 4, 2, 2, 0, False))
+        self.assertFalse(spell_plan.learned_confirmed(3, 4, 2, 1, 0, False))
+        self.assertFalse(spell_plan.learned_confirmed(3, 3, 2, 2, 0, False))
+        self.assertFalse(spell_plan.learned_confirmed(3, 5, 2, 2, 0, False))
+        self.assertTrue(spell_plan.learned_confirmed(None, None, None, None, 0, False))
+        self.assertFalse(spell_plan.learned_confirmed(None, None, 2, 2, 0, True))
+
+
+if __name__ == "__main__":
+    unittest.main()
