@@ -24,7 +24,7 @@ final class ActivityModel: ObservableObject {
 
         var school: Theme.School {
             switch self {
-            case .all: return .myth
+            case .all: return .ice
             case .movement: return ActivityEntry.Category.movement.school
             case .combat: return ActivityEntry.Category.combat.school
             case .quest: return ActivityEntry.Category.quest.school
@@ -121,8 +121,8 @@ final class ActivityModel: ObservableObject {
     }
 }
 
-/// The right half of the window: an adventure log on a parchment scroll. Everything the bot
-/// does appears here, newest at the bottom, and it scrolls by itself.
+/// The right half of the window: the activity log on a glass panel. Everything the bot does
+/// appears here, newest at the bottom, and it scrolls by itself.
 struct ActivityLogView: View {
     @ObservedObject var model: ActivityModel
     let engineLive: Bool
@@ -131,7 +131,7 @@ struct ActivityLogView: View {
         VStack(spacing: 12) {
             header
             filters
-            scroll
+            log.glassPanel(radius: 18, wash: 1.9)
             footer
         }
         .padding(.horizontal, 18).padding(.vertical, 16)
@@ -141,35 +141,36 @@ struct ActivityLogView: View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 9) {
-                    Text("Adventure Log")
-                        .font(Theme.title(22))
-                        .foregroundStyle(Theme.goldTrim)
-                        .shadow(color: .black.opacity(0.6), radius: 0, y: 1.5)
+                    Text("Activity log")
+                        .font(Theme.title(24))
+                        .foregroundStyle(Theme.onSky)
+                        .lift()
                     if engineLive {
                         Text("LIVE")
-                            .font(.system(size: 9.5, weight: .heavy, design: .rounded)).tracking(1)
+                            .font(.system(size: 9.5, weight: .heavy)).tracking(1)
                             .foregroundStyle(.white)
                             .padding(.horizontal, 7).padding(.vertical, 2)
                             .background(Capsule().fill(Theme.School.fire.gem))
-                            .overlay(Capsule().strokeBorder(Theme.goldTrim, lineWidth: 1))
+                            .overlay(Capsule().strokeBorder(.white.opacity(0.8), lineWidth: 1))
                     }
                 }
                 Text("Every move, cast and quest step, and each key, click and hook it sends")
-                    .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.starlight.opacity(0.75)).lineLimit(2)
+                    .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.onSky.opacity(0.9)).lift().lineLimit(2)
             }
             Spacer(minLength: 8)
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(Theme.inkSoft)
                 TextField("Search the log", text: $model.search)
-                    .textFieldStyle(.plain).font(Theme.body(12, .medium)).foregroundStyle(Theme.ink).frame(width: 130)
+                    .textFieldStyle(.plain).font(Theme.body(12)).foregroundStyle(Theme.ink).frame(width: 130)
                 if !model.search.isEmpty {
                     Button { model.search = "" } label: { Image(systemName: "xmark.circle.fill") }
                         .buttonStyle(.plain).foregroundStyle(Theme.inkSoft)
                 }
             }
             .padding(.horizontal, 10).padding(.vertical, 6)
-            .background(Capsule().fill(Theme.parchment))
-            .overlay(Capsule().strokeBorder(Theme.goldTrim, lineWidth: 1.5))
+            .background(Capsule().fill(LinearGradient(colors: [.white.opacity(0.95), .white.opacity(0.8)], startPoint: .top, endPoint: .bottom)))
+            .overlay(Capsule().strokeBorder(.white, lineWidth: 1))
+            .shadow(color: Theme.hex(0x00304D, 0.2), radius: 4, y: 2)
             .environment(\.colorScheme, .light)
         }
     }
@@ -182,16 +183,6 @@ struct ActivityLogView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var scroll: some View {
-        VStack(spacing: -7) {
-            ScrollRod()
-            log
-                .goldFrame(radius: 6, corners: false)
-                .padding(.horizontal, 10)
-            ScrollRod()
-        }
     }
 
     private var log: some View {
@@ -211,7 +202,7 @@ struct ActivityLogView: View {
         .overlay(alignment: .bottom) {
             if !model.follow && !rows.isEmpty {
                 Button { model.follow = true } label: { Label("Latest", systemImage: "arrow.down") }
-                    .buttonStyle(SmallGemButtonStyle(school: .storm))
+                    .buttonStyle(SmallGemButtonStyle(school: .ice))
                     .padding(.bottom, 12)
                     .transition(.opacity)
             }
@@ -220,27 +211,41 @@ struct ActivityLogView: View {
 
     private var emptyState: some View {
         VStack(spacing: 8) {
-            Image(systemName: "scroll")
-                .font(.system(size: 30)).foregroundStyle(Theme.goldDark.opacity(0.7))
-            Text(model.entries.isEmpty ? "The page is blank" : "Nothing matches")
-                .font(Theme.title(16)).foregroundStyle(Theme.ink)
-            Text(model.entries.isEmpty ? "Press Start. Every move, cast and command the bot sends is written here as it happens."
+            Image(systemName: "list.bullet.rectangle")
+                .font(.system(size: 30)).foregroundStyle(Theme.inkSoft.opacity(0.7))
+            Text(model.entries.isEmpty ? "Nothing yet" : "Nothing matches")
+                .font(Theme.body(15, .semibold)).foregroundStyle(Theme.ink)
+            Text(model.entries.isEmpty ? "Press Start. Every move, cast and command the bot sends shows up here as it happens."
                                        : "Try another filter or clear the search.")
-                .font(Theme.body(12, .medium)).foregroundStyle(Theme.inkSoft).multilineTextAlignment(.center).frame(maxWidth: 270)
+                .font(Theme.body(12)).foregroundStyle(Theme.inkSoft).multilineTextAlignment(.center).frame(maxWidth: 270)
         }
+        .halo()
         .padding()
     }
 
     private var footer: some View {
         HStack(spacing: 10) {
             Toggle(isOn: $model.follow) {
-                Text("Auto-scroll").font(Theme.body(12, .semibold)).foregroundStyle(Theme.starlight)
+                Text("Auto-scroll").font(Theme.body(12, .semibold)).foregroundStyle(Theme.onSky).lift().fixedSize()
             }
             .fixedSize()
             .help("Keep the newest line in view. Scrolling up to read turns it off; scrolling to the bottom turns it back on.")
             Text("\(model.visible.count) of \(model.entries.count) lines")
-                .font(Theme.body(11.5, .medium).monospacedDigit()).foregroundStyle(Theme.starlight.opacity(0.6))
-            Spacer()
+                .font(Theme.body(11.5, .medium).monospacedDigit()).foregroundStyle(Theme.onSky.opacity(0.85)).lift()
+                .lineLimit(1).truncationMode(.tail)
+                .layoutPriority(-1)
+            Spacer(minLength: 6)
+            // Names on the buttons when there is room, icons alone in a narrow window.
+            ViewThatFits(in: .horizontal) {
+                footerButtons(named: true)
+                footerButtons(named: false)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func footerButtons(named: Bool) -> some View {
+        let buttons = HStack(spacing: 8) {
             Button { model.copyVisible() } label: { Label("Copy", systemImage: "doc.on.doc") }
                 .help("Copy the lines shown")
             Button { model.clear() } label: { Label("Clear", systemImage: "eraser") }
@@ -249,30 +254,9 @@ struct ActivityLogView: View {
                 .help("Show actions.log and events.jsonl in Finder")
         }
         .buttonStyle(OutlineButtonStyle())
-    }
-}
-
-/// A wooden rod with gold knobs, for the top and bottom of the log scroll.
-struct ScrollRod: View {
-    var body: some View {
-        HStack(spacing: -3) {
-            knob
-            Capsule()
-                .fill(LinearGradient(colors: [Theme.hex(0xA8743A), Theme.hex(0xE3B46A), Theme.hex(0x8A5726), Theme.hex(0x5E3A17)],
-                                     startPoint: .top, endPoint: .bottom))
-                .overlay(Capsule().strokeBorder(Theme.goldDark, lineWidth: 1))
-                .frame(height: 13)
-            knob
-        }
-        .shadow(color: .black.opacity(0.5), radius: 3, y: 2)
-        .zIndex(1)
-    }
-
-    private var knob: some View {
-        Circle()
-            .fill(RadialGradient(colors: [Theme.goldLight, Theme.gold, Theme.goldDark], center: .topLeading, startRadius: 1, endRadius: 14))
-            .overlay(Circle().strokeBorder(Theme.goldDark, lineWidth: 1))
-            .frame(width: 19, height: 19)
+        .lineLimit(1)
+        .fixedSize()
+        if named { buttons.labelStyle(.titleAndIcon) } else { buttons.labelStyle(.iconOnly) }
     }
 }
 
@@ -287,30 +271,37 @@ struct FilterChip: View {
         Button(action: action) {
             HStack(spacing: 5) {
                 Circle().fill(school.gem).frame(width: 8, height: 8)
-                    .overlay(Circle().strokeBorder(Theme.goldLight.opacity(0.8), lineWidth: 0.5))
-                Text(title).font(Theme.body(11.5, selected ? .bold : .semibold))
-                Text("\(count)").font(Theme.body(10, .semibold).monospacedDigit()).opacity(0.75)
+                    .overlay(Circle().strokeBorder(.white.opacity(0.9), lineWidth: 0.5))
+                Text(title).font(Theme.body(11.5, .semibold))
+                Text("\(count)").font(Theme.body(10, .medium).monospacedDigit()).opacity(0.75)
             }
-            .foregroundStyle(selected ? Color.white : Theme.starlight.opacity(0.85))
-            .shadow(color: selected ? .black.opacity(0.4) : .clear, radius: 0, y: 1)
-            .padding(.horizontal, 9).padding(.vertical, 4)
-            .background(Capsule().fill(selected ? AnyShapeStyle(school.gem) : AnyShapeStyle(Color.white.opacity(0.07))))
-            .overlay(Capsule().strokeBorder(selected ? AnyShapeStyle(Theme.goldTrim) : AnyShapeStyle(Theme.gold.opacity(0.35)), lineWidth: selected ? 1.5 : 1))
+            .foregroundStyle(selected ? Color.white : Theme.ink)
+            .shadow(color: selected ? school.deep.opacity(0.9) : .white.opacity(0.6), radius: selected ? 0 : 2, y: selected ? -0.5 : 0)
+            .padding(.horizontal, 10).padding(.vertical, 4)
+            .background(Capsule().fill(selected ? AnyShapeStyle(school.gem)
+                                                : AnyShapeStyle(LinearGradient(colors: [.white.opacity(0.75), .white.opacity(0.45)], startPoint: .top, endPoint: .bottom))))
+            .overlay(Capsule().strokeBorder(selected ? school.deep.opacity(0.6) : .white.opacity(0.85), lineWidth: 1))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
     }
 }
 
-/// Small gold-outlined buttons on the night sky.
+/// Small glass buttons on the backdrop.
 struct OutlineButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(Theme.body(11.5, .semibold))
-            .foregroundStyle(Theme.goldLight)
-            .padding(.horizontal, 10).padding(.vertical, 4)
-            .background(Capsule().fill(Color.white.opacity(configuration.isPressed ? 0.16 : 0.06)))
-            .overlay(Capsule().strokeBorder(Theme.gold.opacity(0.6), lineWidth: 1))
+            .foregroundStyle(Theme.ink)
+            .padding(.horizontal, 11).padding(.vertical, 4)
+            .background(Capsule().fill(LinearGradient(stops: [
+                .init(color: .white.opacity(configuration.isPressed ? 0.6 : 0.92), location: 0),
+                .init(color: .white.opacity(configuration.isPressed ? 0.45 : 0.7), location: 0.5),
+                .init(color: .white.opacity(configuration.isPressed ? 0.35 : 0.55), location: 0.52),
+                .init(color: .white.opacity(configuration.isPressed ? 0.45 : 0.7), location: 1)
+            ], startPoint: .top, endPoint: .bottom)))
+            .overlay(Capsule().strokeBorder(.white, lineWidth: 1))
+            .shadow(color: Theme.hex(0x00304D, 0.2), radius: 3, y: 1)
             .contentShape(Capsule())
     }
 }
@@ -319,14 +310,13 @@ struct SmallGemButtonStyle: ButtonStyle {
     let school: Theme.School
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(Theme.body(12, .bold))
+            .font(Theme.body(12, .semibold))
             .foregroundStyle(.white)
-            .shadow(color: .black.opacity(0.4), radius: 0, y: 1)
+            .shadow(color: school.deep.opacity(0.9), radius: 0, y: -0.5)
             .padding(.horizontal, 12).padding(.vertical, 5)
-            .background(Capsule().fill(school.gem))
-            .overlay(Capsule().strokeBorder(Theme.goldTrim, lineWidth: 1.5))
-            .shadow(color: .black.opacity(0.35), radius: 4, y: 2)
-            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .background(Capsule().fill(school.gem).brightness(configuration.isPressed ? -0.06 : 0))
+            .overlay(Capsule().strokeBorder(.white.opacity(0.85), lineWidth: 1))
+            .shadow(color: Theme.hex(0x00304D, 0.35), radius: 4, y: 2)
     }
 }
 
@@ -336,13 +326,13 @@ struct ActivityRow: View {
     /// Title, repeat count and detail run on as one line of text, so the log stays dense.
     private var line: Text {
         let strong = entry.category == .problem || entry.category == .engine
-        var text = Text(entry.title).font(Theme.body(12.5, strong ? .bold : .medium))
+        var text = Text(entry.title).font(Theme.body(12.5, strong ? .semibold : .regular))
             .foregroundColor(entry.category == .problem ? Theme.alarm : Theme.ink)
         if entry.count > 1 {
             text = text + Text("  ×\(entry.count)").font(Theme.body(11.5, .bold).monospacedDigit()).foregroundColor(entry.category.school.deep)
         }
         if !entry.detail.isEmpty {
-            text = text + Text("   " + entry.detail).font(Theme.body(11.5, .regular)).foregroundColor(Theme.inkSoft)
+            text = text + Text("   " + entry.detail).font(Theme.body(11.5)).foregroundColor(Theme.inkSoft)
         }
         return text
     }
@@ -350,23 +340,24 @@ struct ActivityRow: View {
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Text(ActivityModel.time.string(from: entry.date))
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .font(.system(size: 11, weight: .regular, design: .monospaced))
                 .foregroundStyle(Theme.inkSoft)
             Text(entry.category.tag)
-                .font(.system(size: 9, weight: .heavy, design: .rounded)).tracking(0.6)
+                .font(.system(size: 9, weight: .bold)).tracking(0.5)
                 .foregroundStyle(.white)
-                .shadow(color: .black.opacity(0.35), radius: 0, y: 0.5)
+                .shadow(color: entry.category.school.deep.opacity(0.9), radius: 0, y: -0.5)
                 .frame(width: 52)
                 .padding(.vertical, 2)
                 .background(Capsule().fill(entry.category == .problem
-                                           ? AnyShapeStyle(LinearGradient(colors: [Theme.alarm.mix(with: .white, by: 0.3), Theme.alarm], startPoint: .top, endPoint: .bottom))
+                                           ? AnyShapeStyle(LinearGradient(colors: [Theme.alarm.mix(with: .white, by: 0.35), Theme.alarm], startPoint: .top, endPoint: .bottom))
                                            : AnyShapeStyle(entry.category.school.gem)))
+                .overlay(Capsule().strokeBorder(.white.opacity(0.6), lineWidth: 0.5))
             line
                 .lineLimit(3)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 18).padding(.vertical, 3.5)
-        .background(entry.category == .problem ? Theme.alarm.opacity(0.09) : Color.clear)
+        .padding(.horizontal, 16).padding(.vertical, 3.5)
+        .background(entry.category == .problem ? Theme.alarm.opacity(0.10) : Color.clear)
         .contextMenu {
             Button("Copy line") {
                 NSPasteboard.general.clearContents()

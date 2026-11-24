@@ -2,75 +2,78 @@ import AppKit
 import SwiftUI
 import WizardModeCore
 
-/// A storybook look in the spirit of the game's own interface: a night-sky backdrop, parchment
-/// panels in gold frames, gem buttons and the seven school colours. Everything here is drawn in
-/// code; no art, fonts or logos from the game are used.
+/// A glossy "Aero" look: a sky-blue to emerald backdrop with a bright glare in one corner and a
+/// green glow in the other, frosted glass panels with a white rim and a gloss band along the top,
+/// dark text with a soft white halo, and glossy buttons whose top half catches the light.
+/// Everything is drawn in code.
 enum Theme {
     static func hex(_ value: UInt32, _ opacity: Double = 1) -> Color {
         Color(.sRGB, red: Double((value >> 16) & 0xFF) / 255, green: Double((value >> 8) & 0xFF) / 255,
               blue: Double(value & 0xFF) / 255, opacity: opacity)
     }
 
-    // Night sky
-    static let night = hex(0x0D1636)
-    static let nightMid = hex(0x1B2A63)
-    static let nightViolet = hex(0x2A1C58)
-    static let starlight = hex(0xF6E9C8)
+    // Backdrop
+    static let sky = hex(0x00B4D8)
+    static let deepSky = hex(0x0077B6)
+    static let emerald = hex(0x047857)
+    static let glow = hex(0x11B981)
 
-    // Parchment and ink
-    static let parchment = hex(0xF8EDCF)
-    static let parchmentDeep = hex(0xEBD6A6)
-    static let parchmentEdge = hex(0xD6B97C)
-    static let ink = hex(0x3A2410)
-    static let inkSoft = hex(0x6F5434)
+    // Text
+    static let ink = hex(0x0B1B2B)
+    static let inkSoft = hex(0x2E4659)
+    /// Text that sits straight on the backdrop.
+    static let onSky = Color.white
 
-    // Gold trim
-    static let gold = hex(0xE6B44A)
-    static let goldLight = hex(0xFFE39A)
-    static let goldDark = hex(0x8E6119)
-    static let goldTrim = LinearGradient(colors: [goldLight, gold, goldDark, gold], startPoint: .topLeading, endPoint: .bottomTrailing)
+    /// The thin bright edge of glass.
+    static let rim = LinearGradient(colors: [.white.opacity(0.95), .white.opacity(0.55)], startPoint: .top, endPoint: .bottom)
 
-    /// The seven schools, each with a bright colour for fills and a deeper one for text on parchment.
+    /// Each kind of thing has a colour. The names are kept from the game's schools.
     enum School {
         case fire, ice, storm, myth, life, death, balance
 
         var bright: Color {
             switch self {
-            case .fire: return Theme.hex(0xEE5A2F)
-            case .ice: return Theme.hex(0x4FC3F0)
-            case .storm: return Theme.hex(0x9257E0)
-            case .myth: return Theme.hex(0xE9B824)
-            case .life: return Theme.hex(0x4DBA4F)
-            case .death: return Theme.hex(0x6A7080)
-            case .balance: return Theme.hex(0xC07A3C)
+            case .fire: return Theme.hex(0xE8562E)
+            case .ice: return Theme.hex(0x1E9BE0)
+            case .storm: return Theme.hex(0x7E57C2)
+            case .myth: return Theme.hex(0xE09A12)
+            case .life: return Theme.hex(0x2FB34A)
+            case .death: return Theme.hex(0x5E6F82)
+            case .balance: return Theme.hex(0xA8743F)
             }
         }
 
         var deep: Color {
             switch self {
-            case .fire: return Theme.hex(0xB23A14)
-            case .ice: return Theme.hex(0x16739F)
-            case .storm: return Theme.hex(0x6431AE)
-            case .myth: return Theme.hex(0x8F6300)
-            case .life: return Theme.hex(0x2C7A31)
-            case .death: return Theme.hex(0x464B58)
-            case .balance: return Theme.hex(0x87501F)
+            case .fire: return Theme.hex(0xA8341A)
+            case .ice: return Theme.hex(0x0B5E9C)
+            case .storm: return Theme.hex(0x4F2F94)
+            case .myth: return Theme.hex(0x8A5A00)
+            case .life: return Theme.hex(0x1B7A31)
+            case .death: return Theme.hex(0x37444F)
+            case .balance: return Theme.hex(0x6E4720)
             }
         }
 
+        /// Glossy glass in this colour: a bright upper half with a crisp edge at the middle.
         var gem: LinearGradient {
-            LinearGradient(colors: [bright.mix(with: .white, by: 0.35), bright, deep], startPoint: .top, endPoint: .bottom)
+            LinearGradient(stops: [
+                .init(color: bright.mix(with: .white, by: 0.55), location: 0),
+                .init(color: bright.mix(with: .white, by: 0.22), location: 0.48),
+                .init(color: bright, location: 0.52),
+                .init(color: bright.mix(with: deep, by: 0.55), location: 1)
+            ], startPoint: .top, endPoint: .bottom)
         }
     }
 
-    static let alarm = hex(0xC62F2F)
+    static let alarm = hex(0xD03A2A)
 
-    static func title(_ size: CGFloat) -> Font { .custom("Luminari", size: size) }
-    static func body(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font { .custom("Avenir Next", size: size).weight(weight) }
+    static func title(_ size: CGFloat) -> Font { .system(size: size, weight: .light) }
+    static func body(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font { .system(size: size, weight: weight) }
 }
 
 extension Color {
-    /// Blends toward another colour; used for gem highlights.
+    /// Blends toward another colour; used for glass highlights.
     func mix(with other: Color, by amount: Double) -> Color {
         let a = NSColor(self).usingColorSpace(.sRGB) ?? .black, b = NSColor(other).usingColorSpace(.sRGB) ?? .white
         return Color(.sRGB, red: a.redComponent + (b.redComponent - a.redComponent) * amount,
@@ -79,88 +82,71 @@ extension Color {
     }
 }
 
-/// Deep blue sky with scattered stars and a few sparkles.
-struct NightSky: View {
+extension View {
+    /// The soft white glow behind dark text on glass.
+    func halo() -> some View { shadow(color: .white.opacity(0.75), radius: 5) }
+    /// A light shadow under white text on the backdrop.
+    func lift() -> some View { shadow(color: Theme.hex(0x003A5C, 0.45), radius: 2, y: 1) }
+}
+
+/// Sky blue to deep blue to emerald, with a white glare top left and a green glow bottom right.
+struct AeroBackdrop: View {
     var body: some View {
-        ZStack {
-            LinearGradient(colors: [Theme.night, Theme.nightMid, Theme.nightViolet], startPoint: .top, endPoint: .bottom)
-            RadialGradient(colors: [Theme.hex(0x5B6FD8, 0.35), .clear], center: .topTrailing, startRadius: 10, endRadius: 520)
-            Canvas { context, size in
-                var seed: UInt64 = 0x5EED_CAFE
-                func next() -> Double {
-                    seed = seed &* 6364136223846793005 &+ 1442695040888963407
-                    return Double(seed >> 33) / Double(1 << 31)
-                }
-                for _ in 0..<140 {
-                    let x = next() * size.width, y = next() * size.height, r = 0.4 + next() * 1.3, a = 0.15 + next() * 0.6
-                    context.fill(Path(ellipseIn: CGRect(x: x, y: y, width: r, height: r)), with: .color(Theme.starlight.opacity(a)))
-                }
-                for _ in 0..<9 {
-                    let center = CGPoint(x: next() * size.width, y: next() * size.height), arm = 3 + next() * 4
-                    context.fill(Sparkle(arm: arm).path(in: CGRect(x: center.x - arm, y: center.y - arm, width: arm * 2, height: arm * 2)),
-                                 with: .color(Theme.goldLight.opacity(0.35 + next() * 0.4)))
-                }
+        GeometryReader { geometry in
+            let size = max(geometry.size.width, geometry.size.height)
+            ZStack {
+                LinearGradient(stops: [.init(color: Theme.sky, location: 0), .init(color: Theme.deepSky, location: 0.5),
+                                       .init(color: Theme.emerald, location: 1)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                RadialGradient(colors: [Theme.glow.opacity(0.35), Theme.glow.opacity(0)], center: UnitPoint(x: 0.85, y: 0.8),
+                               startRadius: 0, endRadius: size * 0.45)
+                RadialGradient(colors: [.white.opacity(0.5), .white.opacity(0)], center: UnitPoint(x: 0.15, y: 0.2),
+                               startRadius: 0, endRadius: size * 0.35)
             }
         }
         .ignoresSafeArea()
     }
 }
 
-/// A four-pointed star.
-struct Sparkle: Shape {
-    var arm: CGFloat = 6
-    func path(in rect: CGRect) -> Path {
-        let c = CGPoint(x: rect.midX, y: rect.midY), r = min(rect.width, rect.height) / 2, w = r * 0.22
-        var path = Path()
-        path.move(to: CGPoint(x: c.x, y: c.y - r))
-        path.addQuadCurve(to: CGPoint(x: c.x + r, y: c.y), control: CGPoint(x: c.x + w, y: c.y - w))
-        path.addQuadCurve(to: CGPoint(x: c.x, y: c.y + r), control: CGPoint(x: c.x + w, y: c.y + w))
-        path.addQuadCurve(to: CGPoint(x: c.x - r, y: c.y), control: CGPoint(x: c.x - w, y: c.y + w))
-        path.addQuadCurve(to: CGPoint(x: c.x, y: c.y - r), control: CGPoint(x: c.x - w, y: c.y - w))
-        return path
-    }
-}
-
-/// Parchment inside a double gold frame with a sparkle at each corner.
-struct GoldFrame: ViewModifier {
-    var radius: CGFloat = 14
-    var fill: AnyShapeStyle = AnyShapeStyle(LinearGradient(colors: [Theme.parchment, Theme.parchmentDeep], startPoint: .top, endPoint: .bottom))
-    var corners = true
+/// Frosted glass: a white wash, a gloss band along the top, a bright rim, a lit top edge and a
+/// faint sky-blue glow inside the bottom edge.
+struct GlassPanel: ViewModifier {
+    var radius: CGFloat = 22
+    /// How milky the glass is; the log uses more so its small text stays easy to read.
+    var wash: Double = 1
 
     func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         content
-            .background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(fill))
-            .overlay(
-                RoundedRectangle(cornerRadius: radius - 4, style: .continuous)
-                    .strokeBorder(Theme.goldDark.opacity(0.55), lineWidth: 1)
-                    .padding(4)
-            )
-            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Theme.goldTrim, lineWidth: 2.5))
-            .overlay {
-                if corners {
-                    GeometryReader { geometry in
-                        let s: CGFloat = 11
-                        ForEach(0..<4, id: \.self) { index in
-                            Sparkle()
-                                .fill(Theme.goldTrim)
-                                .overlay(Sparkle().stroke(Theme.goldDark, lineWidth: 0.6))
-                                .frame(width: s, height: s)
-                                .position(x: index % 2 == 0 ? 5 : geometry.size.width - 5, y: index < 2 ? 5 : geometry.size.height - 5)
-                        }
-                    }
-                    .allowsHitTesting(false)
+            .background(
+                ZStack(alignment: .top) {
+                    shape.fill(LinearGradient(stops: [.init(color: .white.opacity(0.40 * wash), location: 0),
+                                                      .init(color: .white.opacity(0.22 * wash), location: 0.6),
+                                                      .init(color: .white.opacity(0.28 * wash), location: 1)],
+                                              startPoint: UnitPoint(x: 0.33, y: 0), endPoint: UnitPoint(x: 0.67, y: 1)))
+                    LinearGradient(colors: [.white.opacity(0.5), .white.opacity(0)], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 32)
+                    LinearGradient(colors: [Theme.sky.opacity(0), Theme.sky.opacity(0.22)], startPoint: .center, endPoint: .bottom)
                 }
-            }
-            .shadow(color: .black.opacity(0.45), radius: 8, y: 4)
+                .clipShape(shape)
+            )
+            .overlay(shape.strokeBorder(.white.opacity(0.7), lineWidth: 1))
+            .overlay(
+                shape.inset(by: 1)
+                    .stroke(LinearGradient(colors: [.white.opacity(0.95), .white.opacity(0)], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.12)),
+                            lineWidth: 1)
+                    .allowsHitTesting(false)
+            )
+            .shadow(color: Theme.hex(0x00304D, 0.25), radius: 14, y: 6)
             .environment(\.colorScheme, .light)
     }
 }
 
 extension View {
-    func goldFrame(radius: CGFloat = 14, corners: Bool = true) -> some View { modifier(GoldFrame(radius: radius, corners: corners)) }
+    func glassPanel(radius: CGFloat = 22, wash: Double = 1) -> some View { modifier(GlassPanel(radius: radius, wash: wash)) }
 }
 
-/// A parchment panel with a storybook heading.
+/// A glass panel with a heading.
 struct Card<Content: View>: View {
     var title: String?
     var systemImage: String?
@@ -168,36 +154,21 @@ struct Card<Content: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if let title { Flourish(title: title, systemImage: systemImage) }
+            if let title {
+                HStack(spacing: 6) {
+                    if let systemImage { Image(systemName: systemImage) }
+                    Text(title)
+                }
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Theme.ink)
+                .halo()
+            }
             content
         }
         .foregroundStyle(Theme.ink)
-        .padding(16)
+        .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .goldFrame()
-    }
-}
-
-/// A heading with gold rules on either side: ─── ✦ Automation ✦ ───
-struct Flourish: View {
-    let title: String
-    var systemImage: String?
-    var color: Color = Theme.ink
-
-    var body: some View {
-        HStack(spacing: 7) {
-            rule
-            Sparkle().fill(Theme.gold).frame(width: 8, height: 8)
-            if let systemImage { Image(systemName: systemImage).font(.system(size: 11, weight: .bold)).foregroundStyle(Theme.goldDark) }
-            Text(title).font(Theme.title(15)).foregroundStyle(color).fixedSize()
-            Sparkle().fill(Theme.gold).frame(width: 8, height: 8)
-            rule
-        }
-    }
-
-    private var rule: some View {
-        LinearGradient(colors: [Theme.gold.opacity(0), Theme.gold, Theme.goldDark.opacity(0.6)], startPoint: .leading, endPoint: .trailing)
-            .frame(height: 1.5)
+        .glassPanel()
     }
 }
 
@@ -221,13 +192,15 @@ struct OnOffSwitch: View {
     @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
-        HStack(spacing: 3) {
+        HStack(spacing: 2) {
             segment("OFF", selected: !isOn, school: .fire) { isOn = false }
             segment("ON", selected: isOn, school: .life) { isOn = true }
         }
-        .padding(3)
-        .background(Capsule().fill(LinearGradient(colors: [Theme.hex(0x2B1A0B, 0.85), Theme.hex(0x4A3016, 0.85)], startPoint: .top, endPoint: .bottom)))
-        .overlay(Capsule().strokeBorder(Theme.goldTrim, lineWidth: 1.5))
+        .padding(2)
+        .background(
+            Capsule().fill(LinearGradient(colors: [Theme.hex(0xC9D6E0, 0.9), Theme.hex(0xF4F8FB, 0.95)], startPoint: .top, endPoint: .bottom))
+        )
+        .overlay(Capsule().strokeBorder(Theme.hex(0x7F97AA, 0.8), lineWidth: 1))
         .saturation(isEnabled ? 1 : 0)
         .opacity(isEnabled ? 1 : 0.45)
         .animation(.easeOut(duration: 0.15), value: isOn)
@@ -237,16 +210,17 @@ struct OnOffSwitch: View {
     private func segment(_ title: String, selected: Bool, school: Theme.School, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 10.5, weight: .heavy, design: .rounded))
-                .tracking(0.8)
-                .foregroundStyle(selected ? Color.white : Theme.parchmentDeep.opacity(0.55))
-                .shadow(color: selected ? .black.opacity(0.35) : .clear, radius: 0, y: 1)
+                .font(.system(size: 10.5, weight: .bold))
+                .tracking(0.6)
+                .foregroundStyle(selected ? Color.white : Theme.inkSoft.opacity(0.7))
+                .shadow(color: selected ? school.deep.opacity(0.8) : .clear, radius: 0, y: -0.5)
                 .frame(width: 40, height: 22)
                 .background {
                     if selected {
                         Capsule().fill(school.gem)
-                            .overlay(Capsule().fill(LinearGradient(colors: [.white.opacity(0.45), .clear], startPoint: .top, endPoint: .center)).padding(1.5))
-                            .shadow(color: school.bright.opacity(0.6), radius: 3)
+                            .overlay(Capsule().strokeBorder(school.deep.opacity(0.7), lineWidth: 1))
+                            .overlay(Capsule().inset(by: 1).stroke(.white.opacity(0.5), lineWidth: 0.5))
+                            .shadow(color: school.bright.opacity(0.55), radius: 3)
                     }
                 }
                 .contentShape(Capsule())
@@ -256,57 +230,57 @@ struct OnOffSwitch: View {
     }
 }
 
-/// A toggle's title with a school-coloured gem icon and a one-line explanation.
+/// A toggle's title with a glossy round icon and a one-line explanation.
 struct OptionLabel: View {
     let title: String
     let detail: String
     let systemImage: String
-    var school: Theme.School = .myth
+    var school: Theme.School = .ice
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
             Image(systemName: systemImage)
                 .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(.white)
-                .shadow(color: .black.opacity(0.3), radius: 0, y: 1)
+                .shadow(color: school.deep.opacity(0.8), radius: 0, y: -0.5)
                 .frame(width: 28, height: 28)
                 .background(Circle().fill(school.gem))
-                .overlay(Circle().strokeBorder(Theme.goldTrim, lineWidth: 1.5))
-            VStack(alignment: .leading, spacing: 0) {
-                Text(title).font(Theme.body(13.5, .bold)).foregroundStyle(Theme.ink)
-                Text(detail).font(Theme.body(11.5, .medium)).foregroundStyle(Theme.inkSoft).fixedSize(horizontal: false, vertical: true)
+                .overlay(Circle().strokeBorder(school.deep.opacity(0.6), lineWidth: 1))
+                .overlay(Circle().inset(by: 1).stroke(.white.opacity(0.55), lineWidth: 0.5))
+                .shadow(color: school.bright.opacity(0.35), radius: 3, y: 1)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).font(Theme.body(13.5, .semibold)).foregroundStyle(Theme.ink)
+                Text(detail).font(Theme.body(11.5)).foregroundStyle(Theme.inkSoft).fixedSize(horizontal: false, vertical: true)
             }
+            .halo()
         }
     }
 }
 
-/// A big gem button with a gold rim, for Start and Stop.
+/// A big glossy button, for Start and Stop.
 struct GemButtonStyle: ButtonStyle {
     let school: Theme.School
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         configuration.label
-            .font(Theme.title(17))
+            .font(.system(size: 15, weight: .semibold))
             .foregroundStyle(.white)
-            .shadow(color: .black.opacity(0.45), radius: 0, y: 1)
+            .shadow(color: school.deep.opacity(0.9), radius: 1, y: -0.5)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 9)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(school.gem)
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(LinearGradient(colors: [.white.opacity(0.4), .clear], startPoint: .top, endPoint: .center)).padding(2))
-            )
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.goldTrim, lineWidth: 2.5))
-            .shadow(color: school.bright.opacity(configuration.isPressed ? 0.2 : 0.5), radius: 6, y: 2)
-            .scaleEffect(configuration.isPressed ? 0.98 : 1)
+            .background(shape.fill(school.gem).brightness(configuration.isPressed ? -0.06 : 0))
+            .overlay(shape.strokeBorder(school.deep.opacity(0.75), lineWidth: 1))
+            .overlay(shape.inset(by: 1).stroke(.white.opacity(0.5), lineWidth: 0.5))
+            .shadow(color: school.bright.opacity(configuration.isPressed ? 0.2 : 0.45), radius: 6, y: 2)
             .saturation(isEnabled ? 1 : 0)
             .opacity(isEnabled ? 1 : 0.5)
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(shape)
     }
 }
 
-/// What the engine is doing, in one word and a school colour.
+/// What the engine is doing, in one word and a colour.
 struct RunState: Equatable {
     let title: String
     let school: Theme.School
@@ -315,7 +289,7 @@ struct RunState: Equatable {
 
     init(running: Bool, status: EngineStatus?) {
         guard running else {
-            title = "Stopped"; school = .death; systemImage = "moon.zzz.fill"; live = false; return
+            title = "Stopped"; school = .death; systemImage = "pause.fill"; live = false; return
         }
         live = true
         switch status?.phase {
@@ -323,7 +297,7 @@ struct RunState: Equatable {
             if status?.stuck != nil { title = "Stuck"; school = .myth; systemImage = "exclamationmark.triangle.fill" }
             else if status?.battle == true { title = "In a duel"; school = .fire; systemImage = "flame.fill" }
             else if status?.recovering == true { title = "Recovering"; school = .ice; systemImage = "heart.fill" }
-            else { title = "Running"; school = .life; systemImage = "sparkles" }
+            else { title = "Running"; school = .life; systemImage = "play.fill" }
         case "stopping": title = "Detaching"; school = .balance; systemImage = "eject.fill"
         case "attaching": title = "Attaching"; school = .storm; systemImage = "link"
         case "starting the game and logging in": title = "Logging in"; school = .storm; systemImage = "key.fill"
@@ -338,13 +312,13 @@ struct StatusPill: View {
 
     var body: some View {
         Label(state.title, systemImage: state.systemImage)
-            .font(Theme.body(12, .bold))
+            .font(Theme.body(12, .semibold))
             .foregroundStyle(.white)
-            .shadow(color: .black.opacity(0.4), radius: 0, y: 1)
+            .shadow(color: state.school.deep.opacity(0.9), radius: 0, y: -0.5)
             .padding(.horizontal, 11).padding(.vertical, 5)
             .background(Capsule().fill(state.school.gem))
-            .overlay(Capsule().strokeBorder(Theme.goldTrim, lineWidth: 1.5))
-            .shadow(color: state.school.bright.opacity(glow ? 0.9 : 0.25), radius: glow ? 9 : 3)
+            .overlay(Capsule().strokeBorder(.white.opacity(0.8), lineWidth: 1))
+            .shadow(color: state.school.bright.opacity(glow ? 0.9 : 0.3), radius: glow ? 9 : 3)
             .fixedSize()
             .onAppear { animate() }
             .onChange(of: state.live) { animate() }
@@ -357,7 +331,7 @@ struct StatusPill: View {
     }
 }
 
-/// A gold-framed bar, like the health globe's numbers laid flat.
+/// A glossy bar with its numbers.
 struct MeterBar: View {
     let label: String
     let value: Int
@@ -370,39 +344,39 @@ struct MeterBar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Label(label, systemImage: systemImage).font(Theme.body(12, .bold)).foregroundStyle(school.deep)
+                Label(label, systemImage: systemImage).font(Theme.body(12, .semibold)).foregroundStyle(school.deep)
                 Spacer()
-                Text("\(value) / \(maximum)").font(Theme.body(12, .semibold).monospacedDigit()).foregroundStyle(Theme.inkSoft)
+                Text("\(value) / \(maximum)").font(Theme.body(12, .medium).monospacedDigit()).foregroundStyle(Theme.inkSoft)
             }
+            .halo()
             GeometryReader { geometry in
                 ZStack(alignment: .leading) {
-                    Capsule().fill(Theme.hex(0x2B1A0B, 0.75))
+                    Capsule().fill(LinearGradient(colors: [Theme.hex(0xB9C8D4, 0.9), Theme.hex(0xE8EFF4, 0.95)], startPoint: .top, endPoint: .bottom))
                     Capsule().fill(school.gem)
-                        .overlay(Capsule().fill(LinearGradient(colors: [.white.opacity(0.45), .clear], startPoint: .top, endPoint: .center)).padding(1))
-                        .frame(width: max(8, (geometry.size.width - 4) * fraction))
-                        .padding(2)
+                        .frame(width: max(10, (geometry.size.width - 2) * fraction))
+                        .padding(1)
                 }
-                .overlay(Capsule().strokeBorder(Theme.goldTrim, lineWidth: 1.5))
+                .overlay(Capsule().strokeBorder(Theme.hex(0x7F97AA, 0.8), lineWidth: 1))
             }
-            .frame(height: 13)
+            .frame(height: 12)
             .animation(.easeOut(duration: 0.4), value: fraction)
         }
     }
 }
 
-/// A small gold-rimmed tag such as "Level 10".
+/// A small glassy tag such as "Level 10".
 struct Chip: View {
     let text: String
     let systemImage: String
-    var school: Theme.School = .myth
+    var school: Theme.School = .ice
 
     var body: some View {
         Label(text, systemImage: systemImage)
-            .font(Theme.body(11.5, .bold))
+            .font(Theme.body(11.5, .semibold))
             .foregroundStyle(school.deep)
             .padding(.horizontal, 9).padding(.vertical, 3)
-            .background(Capsule().fill(school.bright.opacity(0.16)))
-            .overlay(Capsule().strokeBorder(Theme.gold.opacity(0.8), lineWidth: 1))
+            .background(Capsule().fill(LinearGradient(colors: [.white.opacity(0.85), school.bright.opacity(0.18)], startPoint: .top, endPoint: .bottom)))
+            .overlay(Capsule().strokeBorder(school.bright.opacity(0.55), lineWidth: 1))
     }
 }
 
@@ -433,7 +407,7 @@ extension ActivityEntry.Category {
         }
     }
 
-    /// Each kind of line wears a school's colour.
+    /// The colour each kind of line wears.
     var school: Theme.School {
         switch self {
         case .movement: return .storm
