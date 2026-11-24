@@ -493,6 +493,28 @@ class Planning(unittest.TestCase):
         self.assertEqual([s.new.owned.item.name for s in self.plan(owned, school="Ice").swaps], ["Deathly Hat For Anyone"],
                          "an Ice wizard may wear neither school hat, so the open one wins on its health alone")
 
+    def test_every_school_gets_its_own_schools_gear(self):
+        from gear_data import SCHOOLS
+        worn = Owned(1, gear("Plain Hat", stats={"MaxHealth": 20}), True)
+        hats = [Owned(10 + index, gear(f"{school} Hat", level=5, school=school, stats={f"{school}.Damage": 3, "MaxHealth": 10}))
+                for index, school in enumerate(SCHOOLS)]
+        open_hats = [Owned(30 + index, gear(f"Open {school} Damage Hat", stats={f"{school}.FlatDamage": 2}))
+                     for index, school in enumerate(SCHOOLS)]
+        self.assertEqual(len(SCHOOLS), 7)
+        for school in SCHOOLS:
+            found = self.plan([worn] + hats + open_hats, school=school)
+            self.assertEqual([s.new.owned.item.name for s in found.swaps], [f"{school} Hat"], school)
+            table = {r.owned.item.name: r for r in found.slots["Hat"]}
+            for other in SCHOOLS:
+                if other != school:
+                    self.assertFalse(table[f"{other} Hat"].eligible, (school, other))
+                    self.assertEqual(table[f"Open {other} Damage Hat"].damage, 0, "another school's damage is no damage to him")
+            self.assertGreater(table[f"Open {school} Damage Hat"].damage, 0)
+
+    def test_a_life_wizard_values_outgoing_healing(self):
+        healer = gear("Healer's Ring", slot="Ring", stats={"Healing": 5})
+        self.assertGreater(chooser.score(healer, "Life", 700)[0], 4 * chooser.score(healer, "Death", 700)[0])
+
     def test_an_empty_slot_is_filled(self):
         ring = Owned(5, gear("Ring", slot="Ring", stats={"MaxHealth": 12}))
         useless = Owned(6, gear("Plain Ring", slot="Ring"))

@@ -16,7 +16,8 @@ The exchange rates (one percent of the wizard's health is called a "unit" below)
   percent, which at 3 units per percent is always 15 points; likewise for hits taken);
 - resistance to all schools: 1 unit per percent; to one school: a seventh of that;
 - accuracy (own school or all): 1 unit per percent; armor piercing 0.6; power pip chance 0.6;
-- incoming healing 0.3 and outgoing healing 0.2 units per percent;
+- incoming healing 0.3 and outgoing healing 0.2 units per percent (outgoing healing: 1 unit
+  for a Life wizard, who heals);
 - critical rating (own school or all) 0.1 unit per point, block 0.08 (one school: a seventh);
 - a starting pip is worth 8 units and a starting power pip 12;
 - item cards count for nothing (the user, 2026-11-24: "I dont really care about item cards on
@@ -59,6 +60,9 @@ _PLAIN = {
     "StunResistance": (0.05, True),
     "ShadowPipRating": (0.03, True),
 }
+# Where a school plays differently: a Life wizard heals, so outgoing healing is worth to him
+# what accuracy is worth to anyone.
+SCHOOL_PLAIN = {"Life": {"Healing": (1.0, True)}}
 PIP_UNITS = 8.0
 POWER_PIP_UNITS = 12.0
 
@@ -195,7 +199,7 @@ def score(item, school, health):
             share = for_all if stat_school == "All" else for_own if stat_school == school else for_other if stat_school in SCHOOLS else 0.0
             worth = value * points * share * (one if in_units else 1.0)
         elif stat in _PLAIN and not stat_school:
-            points, in_units = _PLAIN[stat]
+            points, in_units = SCHOOL_PLAIN.get(school, {}).get(stat, _PLAIN[stat])
             worth = value * points * (one if in_units else 1.0)
         else:
             worth = 0.0

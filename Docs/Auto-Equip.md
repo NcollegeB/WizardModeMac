@@ -57,7 +57,7 @@ For that, `Engine/gear_chooser.py` gives every item one number in "health points
 | Accuracy, own school or all | 1 unit per percent |
 | Armor piercing, own school or all | 0.6 units per percent |
 | Power pip chance | 0.6 units per percent |
-| Incoming / outgoing healing | 0.3 / 0.2 units per percent |
+| Incoming / outgoing healing | 0.3 / 0.2 units per percent (outgoing: 1 unit for a Life wizard) |
 | Critical rating, own school or all | 0.1 unit per point |
 | Block rating, all schools | 0.08 unit per point (one school: a seventh) |
 | Starting pip / power pip | 8 / 12 units each |
