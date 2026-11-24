@@ -146,10 +146,17 @@ async def step(client) -> bool:
 async def _step(game) -> bool:
     flags = _engine["flags"]
     if _run["left_open"]:
-        # The last visit was cut short (the engine restarts its loops when it thinks the
-        # wizard is stuck) before the trainer window could be closed.
-        with contextlib.suppress(Exception):
-            _run["left_open"] = not await asyncio.wait_for(game.close_trainer(), 15)
+        # The last visit ended before the trainer window was really closed (the engine
+        # restarting its loops, or the game showing off a new spell). The side-task mark
+        # keeps the engine's own menu loop out of the trainer's menu meanwhile: live, it
+        # once picked the trainer's quest there before the menu's Exit could be pressed.
+        _engine["state"]["side_task"] = "spell training"
+        try:
+            _run["left_open"] = not await asyncio.wait_for(game.close_trainer(), 20)
+        except Exception:
+            pass
+        finally:
+            _engine["state"]["side_task"] = None
     if not await game.free():
         return False
     zone = await game.zone()
@@ -168,6 +175,9 @@ async def _step(game) -> bool:
     dry_run = bool(flags.get("spellTrainingDryRun", True))
     wanted = spell_plan.due(plan, level, record["learned"], record["settled"], dry_run)
     if not wanted:
+        if spell_plan.finished(plan, record["learned"]):
+            _say_once(("finished", key), "spell_training_finished", school=school, trainer=plan["trainer"], learned=record["learned"],
+                      note=f"{plan['trainer']} has nothing more to teach. {spell_plan.what_comes_after(plan)}")
         return False
     if not spell_plan.reachable(plan):
         _say_once(("indoors", school), "spell_training_trainer_indoors", school=school, trainer=plan["trainer"], zone=plan["zone"],
@@ -853,13 +863,20 @@ class Game:
             await self._press_labelled(("ok",))
 
     async def close_trainer(self) -> bool:
-        for attempt in range(8):  # right after a spell is learned the game shows it off and ignores Exit for about five seconds
+        gone = 0
+        for attempt in range(12):
+            # Right after a spell is learned the game shows it off: for about five seconds Exit
+            # is ignored and the window can read as hidden for a moment. Closed means gone twice.
             gui = await self._trainer(deep=attempt == 0)
             if gui is None:
-                break
-            exit_button = await _child(gui, "TrainingSelection", "ExitButton") or await _named(gui, "ExitButton", "Exit")
-            if exit_button is not None:
-                await self.client.mouse_handler.click_window(exit_button)
+                gone += 1
+                if gone >= 2:
+                    break
+            else:
+                gone = 0
+                exit_button = await _child(gui, "TrainingSelection", "ExitButton") or await _named(gui, "ExitButton", "Exit")
+                if exit_button is not None:
+                    await self.client.mouse_handler.click_window(exit_button)
             await _sleep(0.8)
         if await self._trainer() is not None:
             from wizwalker import Keycode
@@ -869,12 +886,12 @@ class Game:
         # the trainer window closes, and the menu holds him still until its Exit is pressed
         # (seen live: a minute of refused teleports). So the menu is waited for, and closed.
         quiet = 0
-        for _ in range(12):
+        for _ in range(16):
             await _sleep(0.4)
             pressed = False
             with contextlib.suppress(Exception):
                 pressed = await self.close_npc_menu()
             quiet = 0 if pressed else quiet + 1
-            if quiet >= 4:
+            if quiet >= 6:
                 break
         return await self._trainer() is None

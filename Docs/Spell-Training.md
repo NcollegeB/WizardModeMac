@@ -2,7 +2,7 @@
 
 Not in Deimos. When the wizard's level allows a new spell from his own school's trainer, the engine takes him to the trainer in Ravenwood, buys that spell, and asks the deck updater to rebuild the deck. Then questing goes on.
 
-**Status: works live.** On November 23, 2026 the engine took the wizard to Malorn Ashthorn, bought Dream Shield for nothing and confirmed it: the spellbook went from 4 to 5 spells and the training points stayed at 3. It took a dry run and three live tries to get there; what each one taught is under "Live runs" at the end. The spell lists and the window layout come from the installed game's own files, and the decision logic runs against a stand-in for the trainer window (`Tests/Engine`, 30 tests).
+**Status: works live.** The engine has bought two spells for a Death wizard, each for nothing and each confirmed by the spellbook growing by one with the training points unchanged: Dream Shield on November 23, 2026 (after a dry run and three live tries, each of which found something about this client), and Banshee on November 24 in one pass on client build r814545. What each run taught is under "Live runs" at the end. The spell lists and the window layout come from the installed game's own files, and the decision logic runs against a stand-in for the trainer window (`Tests/Engine`, 32 tests).
 
 ## What it does
 
@@ -87,6 +87,7 @@ It only acts while Questing is on, because it runs as a step of the questing loo
 
 - Fire, Ice, Storm, Myth and Life professors teach inside their school buildings. Going through a school door is not built, so for those schools the engine only says so. Death and Balance work from Ravenwood.
 - Spells that come from quests are not covered.
+- Each list ends at level 16. When every spell on it is known the engine makes no more trips and says so once. For Death that is after Vampire: Malorn Ashthorn has nothing more, and the next Death spells come from Dworgyn in Nightside from level 18, which is not built.
 - English client only: "Free", "Yes" and the confirmation text are matched as shown.
 
 ## What has been confirmed live
@@ -123,3 +124,5 @@ Not exercised live: the other six schools, more than one page of rows, and a spe
 **18:40, live, second try.** No teleport, X, menu, window, row, preview, Train. The box came up. Its buttons read as `centerButton` "" and `rightButton` with two stray symbols, so no Yes was found, and writing those symbols to the event log raised in the runtime's console, which ended the visit with the box still open. Nothing was bought. Fixed: read short labels where the client keeps them, never let a logging error stop a visit, check the box's heading, answer an unreadable box with Esc.
 
 **18:43, live, third try.** The engine found the trainer window and the box still open, read heading "Dream Shield", the caption, `centerButton` "Yes" and `rightButton` "No", and pressed Yes. Spells 4 to 5, training points 3 to 3: Dream Shield learned. The window took one more Exit to close while the game showed the new spell, then the menu's Exit was pressed, and the engine detached cleanly.
+
+**November 24, 2026, 11:50 local, live at level 10, client build r814545.** Started in the Commons at 408 of 702 health; the health guard rested the wizard to full first (two minutes). Then dorm button, out of the dorm, teleport to the trainer, prompt, X, menu `["The Buried Truth", "Train"]`, window. Rows: Banshee, level 10, Free, available; Vampire greyed; training points 3. Preview "Banshee", Train, box headed "Banshee", Yes. Spells 5 to 6, training points 3 to 3. From the start of the visit to the confirmation: 81 seconds, 50 of them walking out of the dorm. One flaw: the trainer window read as closed for a moment while the game showed the new spell, the visit ended, and before the window's last Exit and the menu's Exit were pressed the engine's own menu loop picked the trainer's quest, so the wizard accepted "The Buried Truth". Since then the window must read as gone twice, and the side-task mark stays on until the menu is closed.

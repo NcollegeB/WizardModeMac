@@ -60,6 +60,7 @@ PLANS = {
     # student Malorn Ashthorn teaches the same first five spells where the school stood.
     "Death": {"trainer": "Malorn Ashthorn", "object": "WC-RAV-NPC08", "zone": RAVENWOOD,
               "position": (229.3, 6034.8, -30.5),
+              "after": "Later Death spells come from Dworgyn in Nightside, from level 18, and from quests.",
               "spells": [{"name": "Ghoul", "level": 5, "requires": "Dark Sprite"},
                          {"name": "Dream Shield", "level": 8, "requires": "Ghoul"},
                          {"name": "Banshee", "level": 10, "requires": "Dream Shield"},
@@ -114,6 +115,16 @@ class Row:
 
 def plan_for(school: Optional[str]) -> Optional[dict]:
     return PLANS.get(school) if school else None
+
+
+def finished(plan: dict, learned=()) -> bool:
+    """True once every spell on the list is known: this trainer has nothing left to teach."""
+    known = {name.casefold() for name in learned}
+    return all(spell["name"].casefold() in known for spell in plan["spells"])
+
+
+def what_comes_after(plan: dict) -> str:
+    return plan.get("after", f"Higher spells come from {plan['trainer']} and from quests; this list stops at level 16.")
 
 
 def reachable(plan: dict) -> bool:

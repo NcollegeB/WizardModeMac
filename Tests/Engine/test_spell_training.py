@@ -429,6 +429,34 @@ class SpellTrainingTests(unittest.TestCase):
                          "Are you sure you want to add this spell to your spellbook?")
         self.assertEqual(spell_training._plain(None), "")
 
+    def test_says_so_once_when_the_trainer_has_nothing_left(self):
+        game = FakeGame(level=16)
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.known, ["Dark Sprite", "Ghoul", "Dream Shield", "Banshee", "Vampire"])
+        game.level_now = 20
+        self.assertFalse(self.run_step(game))
+        self.assertFalse(self.run_step(game))
+        self.assertEqual(self.kinds().count("spell_training_finished"), 1)
+        self.assertEqual(spell_training.status()["spellTrainingNote"],
+                         "Malorn Ashthorn has nothing more to teach. Later Death spells come from Dworgyn in Nightside, from level 18, and from quests.")
+        self.assertEqual(len(game.did("leave dorm")), 1, "no further trips")
+
+    def test_the_mark_stays_on_while_a_window_left_open_is_closed(self):
+        game = FakeGame(level=4, zone=RAVENWOOD)
+        game.window = True
+        spell_training._run["left_open"] = True
+        seen = []
+
+        async def close():
+            seen.append(self.state.get("side_task"))
+            game.window = False
+            return True
+        game.close_trainer = close
+        self.assertFalse(self.run_step(game))
+        self.assertEqual(seen, ["spell training"])
+        self.assertIsNone(self.state["side_task"])
+        self.assertFalse(spell_training._run["left_open"])
+
     def test_the_toggle_off_never_touches_the_game(self):
         self.flags["spellTraining"] = False
         self.assertFalse(asyncio.run(spell_training.step(object())))
