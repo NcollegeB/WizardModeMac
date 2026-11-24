@@ -645,10 +645,6 @@ class Game:
                 if card and card.name not in cards:
                     cards[card.name] = card
         found = list(cards.values())
-        if found and not any(card.usable_in_duels for card in found):
-            # Every card reading as "not for duels" means that flag has moved in this client.
-            for card in found:
-                card.usable_in_duels = True
         if found and not any(card.addable for card in found):
             for card in found:
                 card.addable = card.current_copies < card.max_copies
@@ -704,15 +700,20 @@ async def read_card(entry):
         return None
     rank = await _try(spell.pip_cost, bool) or await _try(template.spell_rank, bool)
     effects = [await read_effect(effect) for effect in await spell.spell_effects()]
+    # Two readings are logged and not used. On build r814545 the template's "for duels against
+    # monsters" flag read false for every Death spell a level 10 wizard casts in such duels,
+    # so it cannot be where the pinned wizwalker looks; and the shadow pip cost sits next to
+    # it in a structure that may have moved the same way. Neither matters in Wizard City.
+    notes = (f"pve={await _try(template.pve, lambda v: True, '?')} pvp={await _try(template.pvp, lambda v: True, '?')} "
+             f"shadow={await _try(rank.shadow_pips, lambda v: True, '?') if rank else '?'}")
     return chooser.Card(
         name=name,
         school=await _try(template.magic_school_name, lambda v: v in chooser.SCHOOLS, ""),
         pips=await _try(rank.spell_rank, lambda v: 0 <= v <= 14) if rank else None,
-        shadow_pips=await _try(rank.shadow_pips, lambda v: 0 <= v <= 4, 0) if rank else 0,
         accuracy=await _try(spell.accuracy, lambda v: 0 < v <= 100),
         effects=tuple(effect for effect in effects if effect),
         max_copies=await _try(entry.max_copies, lambda v: 0 <= v <= MAX_DECK, 0),
         current_copies=await _try(entry.current_copies, lambda v: 0 <= v <= MAX_DECK, 0),
-        usable_in_duels=await _try(template.pve, lambda v: isinstance(v, bool), True),
         addable=await _try(entry.enabled, lambda v: isinstance(v, bool), True),
-        kind=await _try(template.type_name, lambda v: isinstance(v, str) and len(v) < 32, ""))
+        kind=await _try(template.type_name, lambda v: isinstance(v, str) and len(v) < 32, ""),
+        notes=notes)

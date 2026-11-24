@@ -93,13 +93,17 @@ class Card:
     shadow_pips: int = 0
     addable: bool = True  # False when the deck page shows the card greyed out
     kind: str = ""  # the game's own type name, only shown in logs
+    notes: str = ""  # raw readings the chooser does not use, only shown in logs
 
     def to_json(self, school):
         """For the event log: what was read and how this chooser sees the card for a wizard of `school`."""
         return {"name": self.name, "school": self.school, "pips": self.pips, "accuracy": self.accuracy,
                 "max": self.max_copies, "inDeck": self.current_copies, "kind": self.kind,
                 "role": role_of(self, school) or "", "damage": round(damage_of(self.effects), 1),
-                "strength": round(strength(self), 1), "area": hits_every_enemy(self.effects)}
+                "strength": round(strength(self), 1), "area": hits_every_enemy(self.effects),
+                "effects": [f"{e.kind}@{e.target} {e.param}" + (f" for {e.rounds} rounds" if e.rounds else "")
+                            + (f" [{e.damage_type}]" if e.damage_type else "") for e in list(_leaves(self.effects))[:8]],
+                "notes": self.notes}
 
 
 def _leaves(effects):
