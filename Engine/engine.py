@@ -373,7 +373,17 @@ async def collect_by_name(quester, client, walker):
                         # One jump straight to it. Walking there proved unreliable (ledges,
                         # long graph edges); a single jump is the small risk worth taking.
                         await type(client).teleport(client, where)
-                        await asyncio.sleep(1.5)
+                        await asyncio.sleep(4)
+                        back = await client.body.position()
+                        if back.distance(where) > 600 and await is_free(client):
+                            # Landed, then pulled back to where he was: the server does not
+                            # have him where the client shows him (seen with him in the void
+                            # under Triton Avenue). Nothing works from such a spot; start
+                            # over from the dorm, which puts him somewhere real.
+                            emit("teleport_snapped_back", target=str(where), now=str(back))
+                            state.setdefault("travel_tried", {}).clear()
+                            await go_to_dorm(client, await client.stats.current_hitpoints())
+                            raise CollectibleTaken()
                     for _ in range(20):
                         if await is_visible_by_path(client, npc_range_path):
                             break
