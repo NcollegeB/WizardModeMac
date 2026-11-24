@@ -226,6 +226,14 @@ class Watch:
             return "notice"
         return None
 
+    def forget(self):
+        """No pop-up on screen. Attempts and give-ups were per sighting: the endorse panel after
+        every Team Up has the same text, and after three of them it was never closed again."""
+        self.popup_id, self.popup_attempts, self.popup_last = None, 0, 0.0
+        self.popup_given_up.clear()
+        self.popup_first_seen.clear()
+        self.popup_notified.clear()
+
     def popup_due(self, popup, now):
         """True when this sighting should get a press now."""
         if not popup or popup.get("kind") not in CLOSABLE_KINDS:
@@ -254,8 +262,13 @@ async def handle_popup(client, report, watch, emit, notify, now=None):
     """Close the pop-up the screen shows, if it is one the engine may close."""
     popup = (report or {}).get("popup")
     now = time.time() if now is None else now
-    if popup and "quest" in (popup.get("text") or "").lower():
-        return None  # quest boxes belong to the questing loop (user rule, 2026-11-24)
+    if not popup:
+        watch.forget()  # it went away: the same box coming back later is a new sighting
+        return None
+    if re.search(r"\bquests?\b", (popup.get("text") or "").lower()):
+        # Quest boxes belong to the questing loop (user rule, 2026-11-24). Whole words:
+        # "friend request" contains "quest".
+        return None
     if popup and popup.get("kind") not in CLOSABLE_KINDS and popup.get("id") != watch.popup_id:
         watch.popup_id = popup.get("id")
         emit("screen_popup_seen", kind=popup.get("kind"), text=(popup.get("text") or "")[:200])

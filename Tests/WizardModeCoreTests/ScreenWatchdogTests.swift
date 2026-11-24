@@ -53,6 +53,14 @@ final class ScreenWatchdogTests: XCTestCase {
                                                line("Diego the Duelmaster", y: 0.5), line("OK", y: 0.62)]))
     }
 
+    func testFriendRequestIsNotTakenForAQuestBox() throws {
+        // "request" contains "quest"; the quest rule must match whole words only.
+        let popup = try XCTUnwrap(PopupClassifier.classify([line("You have a new friend request from Lily Stormcaller.", y: 0.4),
+                                                            line("Yes", x: 0.42, y: 0.55), line("No", x: 0.58, y: 0.55)]))
+        XCTAssertEqual(popup.kind, "friend")
+        XCTAssertEqual(popup.button, "No")
+    }
+
     func testUnknownCentredBoxIsOnlyAModal() throws {
         let popup = try XCTUnwrap(PopupClassifier.classify([line("Are you sure you want to leave?", y: 0.45),
                                                             line("Yes", x: 0.42, y: 0.55), line("No", x: 0.58, y: 0.55)]))

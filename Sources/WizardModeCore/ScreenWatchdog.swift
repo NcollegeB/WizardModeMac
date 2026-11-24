@@ -103,7 +103,10 @@ public enum PopupClassifier {
         // The game's own login box belongs to automatic login (live run, 2026-11-23: read as a modal).
         if words.contains("password"), has(["login", "account"]) { return nil }
         // Quest boxes (offers, the quest choice menu, rewards) belong to the questing loop (user rule, 2026-11-24).
-        if has(["quest"]) { return nil }
+        // Whole words only: "friend request" contains "quest", and a substring test left every friend
+        // request on screen.
+        let tokens = Set(words.split(separator: " ").map(String.init))
+        if tokens.contains("quest") || tokens.contains("quests") { return nil }
         // Live, 2026-11-24: "Unable to find your zone on server (connect too long?)" over the loading
         // screen, with Reconnect and Quit. Left alone, the client hung and was lost 90 s later.
         if has(["unable to find your zone", "connect too long"]), closing.contains("reconnect") || has(["reconnect"]) {

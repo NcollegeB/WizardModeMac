@@ -145,6 +145,27 @@ class Popups(unittest.TestCase):
         self.assertEqual(len(notes), 1)
         self.assertIn("reported", notes[0])
 
+    def test_friend_request_is_not_a_quest_box(self):
+        no = FakeWindow("noButton", "No")
+        box = FakeWindow("MessageBoxModalWindow", children=[FakeWindow("txt", "New friend request from Lily Stormcaller"),
+                                                            FakeWindow("yesButton", "Yes"), no])
+        client = FakeClient(FakeWindow("root", children=[box]))
+        report = {"popup": {"id": "f", "kind": "friend", "text": "New friend request from Lily Stormcaller"}}
+        run(sw.handle_popup(client, report, sw.Watch(), lambda k, **d: None, lambda t: None, now=0))
+        self.assertEqual(client.mouse_handler.clicked, [no])
+
+    def test_the_same_box_is_closed_again_on_every_new_sighting(self):
+        close = FakeWindow("closeButton", "Close")
+        box = FakeWindow("EndorsePanel", children=[FakeWindow("txt", "Endorse a wizard you played with!"), close])
+        client = FakeClient(FakeWindow("root", children=[box]))
+        report = {"popup": {"id": "e", "kind": "endorse", "text": "Endorse a wizard you played with!"}}
+        watch, t = sw.Watch(), 0
+        for _ in range(sw.POPUP_ATTEMPTS + 2):  # one press per Team Up, the box gone in between
+            run(sw.handle_popup(client, report, watch, lambda k, **d: None, lambda n: None, now=t))
+            run(sw.handle_popup(client, {"popup": None}, watch, lambda k, **d: None, lambda n: None, now=t + 1))
+            t += 60
+        self.assertEqual(len(client.mouse_handler.clicked), sw.POPUP_ATTEMPTS + 2)
+
     def test_quest_boxes_are_never_pressed(self):
         ok = FakeWindow("okButton", "OK")
         box = FakeWindow("MessageBoxModalWindow", children=[FakeWindow("txt", "New Quest: Colossal Trouble"), ok])
