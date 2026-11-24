@@ -60,7 +60,13 @@ def status() -> dict:
 
 
 def _emit(kind, **data):
-    _engine["emit"](kind, **data)
+    # The engine's emit writes the event file and then prints, and the runtime's console
+    # cannot print every character. A label read as garbage once raised there and cut a visit
+    # short between pressing Train and answering its box. Logging never stops a visit now.
+    try:
+        _engine["emit"](kind, **data)
+    except Exception:
+        pass
     # One short line in the engine's action trail (run/actions.log), so the keys, clicks and
     # teleports of a visit can be told apart from questing's when a client loss is looked into.
     if kind in ("spell_training_visit", "spell_training_done", "spell_trainer_menu", "spell_trainer_selection", "spell_learned"):
@@ -408,8 +414,11 @@ async def _train_one(game, spell, level, dry_run) -> dict:
         await _sleep(0.25)
     if box:
         caption, buttons = box
-        yes = spell_plan.yes_button(buttons) if spell_plan.is_training_confirmation(caption) else None
-        _emit("spell_trainer_confirmation", spell=name, caption=clean(caption),
+        title = clean(await game.box_title()) if hasattr(game, "box_title") else ""
+        # The box is headed with the spell's name. A readable heading naming anything else is not ours.
+        ours = spell_plan.is_training_confirmation(caption) and (not title or spell_plan.same(title, name))
+        yes = spell_plan.yes_button(buttons) if ours else None
+        _emit("spell_trainer_confirmation", spell=name, title=title, caption=clean(caption),
               buttons=[[b[0], clean(b[1]), bool(b[2])] for b in buttons], pressing=yes)
         if yes is None:
             await game.decline_box()
@@ -460,11 +469,36 @@ async def _named(window, *names):
     return None
 
 
+def _plain(text) -> str:
+    """The text if it reads like text, else nothing. A wrong read comes back as stray symbols."""
+    text = (text or "").replace("\x00", "")
+    return text if all(ch == "\n" or " " <= ch <= "~" or ch in "\u2018\u2019\u201c\u201d\u2026" for ch in text) else ""
+
+
+async def _wide_string(window, offset) -> str:
+    """A window's text, read the way the client stores it: up to seven characters sit inside
+    the string object itself, longer ones behind a pointer. wizwalker's maybe_text always
+    follows the pointer, so "Yes", "No" and "Train" came back empty or as stray symbols."""
+    from wizwalker.constants import Primitive
+    base = await window.read_base_address() + offset
+    length = await window.read_typed(base + 16, Primitive.int32)
+    capacity = await window.read_typed(base + 24, Primitive.int32)
+    if not 0 < length <= 4096:
+        return ""
+    address = base if capacity < 8 else await window.read_typed(base, Primitive.int64)
+    return (await window.read_bytes(address, length * 2)).decode("utf-16-le", errors="replace")
+
+
 async def _text(window) -> str:
     if window is None:
         return ""
     with contextlib.suppress(Exception):
-        return await window.maybe_text()
+        kind = await window.maybe_read_type_name()
+        text = _plain(await _wide_string(window, 712 if kind in ("ControlText", "ControlList") else 736))
+        if text:
+            return text
+    with contextlib.suppress(Exception):
+        return _plain(await window.maybe_text())
     return ""
 
 
@@ -785,6 +819,10 @@ class Game:
                 buttons.append((name, await _text(button), await button.is_visible()))
         return await _text(await _named(box, "CaptionText")), buttons
 
+    async def box_title(self) -> str:
+        box = await self._box()
+        return await _text(await _named(box, "TitleText")) if box else ""
+
     async def press_box_button(self, name):
         box = await self._box()
         button = await _named(box, name) if box else None
@@ -801,7 +839,11 @@ class Game:
         return False
 
     async def decline_box(self):
-        await self._press_labelled(("no", "cancel"))
+        """Answer a box with No or Cancel; if no button can be read, Esc, which cancels a box."""
+        if not await self._press_labelled(("no", "cancel")) and await self._box() is not None:
+            from wizwalker import Keycode
+            await self.client.send_key(Keycode.ESC)
+            await _sleep(0.5)
 
     async def dismiss_notice(self):
         """An OK-only box after training, if the game shows one."""

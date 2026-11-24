@@ -31,6 +31,7 @@ class FakeGame:
         self.greetings = 0              # dialogue boxes before anything opens
         self.opens = True               # the trainer window opens at all
         self.preview_override = None
+        self.title_override = None
         self.caption = "Are you sure you want to add this spell to your spellbook?"
         self.buttons = [("leftButton", "<center>Yes</center>", True), ("rightButton", "<center>No</center>", True), ("centerButton", "OK", False)]
         self.charge_on_train = 0        # training points the "game" takes although the row said Free
@@ -131,6 +132,7 @@ class FakeGame:
         self.box = True
 
     async def confirmation(self): return (self.caption, self.buttons) if self.box else None
+    async def box_title(self): return self.title_override if self.title_override is not None else (self.selected or "")
 
     async def press_box_button(self, name):
         self.calls.append(("box", name))
@@ -271,6 +273,13 @@ class SpellTrainingTests(unittest.TestCase):
         self.assertEqual(game.did("box"), [("box", "declined")])
         self.assertEqual(game.known, ["Dark Sprite"])
 
+    def test_a_box_headed_with_another_spell_is_declined(self):
+        game = FakeGame(level=6)
+        game.title_override = "Banshee"
+        self.run_step(game)
+        self.assertEqual(game.did("box"), [("box", "declined")])
+        self.assertEqual(game.known, ["Dark Sprite"])
+
     def test_a_box_without_a_single_yes_is_declined(self):
         game = FakeGame(level=6)
         game.buttons = [("centerButton", "OK", True)]
@@ -400,6 +409,25 @@ class SpellTrainingTests(unittest.TestCase):
         there = FakeGame(level=6, zone=RAVENWOOD)
         self.assertTrue(self.run_step(there))
         self.assertEqual(there.calls[0], ("approach", "Malorn Ashthorn", 0))
+
+    def test_a_failing_event_log_does_not_cut_a_visit_short(self):
+        def emit(kind, **data):
+            self.events.append((kind, data))
+            if kind == "spell_trainer_confirmation":
+                raise UnicodeEncodeError("charmap", "x", 0, 1, "character maps to <undefined>")  # as seen live
+        spell_training._engine["emit"] = emit
+        game = FakeGame(level=6)
+        self.assertTrue(self.run_step(game))
+        self.assertEqual(game.did("box"), [("box", "leftButton")])
+        self.assertEqual(game.known, ["Dark Sprite", "Ghoul"])
+
+    def test_only_text_that_reads_like_text_is_kept(self):
+        self.assertEqual(spell_training._plain("Yes"), "Yes")
+        self.assertEqual(spell_training._plain("Train\x00"), "Train")
+        self.assertEqual(spell_training._plain("\u01ce\u03c0"), "", "what the No button read as before the fix")
+        self.assertEqual(spell_training._plain("Are you sure you want to add this spell to your spellbook?"),
+                         "Are you sure you want to add this spell to your spellbook?")
+        self.assertEqual(spell_training._plain(None), "")
 
     def test_the_toggle_off_never_touches_the_game(self):
         self.flags["spellTraining"] = False
