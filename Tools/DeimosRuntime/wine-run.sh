@@ -7,7 +7,8 @@ main() {
     ROOT="$(cd "$HERE/../.." && pwd)"
     APP="${WIZARD101_APP:-/Applications/Wizard101.app}"
     RUNTIME="${DEIMOS_RUNTIME:-$ROOT/.build/deimos-runtime}"
-    for v in $(env | sed -n 's/^\(CX_[^=]*\|WINE[^=]*\|DYLD_[^=]*\)=.*/\1/p'); do unset "$v"; done
+    # -E: macOS sed has no \| in basic expressions, so the old pattern matched nothing.
+    for v in $(env | sed -nE 's/^((CX_|WINE|DYLD_)[^=]*)=.*/\1/p'); do unset "$v"; done
     export CX_BOTTLE_PATH="$HOME/Library/Application Support/Wizard101/Bottles"
     export WINEDEBUG=-all MVK_CONFIG_LOG_LEVEL=0
     # The bundled interpreter cannot start with a regular file as stdout, so output always goes through a pipe.

@@ -31,3 +31,11 @@ open .build/WizardModeMac.app
 Open the game, pick your wizard and enter the world, then press Start in WizardModeMac. No Screen Recording or Accessibility permission is needed. The older screen-reading prototype is still in `WizardModeCore` and reachable through `--status`, `--observe` and `--test-background-keyboard`.
 
 The code and Deimos attribution are available under the [GPL-3.0 license](LICENSE). Screen captures and game logs stay on the Mac.
+
+## After a game update
+
+The bot starts the game client directly and skips the official launcher, so it never installs game updates. After KingsIsle maintenance that ships a new version, the login is accepted and then dropped ("Connection Lost!"; in `WizardClient.log` the server's `V_r…` number is newer than the one in `Bin/revision.dat`).
+
+When that happens, open the official Wizard101 launcher once, log in there, and let it finish patching. It does not patch until you have logged in. Then close it and press Start in WizardModeMac again.
+
+A new game version can also move the code the engine hooks into. If the engine cannot attach after an update, the hook patterns in `Engine/mac_adapter.py` and the pinned wizwalker need checking against the new build before anything else will work.

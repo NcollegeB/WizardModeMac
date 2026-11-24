@@ -265,6 +265,11 @@ async def leave_dorm(client) -> bool:
     if not await is_free(client):
         return False
     dorm_fails = state.get("dorm_fails", 0)
+    if time.time() - state.get("dorm_seen", 0) > 120:
+        state["dorm_seen"] = time.time()
+    settle = state["dorm_seen"] + mac_adapter.ZONE_CHANGE_GAP_SECONDS - time.time()
+    if settle > 0:
+        await asyncio.sleep(settle)  # just arrived: let the zone change finish on the server first
     emit("leaving_dorm", earlier_failures=dorm_fails)
     # Start from where the game puts a wizard who arrives in the dorm. Walking to the door
     # from anywhere else can end outside the room (2026-11-23: he stood in the sky past the
@@ -329,7 +334,270 @@ _auto_collect_rewrite = Quester.auto_collect_rewrite
 # or two after one of its grid teleports. Until that is understood the wizard does not do
 # it; a quest that truly needs it shows up as a stall instead of a dead client.
 ZONE_SEARCH = os.environ.get("ENGINE_ZONE_SEARCH", "slow") != "off"  # ground points only, in the quest's own zone, paused after each jump
-SEARCH_JUMP_PAUSE = 4.0
+SEARCH_JUMP_PAUSE = 2.0
+SEARCH_ON_FOOT = os.environ.get("ENGINE_SEARCH_ON_FOOT", "1") == "1"  # runs of teleports are what kills the client
+
+
+COLLECTIBLES_FILE = os.path.join(os.path.dirname(os.path.abspath(args.events)), "collectibles.json")
+
+
+def known_collectibles():
+    try:
+        with open(COLLECTIBLES_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def remember_collectible(zone, wanted, where):
+    known = known_collectibles()
+    spots = known.setdefault(f"{zone}|{wanted}", [])
+    if all(abs(x - where.x) + abs(y - where.y) > 200 for x, y, _ in spots):
+        spots.append([round(where.x, 1), round(where.y, 1), round(where.z, 1)])
+        with contextlib.suppress(OSError):
+            with open(COLLECTIBLES_FILE, "w", encoding="utf-8") as f:
+                json.dump(known, f)
+
+
+async def visit_known_collectibles(quester, client, walker):
+    """Go straight to places where this quest's item has been seen before.
+
+    A search from the zone entrance kept ending in the first duel circle, far from the
+    items (2026-11-24: cogs 18,000 units up the street, four trips, none got there).
+    """
+    wanted = (await quester.get_collect_quest_object_name() or "").strip().lower()
+    spots = known_collectibles().get(f"{await client.zone_name()}|{wanted}", [])
+    here = await client.body.position()
+    for x, y, z in sorted(spots, key=lambda p: (p[0] - here.x) ** 2 + (p[1] - here.y) ** 2):
+        if walker.tried.get((round(x / 100), round(y / 100)), 0) > 3:
+            continue
+        waited = time.time()
+        while not await is_free(client) and time.time() - waited < 300:
+            await asyncio.sleep(0.5)
+        emit("visiting_known_collectible", wanted=wanted, at=[x, y, z])
+        mac_adapter.walk_last_stretch = True
+        try:
+            await type(client).teleport(client, XYZ(x, y, z))
+        finally:
+            mac_adapter.walk_last_stretch = False
+        await asyncio.sleep(3)
+        await collect_by_name(quester, client, walker)
+
+
+class CollectibleTaken(Exception):
+    """Ends a zone search early: the item was found by name and picked up."""
+
+
+async def collect_by_name(quester, client, walker):
+    """Deimos's matcher misses some collectibles that are right there.
+
+    2026-11-24: a cog lay a few hundred units from the wizard, label "COG" on screen, and
+    the search walked past it. Its display name could not be looked up, and the fallback
+    compares the whole object name ("...TritonCog...") to "cog" with a threshold it just
+    fails. Here an object counts when the quest's item word is part of its object name or
+    its display name.
+    """
+    wanted = (await quester.get_collect_quest_object_name() or "").strip().lower()
+    if len(wanted) < 3:
+        return
+    skip = ("player", "wisp", "duelcircle", "basic positional", "basic ambient", "teleportpad")
+    for entity in await client.get_base_entity_list():
+        names = []
+        with contextlib.suppress(Exception):
+            template = await entity.object_template()
+            names.append(str(await template.object_name()))
+            with contextlib.suppress(Exception):
+                names.append(await client.cache_handler.get_langcode_name(await template.display_name()))
+        text = " ".join(n for n in names if n).lower()
+        if not text or any(word in text for word in skip):
+            continue
+        if wanted in text.replace("_", " ").replace("-", " ") or wanted in text:
+            where = await entity.location()
+            emit("collectible_found", wanted=wanted, names=names, at=str(where))
+            remember_collectible(await client.zone_name(), wanted, where)
+            spot = (round(where.x / 100), round(where.y / 100))
+            walker.tried[spot] = walker.tried.get(spot, 0) + 1
+            if walker.tried[spot] > 3:
+                continue
+            # Deimos's collect_entity refuses when a mob is anywhere near ("not safe") and
+            # these cogs lie beside duel circles, so it never tried. Walk up and press X; a
+            # duel on the way is fought by the combat loop and the walk resumes.
+            before = await read_objective(client)
+            walker.collecting = True
+            taken = False
+            try:
+                from src.paths import npc_range_path
+                for attempt in range(3):
+                    waited = time.time()
+                    while not await is_free(client) and time.time() - waited < 300:
+                        await asyncio.sleep(0.5)
+                    here = await client.body.position()
+                    if here.distance(where) > 250:
+                        # One jump straight to it. Walking there proved unreliable (ledges,
+                        # long graph edges); a single jump is the small risk worth taking.
+                        await asyncio.sleep(3)  # not straight out of a duel: that jump was pulled back
+                        mac_adapter.walk_last_stretch = True  # land short of it and walk up, as at zone doors
+                        try:
+                            await type(client).teleport(client, where)
+                        finally:
+                            mac_adapter.walk_last_stretch = False
+                        await asyncio.sleep(4)
+                        back = await client.body.position()
+                        if back.distance(where) > 600 and await is_free(client):
+                            # Landed, then pulled back to where he was: the server does not
+                            # have him where the client shows him (seen with him in the void
+                            # under Triton Avenue). Nothing works from such a spot; start
+                            # over from the dorm, which puts him somewhere real.
+                            emit("teleport_snapped_back", target=str(where), now=str(back))
+                            state.setdefault("travel_tried", {}).clear()
+                            await go_to_dorm(client, await client.stats.current_hitpoints())
+                            raise CollectibleTaken()
+                    for _ in range(20):
+                        if await is_visible_by_path(client, npc_range_path):
+                            break
+                        await asyncio.sleep(0.1)
+                    if await is_visible_by_path(client, npc_range_path):
+                        for _ in range(5):
+                            await client.send_key(Keycode.X, 0.1)
+                    await asyncio.sleep(2)
+                    waited = time.time()
+                    while not await is_free(client) and time.time() - waited < 300:
+                        await asyncio.sleep(0.5)
+                    now = await read_objective(client)
+                    if now and before and now != before:
+                        taken = True
+                        break
+            finally:
+                walker.collecting = False
+            emit("collectible_tried", taken=taken, objective=(await read_objective(client) or "")[:60])
+            if taken:
+                raise CollectibleTaken()
+
+
+class NavWalker:
+    """Walks the wizard along the zone's own navigation graph (zone.nav vertices and edges)."""
+
+    def __init__(self, client, vertices, edges):
+        self.client, self.vertices = client, vertices
+        self.links = {i: set() for i in range(len(vertices))}
+        for a, b in edges:
+            if a in self.links and b in self.links:
+                self.links[a].add(b)
+                self.links[b].add(a)
+        self.legs, self.skipped, self.started, self.zone = 0, 0, time.time(), None
+        self.blocked, self.last_jump, self.jumps = 0, 0.0, 0
+        self.on_arrival, self.collecting, self.tried = None, False, {}
+
+    @classmethod
+    async def for_zone(cls, client):
+        from src.teleport_math import load_wad, parse_nav_data
+        wad = await load_wad(await client.zone_name())
+        vertices, edges = parse_nav_data(await wad.get_file("zone.nav"))
+        walker = cls(client, vertices, edges)
+        walker.zone = await client.zone_name()
+        return walker
+
+    def nearest(self, xyz):
+        return min(range(len(self.vertices)), key=lambda i: (self.vertices[i].x - xyz.x) ** 2 + (self.vertices[i].y - xyz.y) ** 2)
+
+    def route(self, start, goal):
+        import heapq
+        best, back, queue = {start: 0.0}, {}, [(0.0, start)]
+        while queue:
+            cost, here = heapq.heappop(queue)
+            if here == goal:
+                break
+            if cost > best.get(here, float("inf")):
+                continue
+            for other in self.links[here]:
+                step = cost + self.vertices[here].distance(self.vertices[other])
+                if step < best.get(other, float("inf")):
+                    best[other], back[other] = step, here
+                    heapq.heappush(queue, (step, other))
+        if goal not in back and goal != start:
+            return None  # not connected in the graph
+        path = [goal]
+        while path[-1] != start:
+            path.append(back[path[-1]])
+        return path[::-1]
+
+    async def leg(self, x, y, z=None):
+        waited = time.time()
+        while not await is_free(self.client) and time.time() - waited < 300:
+            await asyncio.sleep(0.5)  # a duel or a dialogue on the way: the other loops handle it
+        # The health guard runs between quest steps, and a search is one long step. Leave
+        # the search when health is low so the guard can act (2026-11-24: 65 of 675 after
+        # a duel, then walked straight into the next one).
+        if flags["healthGuard"]:
+            maximum = await self.client.stats.max_hitpoints()
+            if maximum > 0 and await self.client.stats.current_hitpoints() / maximum < RECOVER_BELOW:
+                emit("search_left_for_health", health=await self.client.stats.current_hitpoints())
+                raise CollectibleTaken()
+        here = await self.client.body.position()
+        if ((here.x - x) ** 2 + (here.y - y) ** 2) ** 0.5 < 60:
+            return
+        before = ((here.x - x) ** 2 + (here.y - y) ** 2) ** 0.5
+        mac_adapter.trail("walk", start=f"({here.x:.0f},{here.y:.0f})", to=f"({x:.0f},{y:.0f})")
+        await self.client.goto(x, y)
+        self.legs += 1
+        if not await is_free(self.client):
+            return  # pulled into a duel on the way; not the terrain's fault
+        now = await self.client.body.position()
+        after = ((now.x - x) ** 2 + (now.y - y) ** 2) ** 0.5
+        if after > 150 and after > before * 0.6:
+            # A wall or a ledge: the graph says the two points connect, the ground disagrees
+            # (2026-11-24: fourteen walks into the same ledge). One jump over it, never a run
+            # of them.
+            self.blocked += 1
+            mac_adapter.trail("walk_blocked", left=round(after))
+            if time.time() - self.last_jump > 20:
+                self.last_jump = time.time()
+                await type(self.client).teleport(self.client, XYZ(x, y, now.z if z is None else z))
+
+    async def walk_to(self, xyz, *_args, **_kwargs):
+        if await self.client.zone_name() != self.zone:
+            return  # walked through a door: the rest of this search belongs to another zone
+        here = await self.client.body.position()
+        start = self.nearest(here)
+        route = self.route(start, self.nearest(xyz))
+        if route is None or self.vertices[start].distance(here) > 1500:
+            # No known way there on foot. A straight line across the map ends in walls and
+            # doors (2026-11-24: 37,000 units in one leg, out through the Haunted Cave door).
+            # One jump takes him into that part of the zone (never several in a row); the
+            # points after it are then walked.
+            if time.time() - self.last_jump > 20 and await is_free(self.client):
+                self.last_jump = time.time()
+                self.jumps += 1
+                await type(self.client).teleport(self.client, self.vertices[self.nearest(xyz)])
+                await asyncio.sleep(3)
+            else:
+                self.skipped += 1
+            return
+        for index in route:
+            if await self.client.zone_name() != self.zone:
+                return
+            point = self.vertices[index]
+            await self.leg(point.x, point.y, point.z)
+        end = self.vertices[self.nearest(xyz)]
+        if ((end.x - xyz.x) ** 2 + (end.y - xyz.y) ** 2) ** 0.5 < 900:
+            await self.leg(xyz.x, xyz.y)  # the last stretch off the graph, e.g. up to a collectible
+        if self.on_arrival and not self.collecting:
+            await self.on_arrival()
+
+
+def known_travel_zones():
+    if "travel_zones" not in state:
+        import wizwalker.extensions.wizsprinter.wiz_navigator as navigator
+        zones = set()
+        with contextlib.suppress(OSError):
+            path = os.path.join(os.path.dirname(os.path.abspath(navigator.__file__)), "traversalData", "zoneMap.txt")
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    for part in line.strip().split(";"):
+                        if part.startswith(WORLD):
+                            zones.add(part)
+        state["travel_zones"] = zones
+    return state["travel_zones"]
 
 
 async def travel_to_quest_zone(client, objective):
@@ -341,16 +609,32 @@ async def travel_to_quest_zone(client, objective):
     place = objective.split(" in ")[-1].split("(")[0].split("<")[0].strip()
     if not place or time.time() - state.get("travel_tried", {}).get(place, 0) < 300:
         return
+    zone = await client.zone_name()
+    if zone not in known_travel_zones():
+        # From a zone its map does not list (the library, a cave) the navigator presses the
+        # go-home key over and over, straight through the loading screen, and the zone
+        # change never completes (2026-11-24, twice). Start from the dorm instead: the way
+        # from there to Ravenwood is known, and Ravenwood is on its map.
+        if time.time() - state.get("travel_via_dorm", 0) > 120 and await is_free(client):
+            state["travel_via_dorm"] = time.time()
+            emit("travel_via_dorm", start=zone)
+            await go_to_dorm(client, await client.stats.current_hitpoints())
+        return
     state.setdefault("travel_tried", {})[place] = time.time()
     emit("travel_to_quest_zone", place=place, start=await client.zone_name())
     from wizwalker.extensions.wizsprinter.wiz_navigator import toZoneDisplayName
     result = None
+    mac_adapter.walk_last_stretch = True
     try:
         result = await asyncio.wait_for(toZoneDisplayName([client], "WC " + place), 180)
     except (asyncio.TimeoutError, KeyboardInterrupt, Exception) as exc:
         if asyncio.current_task().cancelling():
             raise asyncio.CancelledError() from None
         result = type(exc).__name__
+    finally:
+        # Also on a cancellation (a stall restart or a stop): left on, every later
+        # teleport of the run would land 450 units short and walk the rest.
+        mac_adapter.walk_last_stretch = False
     emit("travel_to_quest_zone_done", place=place, result=result, zone=await client.zone_name())
 
 
@@ -373,11 +657,38 @@ async def guarded_auto_collect_rewrite(self, client):
     emit("zone_search", objective=objective, zone=zone)
     # Experiment and precaution in one: the losses came a second or two after a search
     # jump, with the scan of everything nearby started at once. Let the place load first.
-    mac_adapter.after_teleport_pause = SEARCH_JUMP_PAUSE
+    # Five client losses in a row happened a few jumps into this search, whatever the points
+    # and the pace (2026-11-23/24). So the search does not jump at all: for its duration the
+    # client's teleport is replaced by walking along the zone's navigation graph, the way a
+    # player would cover the street. Slower, and nothing a player's client is not built for.
+    if not SEARCH_ON_FOOT:
+        # With teleports made by direct placement (mac_adapter, 2026-11-24) the search jumps
+        # again, onto ground points only and with a pause after each jump.
+        mac_adapter.after_teleport_pause = SEARCH_JUMP_PAUSE
+        started = time.time()
+        try:
+            return await _auto_collect_rewrite(self, client)
+        finally:
+            mac_adapter.after_teleport_pause = 0.0
+            emit("zone_search_done", on_foot=False, seconds=round(time.time() - started))
+    walker = await NavWalker.for_zone(client)
+    walker.on_arrival = lambda: collect_by_name(self, client, walker)
+    # Another wrapper may already sit on this client (Team Up installs one); it is put
+    # back afterwards rather than dropped along with the walker.
+    previous_teleport = client.__dict__.get("teleport")
+    client.teleport = walker.walk_to
     try:
+        await collect_by_name(self, client, walker)  # it may already be in sight
+        await visit_known_collectibles(self, client, walker)
         return await _auto_collect_rewrite(self, client)
+    except CollectibleTaken:
+        return
     finally:
-        mac_adapter.after_teleport_pause = 0.0
+        if previous_teleport is None:
+            client.__dict__.pop("teleport", None)
+        else:
+            client.teleport = previous_teleport
+        emit("zone_search_done", on_foot=True, legs=walker.legs, blocked=walker.blocked, jumps=walker.jumps, unreachable=walker.skipped, seconds=round(time.time() - walker.started))
 
 
 # The search visits each point 550 units under the ground "to avoid pull / detection".
@@ -559,6 +870,106 @@ def keep_game_log():
         return None
 
 
+QUIET_REALM = os.environ.get("ENGINE_QUIET_REALM", "1") == "1"
+REALM_LOAD = ("perfect", "normal", "busy", "crowded", "full")
+
+
+async def go_to_quiet_realm(client):
+    """Once per login: move to the least crowded realm on the list, or the last one.
+
+    The steps are Deimos's own (its multi-client questing sends everyone to one realm):
+    the spell book's Realms page, a realm button, Go To Realm. Asked for by the user on
+    2026-11-24: fewer players around means fewer popups and less loading on arrival.
+    """
+    from src.paths import check_spellbook_open_path, close_spellbook_path
+    if not await is_free(client):
+        return
+    started = time.time()
+    while not await is_visible_by_path(client, check_spellbook_open_path) and time.time() - started < 10:
+        await client.send_key(Keycode.ESC, 0.1)
+        await asyncio.sleep(0.4)
+    seen = []
+    try:
+        for _ in range(3):
+            with contextlib.suppress(ValueError):
+                await client.mouse_handler.click_window_with_name("RealmsButton")
+            await asyncio.sleep(0.3)
+        for index in range(0, 24):
+            for button in await client.root_window.get_windows_with_name(f"btnRealm{index}"):
+                if not await button.is_visible():
+                    continue
+                texts = []
+                pending = [button]
+                while pending and len(texts) < 6:
+                    window = pending.pop()
+                    with contextlib.suppress(Exception):
+                        text = (await window.maybe_text()).replace("<center>", "").replace("</center>", "").strip()
+                        if text:
+                            texts.append(text)
+                    with contextlib.suppress(Exception):
+                        pending.extend(await window.children())
+                seen.append((index, button, " | ".join(texts)))
+        if not seen:
+            emit("quiet_realm", result="no realm buttons found")
+            return
+
+        def load(entry):
+            words = entry[2].lower()
+            return next((rank for rank, word in enumerate(REALM_LOAD) if word in words), len(REALM_LOAD))
+
+        known = [entry for entry in seen if load(entry) < len(REALM_LOAD)]
+        choice = min(known, key=lambda entry: (load(entry), -entry[0])) if known else seen[-1]
+        emit("quiet_realm", realms=[(i, t) for i, _, t in seen], chosen=choice[0], chosen_text=choice[2])
+        for _ in range(3):
+            await client.mouse_handler.click_window(choice[1])
+            await asyncio.sleep(0.2)
+        for _ in range(3):
+            if await client.is_loading():
+                break
+            with contextlib.suppress(ValueError):
+                await client.mouse_handler.click_window_with_name("btnGoToRealm")
+            await asyncio.sleep(0.6)
+        await asyncio.sleep(2)
+        waited = time.time()
+        while await client.is_loading() and time.time() - waited < 60:
+            await asyncio.sleep(0.25)
+    finally:
+        with contextlib.suppress(Exception):
+            if await is_visible_by_path(client, close_spellbook_path):
+                await click_window_by_path(client, close_spellbook_path, True)
+
+
+TEAM_UP_BUTTON = ["WorldView", "NPCRangeWin", "imgBackground", "TeamUpButton"]
+TEAM_UP_HOLD_FILE = os.path.join(os.path.dirname(os.path.abspath(args.events)), "hold_at_team_up")
+TEAM_UP_HOLD_SECONDS = 180
+
+
+async def watch_team_up(client, key_name):
+    """Runs before every key. Reports a sigil that offers Team Up, and can hold the X that enters it.
+
+    Asked for on 2026-11-24 so the Team Up work can take over at the right moment: with the
+    file run/hold_at_team_up present, X is held back for up to three minutes (or until the
+    engine is told to stop) once the Team Up button is on screen.
+    """
+    if key_name != "X" or not await is_visible_by_path(client, TEAM_UP_BUTTON):
+        return
+    spot = (await client.zone_name(), await read_objective(client))
+    if state.get("team_up_seen") != spot:
+        state["team_up_seen"] = spot
+        hold = os.path.exists(TEAM_UP_HOLD_FILE)
+        emit("team_up_available", zone=spot[0], objective=(spot[1] or "")[:80], holding=hold)
+        notify("A Team Up sigil is in front of your wizard" + (": waiting before entering." if hold else "."))
+        waited = time.time()
+        while hold and state["stop"] is None and not os.path.exists(args.stop) and time.time() - waited < TEAM_UP_HOLD_SECONDS \
+                and os.path.exists(TEAM_UP_HOLD_FILE):
+            await asyncio.sleep(0.5)
+        if hold and (state["stop"] is not None or os.path.exists(args.stop)):
+            raise asyncio.CancelledError()  # stopping: do not enter
+
+
+mac_adapter.before_key = watch_team_up
+
+
 def request_stop(reason):
     if state["stop"] is None:
         state["stop"] = reason
@@ -598,7 +1009,10 @@ async def init_client_attrs(client):
 
 async def in_combat_loop(client):
     while True:
-        client.in_combat = await client.in_battle()
+        # A read can fail for a moment while a zone loads. Counted as a loop failure it
+        # restarted every loop, and five of those in ten minutes stop the engine.
+        with contextlib.suppress(Exception):
+            client.in_combat = await client.in_battle()
         await asyncio.sleep(0.1)
 
 
@@ -617,13 +1031,18 @@ async def combat_loop(client):
 
 async def dialogue_loop(client):
     while True:
-        if flags["dialogue"] and await is_visible_by_path(client, advance_dialog_path):
-            if await is_visible_by_path(client, decline_quest_path) and not flags["sideQuests"]:
-                await client.send_key(key=Keycode.ESC)
-                await asyncio.sleep(0.1)
-                await client.send_key(key=Keycode.ESC)
-            else:
-                await client.send_key(key=Keycode.SPACEBAR)
+        try:
+            if flags["dialogue"] and await is_visible_by_path(client, advance_dialog_path):
+                if await is_visible_by_path(client, decline_quest_path) and not flags["sideQuests"]:
+                    await client.send_key(key=Keycode.ESC)
+                    await asyncio.sleep(0.1)
+                    await client.send_key(key=Keycode.ESC)
+                else:
+                    await client.send_key(key=Keycode.SPACEBAR)
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            raise
+        except Exception:
+            await asyncio.sleep(0.5)  # a window read during a zone load; same reason as in_combat_loop
         await asyncio.sleep(0.1)
 
 
@@ -771,6 +1190,13 @@ async def popup_loop(client):
             message = " ".join(texts)
             labels = [(name, text) for _, name, text in buttons]
             social = any(word in message.lower() for word in SOCIAL_WORDS)
+            if "unable to find your zone" in message.lower() or "reconnect" in [text.lower() for _, _, text in buttons]:
+                again = next((b for b in buttons if b[2].lower() == "reconnect"), None)
+                if again:
+                    await client.mouse_handler.click_window(again[0])
+                    emit("reconnect_pressed", message=message[:120])
+                    await asyncio.sleep(5)
+                    continue
             decline = next((b for b in buttons if b[2].lower() in DECLINE_WORDS), None)
             if social and decline:
                 await client.mouse_handler.click_window(decline[0])
@@ -1018,12 +1444,25 @@ async def session(credentials) -> str:
     client = Client(handles[0])
     state["clients"] = [client]
     state["mouse_held"] = False
+    # Left over from a client that died on a loading screen, it would make the first
+    # loading screen of the relaunched client look 90 s old and end that client too.
+    state.pop("loading_since", None)
     tasks = []
     lost = False
     try:
         state["phase"] = "attaching"
         write_status()
-        await client.activate_hooks(wait_for_ready=False)
+        for attempt in range(8):
+            try:
+                await client.activate_hooks(wait_for_ready=False)
+                break
+            except ValueError as exc:
+                # A client that has just started has a window before its main module is
+                # loaded ("module not found"). Nothing was written yet; wait and try again.
+                if "module not found" not in str(exc) or attempt == 7:
+                    raise
+                emit("attach_waiting_for_module", attempt=attempt + 1)
+                await asyncio.sleep(4)
         # Deimos switches the background mouse hook on and off around every click.
         # Each switch rewrites running code, so here it goes on once and stays on.
         await client.mouse_handler.__aenter__()
@@ -1049,6 +1488,12 @@ async def session(credentials) -> str:
         emit("engine_start", zone=await client.zone_name(), objective=await read_objective(client), level=client.character_level,
              health=await client.stats.current_hitpoints(), mana=await client.stats.current_mana(), foreground=client.is_foreground,
              **flags)
+        if QUIET_REALM and launched_at is not None:
+            # Only after a login this engine made itself: an attach to a game the player
+            # already has open leaves the realm alone.
+            with contextlib.suppress(Exception):
+                await asyncio.sleep(5)
+                await asyncio.wait_for(go_to_quiet_realm(client), 90)
         tasks = start_loops(client)
         guard = asyncio.create_task(contained(watchdog(client)), name="watchdog")
         failures = []
@@ -1063,6 +1508,23 @@ async def session(credentials) -> str:
                     break
             else:
                 gone_since = None
+            # A zone change that never finishes (the server dropped the connection) shows a
+            # loading screen for good. Nothing recovers that client; end it so it is relaunched.
+            with contextlib.suppress(Exception):
+                if await client.is_loading():
+                    state.setdefault("loading_since", time.time())
+                    if time.time() - state["loading_since"] > LOADING_LIMIT_SECONDS:
+                        state.pop("loading_since", None)
+                        emit("stuck_on_loading_screen", seconds=LOADING_LIMIT_SECONDS, game_log_kept=keep_game_log())
+                        notify("The game was stuck on a loading screen. Restarting it.")
+                        kernel32 = ctypes.windll.kernel32
+                        kernel32.OpenProcess.restype = ctypes.c_void_p
+                        handle = kernel32.OpenProcess(0x0001, False, client.process_id)
+                        if handle:
+                            kernel32.TerminateProcess(ctypes.c_void_p(handle), 1)
+                            kernel32.CloseHandle(ctypes.c_void_p(handle))
+                else:
+                    state.pop("loading_since", None)
             restart = state.pop("restart_loops", None)
             for task in tasks:
                 if task.done() and not task.cancelled() and task.exception() is not None:
@@ -1089,17 +1551,24 @@ async def session(credentials) -> str:
         state["phase"] = "stopping"
         write_status()
         client.questing_status = False
-        if flags["combat"]:
-            waited = time.time()
-            while await client.in_battle() and time.time() - waited < 600:
-                await asyncio.sleep(1)
-        if flags["dialogue"]:
-            waited = quiet = time.time()
-            while time.time() - quiet < 3 and time.time() - waited < 90:
-                if await is_visible_by_path(client, advance_dialog_path):
-                    quiet = time.time()
-                await asyncio.sleep(0.2)
-            emit("dialogue_settled", seconds=round(time.time() - waited, 1))
+        # questing_status only stops the next quest step. The step under way keeps
+        # teleporting and could walk him into a duel after the check below, and the detach
+        # would then leave him mid-duel. So questing itself is stopped first.
+        await cancel_all([task for task in tasks if task.get_name() == "questing_loop"])
+        for _ in range(3):
+            if flags["combat"]:
+                waited = time.time()
+                while await client.in_battle() and time.time() - waited < 600:
+                    await asyncio.sleep(1)
+            if flags["dialogue"]:
+                waited = quiet = time.time()
+                while time.time() - quiet < 3 and time.time() - waited < 90:
+                    if await is_visible_by_path(client, advance_dialog_path):
+                        quiet = time.time()
+                    await asyncio.sleep(0.2)
+                emit("dialogue_settled", seconds=round(time.time() - waited, 1))
+            if not (flags["combat"] and await client.in_battle()):
+                break  # a mob can pull him in while the dialogue settles
         return "stopped"
     except Exception as exc:
         if not client_alive(client):
@@ -1138,6 +1607,7 @@ async def session(credentials) -> str:
 
 MAX_RELAUNCHES_PER_HOUR = 3
 MAX_LOOP_FAILURES = 5  # in ten minutes
+LOADING_LIMIT_SECONDS = 90
 
 
 async def main():
