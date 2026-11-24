@@ -151,10 +151,7 @@ final class EngineSession: ObservableObject {
             running = true
             if let latest, latest.phase == "running" {
                 adopting = true
-                flags = EngineFlags(questing: latest.questing ?? flags.questing, combat: latest.combat ?? flags.combat,
-                                    dialogue: latest.dialogue ?? flags.dialogue, sideQuests: latest.sideQuests ?? flags.sideQuests,
-                                    potions: latest.potions ?? flags.potions, healthGuard: latest.healthGuard ?? flags.healthGuard,
-                                      restartFrozenGame: latest.restartFrozenGame ?? flags.restartFrozenGame)
+                flags = latest.flags(over: flags)
                 adopting = false
             }
         }
@@ -172,10 +169,7 @@ final class EngineSession: ObservableObject {
         }
         if alive, let latest, latest.phase == "running", Date().timeIntervalSince(lastLocalEdit) > 2 {
             // Toggles changed somewhere else (a terminal, another window): show what the engine has.
-            let current = EngineFlags(questing: latest.questing ?? flags.questing, combat: latest.combat ?? flags.combat,
-                                      dialogue: latest.dialogue ?? flags.dialogue, sideQuests: latest.sideQuests ?? flags.sideQuests,
-                                      potions: latest.potions ?? flags.potions, healthGuard: latest.healthGuard ?? flags.healthGuard,
-                                      restartFrozenGame: latest.restartFrozenGame ?? flags.restartFrozenGame)
+            let current = latest.flags(over: flags)
             if current != flags { adopting = true; flags = current; adopting = false }
         }
         guard alive, !stopping, let latest else { return }
@@ -237,6 +231,13 @@ struct EnginePanel: View {
             Toggle("Restart the game if it freezes or dies", isOn: $session.flags.restartFrozenGame)
                 .disabled(!session.screenWatch || !session.autoLogin).padding(.leading, 20)
                 .help("Needs automatic login. After three minutes of a still screen and no progress, or when the game has died but left its window, the game is closed and started again.")
+            Toggle("Learn school spells from the trainer", isOn: $session.flags.spellTraining)
+            Toggle("Dry run: only report what it would learn", isOn: $session.flags.spellTrainingDryRun)
+                .disabled(!session.flags.spellTraining).padding(.leading, 20)
+            if session.flags.spellTraining, let note = session.status?.spellTrainingNote, !note.isEmpty {
+                Text(note).font(.caption).foregroundStyle(.secondary).padding(.leading, 20)
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
             DisclosureGroup("Automatic login") {
                 VStack(alignment: .leading, spacing: 8) {
                     Toggle("Start the game, log in and recover after a crash", isOn: $session.autoLogin)

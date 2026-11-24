@@ -15,6 +15,7 @@ install -m 755 "$bin/WizardModeMac" "$app/Contents/MacOS/WizardModeMac"
 cp scripts/Info.plist "$app/Contents/Info.plist"
 # The Deimos engine: our adapter scripts, the pinned upstream sources and the Windows interpreter they run on.
 install -m 644 Engine/bootstrap.py Engine/mac_adapter.py Engine/autologin.py Engine/engine.py Engine/park.py Engine/screen_watch.py "$engine/Engine/"
+install -m 644 Engine/spell_plan.py Engine/spell_training.py "$engine/Engine/"
 install -m 755 Tools/DeimosRuntime/run-engine.sh Tools/DeimosRuntime/wine-run.sh "$engine/Tools/DeimosRuntime/"
 rsync -a --delete .build/deimos-runtime/ "$engine/runtime/"
 rsync -a --delete --exclude '__pycache__' .build/deimos-src/ "$engine/src/"

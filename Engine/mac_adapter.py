@@ -377,7 +377,10 @@ async def _zone_vertices(client):
     return zone, _nav_vertices[zone]
 
 
-ZONE_SETTLE_SECONDS = 3.0
+# 20 s, not 3: a teleport often lands on a zone door (the navigator's do by design), and a
+# zone change within seconds of the previous one is refused by the server; the client then
+# hangs or dies (2026-11-24 05:32Z: door of Ravenwood 8 s after arriving).
+ZONE_SETTLE_SECONDS = 20.0
 REFUSED_HOLD_SECONDS = 8.0
 TELEPORT_GAP_SECONDS = 0.5
 _settle = {"zone": None, "since": 0.0, "last": 0.0}
@@ -770,6 +773,19 @@ def _short(xyz):
 
 
 after_teleport_pause = 0.0  # set by the engine while a zone search runs
+walk_last_stretch = False  # set by the engine while the navigator travels between zones
+LAST_STRETCH = 450.0
+
+ZONE_CHANGE_GAP_SECONDS = 20.0
+_ZONE_CHANGE_KEYS = ("HOME", "END", "PAGE_UP")
+_zone_clock = {"zone": None, "since": 0.0}
+
+
+def seconds_in_zone():
+    return time.time() - _zone_clock["since"]
+
+
+before_key = None  # the engine may set an async callback(client, key_name) that runs before every key
 
 _plain_send_key = Client.send_key
 
@@ -781,7 +797,23 @@ async def _send_key_recorded(self, key, seconds: float = 0):
         waited = time.time()
         while await self.is_loading() and time.time() - waited < 60:
             await asyncio.sleep(0.25)
-    trail("key", key=getattr(key, "name", key), seconds=seconds)
+    # ...and no second zone change on the heels of the first. Going home 8 s after walking
+    # out of the dorm got "Unable to find your zone on server (connect too long?)" and a
+    # loading screen that never ended (2026-11-24); the earlier loading hangs fit the same.
+    name = getattr(key, "name", str(key))
+    with contextlib.suppress(Exception):
+        zone = await self.zone_name()
+        if zone != _zone_clock["zone"]:
+            _zone_clock.update(zone=zone, since=time.time())
+        if name in _ZONE_CHANGE_KEYS:
+            wait = _zone_clock["since"] + ZONE_CHANGE_GAP_SECONDS - time.time()
+            if wait > 0:
+                trail("zone_change_held", key=name, seconds=round(wait, 1))
+                await asyncio.sleep(wait)
+    if before_key is not None:
+        with contextlib.suppress(Exception):
+            await before_key(self, name)
+    trail("key", key=name, seconds=seconds)
     return await _plain_send_key(self, key, seconds)
 
 
@@ -794,7 +826,23 @@ async def _teleport_recorded(self, xyz, *args, **kwargs):
     with contextlib.suppress(Exception):
         here = await self.body.position()
         trail("teleport", zone=await self.zone_name(), start=_short(here), to=_short(xyz), distance=round(here.distance(xyz)))
-    result = await _hop_teleport(self, xyz, *args, **kwargs)
+    if walk_last_stretch:
+        # The navigator teleports straight onto zone doors. Landing on the door's trigger
+        # mid-teleport lost the client three times at the same door (Ravenwood's exit,
+        # 2026-11-24). Land short of it and walk in, as a player does.
+        result = None
+        with contextlib.suppress(Exception):
+            here = await self.body.position()
+            span = here.distance(xyz)
+            if span > LAST_STRETCH + 200:
+                part = (span - LAST_STRETCH) / span
+                short = XYZ(here.x + (xyz.x - here.x) * part, here.y + (xyz.y - here.y) * part, xyz.z)
+                result = await _hop_teleport(self, short, *args, **kwargs)
+                await asyncio.sleep(1.0)
+            trail("walk_in", to=_short(xyz))
+            await self.goto(xyz.x, xyz.y)
+    else:
+        result = await _hop_teleport(self, xyz, *args, **kwargs)
     with contextlib.suppress(Exception):
         trail("teleport_done", at=_short(await self.body.position()))
     if after_teleport_pause:
@@ -857,7 +905,7 @@ async def _maybe_text_with_inline(self, *, check_type: bool = False) -> str:
         capacity = await self.read_typed(base + 24, Primitive.int32)
         if length == 0:
             return ""
-        if 0 < length <= 4096 and 0 <= capacity < 8:
+        if 0 < length <= 7 and 0 <= capacity < 8:  # inline holds at most 7; anything else is not this layout
             return (await self.read_bytes(base, length * 2)).decode("utf-16-le", errors="replace")
     except Exception:
         pass
