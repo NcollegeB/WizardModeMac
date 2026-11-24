@@ -114,21 +114,33 @@ class Ranking(unittest.TestCase):
         self.assertEqual(order[6:12], ["Ghoul", "Ghoul", "Dark Sprite", "Dark Sprite", "Dark Sprite", "Dark Sprite"])
         self.assertEqual(order[12:], ["Fire Cat"] * 4, "another school's attacks only after every own-school copy")
 
-    def test_attacks_the_wizard_has_outgrown_are_left_out(self):
+    def test_attacks_the_wizard_has_outgrown_come_after_every_stronger_copy(self):
         attacks = [c for c in death_wizard() if chooser.role_of(c, "Death") == "attack"]
         self.assertEqual(chooser.outclassed(attacks, "Death"), {"Dark Sprite", "Fire Cat"})
-        self.assertEqual(chooser._attacks_worth_a_round(attacks, "Death"),
-                         ["Banshee", "Banshee", "Ghoul", "Banshee", "Banshee", "Ghoul", "Ghoul", "Ghoul"])
+        self.assertEqual(chooser._attacks_strong_then_filler(attacks, "Death"),
+                         ["Banshee", "Banshee", "Ghoul", "Banshee", "Banshee", "Ghoul", "Ghoul", "Ghoul"]
+                         + ["Dark Sprite"] * 4 + ["Fire Cat"] * 4)
 
     def test_outgrown_is_judged_per_cast_not_per_pip(self):
         """Per pip Dark Sprite (85) beats Ghoul (80); per cast Ghoul is worth the round."""
         attacks = [c for c in death_wizard() if c.name in ("Dark Sprite", "Ghoul", "Banshee")]
         self.assertEqual(chooser.outclassed(attacks, "Death"), {"Dark Sprite"})
 
-    def test_outgrown_attacks_stay_as_far_as_needed_for_six_attacks(self):
-        attacks = [c for c in death_wizard(copies=2) if chooser.role_of(c, "Death") == "attack"]
-        self.assertEqual(chooser._attacks_worth_a_round(attacks, "Death"),
-                         ["Banshee", "Banshee", "Ghoul", "Ghoul", "Dark Sprite", "Dark Sprite"])
+    def test_outgrown_attacks_fill_a_deck_instead_of_leaving_it_small(self):
+        """The deck that ran thin on 2026-11-24: three copies each of Banshee, Ghoul and Dark Sprite,
+        two traps and two heals allowed. Dropping Dark Sprite left ten cards; as filler it makes thirteen."""
+        cards = [c for c in death_wizard(copies=3) if c.name in ("Dark Sprite", "Ghoul", "Banshee", "Death Trap", "Pixie")]
+        plan = chooser.plan_deck(cards, "Death", 14)
+        self.assertEqual(plan.target, {"Banshee": 3, "Ghoul": 3, "Dark Sprite": 3, "Death Trap": 2, "Pixie": 2})
+
+    def test_outgrown_attacks_are_the_first_to_go_when_the_deck_is_full(self):
+        cards = [c for c in death_wizard(copies=3) if c.name in ("Dark Sprite", "Ghoul", "Banshee", "Death Trap", "Pixie")]
+        order = chooser.pick_order(cards, "Death")
+        first_filler = order.index("Dark Sprite")
+        self.assertEqual(sorted(name for name in order[:first_filler] if name in ("Banshee", "Ghoul")), ["Banshee"] * 3 + ["Ghoul"] * 3,
+                         "every Banshee and Ghoul is in before the first Dark Sprite")
+        self.assertNotIn("Dark Sprite", chooser.plan_deck(cards, "Death", first_filler).target)
+        self.assertEqual(chooser.plan_deck(cards, "Death", first_filler + 1).target["Dark Sprite"], 1)
 
     def test_a_wizard_with_only_small_attacks_keeps_them(self):
         attacks = [Card("Dark Sprite", "Death", 1, 85, hit(65, 105), 3), Card("Ghoul", "Death", 2, 85, hit(160, kind="steal_health"), 3)]
@@ -160,8 +172,8 @@ class PickOrder(unittest.TestCase):
 
     def test_fifteen_and_twenty_cards_follow_the_shares(self):
         order = chooser.pick_order(death_wizard(), "Death")
-        self.assertEqual(self.roles(order[:15]), {"attack": 8, "blade": 3, "trap": 2, "heal": 2})
-        self.assertEqual(self.roles(order[:20]), {"attack": 8, "blade": 3, "trap": 2, "heal": 2}, "nothing beyond the 15 cards worth having")
+        self.assertEqual(self.roles(order[:15]), {"attack": 10, "blade": 2, "trap": 2, "heal": 1})
+        self.assertEqual(self.roles(order[:20]), {"attack": 13, "blade": 3, "trap": 2, "heal": 2})
 
     def test_a_deck_is_never_padded_with_blades_traps_or_heals(self):
         """The wizard below knows six attack copies. However big the deck, he gets those, at most three
@@ -178,7 +190,7 @@ class PickOrder(unittest.TestCase):
 
     def test_buffs_and_heals_are_capped_and_the_rest_is_attacks(self):
         order = chooser.pick_order(death_wizard(copies=6), "Death")
-        self.assertEqual(self.roles(order), {"attack": 12, "blade": 3, "trap": 2, "heal": 2})
+        self.assertEqual(self.roles(order), {"attack": 24, "blade": 3, "trap": 2, "heal": 2})
 
     def test_copy_limits_are_respected(self):
         order = chooser.pick_order(death_wizard(copies=2), "Death")
