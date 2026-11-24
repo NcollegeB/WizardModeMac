@@ -14,6 +14,11 @@ What keeps the wrong thing from being worn:
 - the row to select is found by the item's name, and nothing is pressed when no row carries it;
 - after every press of Equip the worn items are read back from memory, and a slot that
   cannot be brought to the chosen item is put back to what was worn before;
+- the wizard's own totals (health, mana, damage, resist, accuracy, pierce, critical, block,
+  power pip chance), as the game reports them, are saved before and after every swap. A swap
+  stays only if the totals are worth more afterwards; if they are worth less, or nothing
+  moved though the item's stats said it should, the old item goes back on and the new one
+  is not tried again;
 - nothing is pressed while a duel, a dialogue or a loading screen is up, or with a mob close by;
 - a plan that failed is not tried again until the backpack or the level changes.
 
@@ -43,10 +48,12 @@ RECORD_FILE = "auto-equip.json"
 CACHE_FILE = "gear-cache.json"
 SCHOOL_IDS = {2343174: "Fire", 72777: "Ice", 83375795: "Storm", 2448141: "Myth", 2330892: "Life",
               78318724: "Death", 1027491821: "Balance"}
+SCHOOL_ORDER = ("Fire", "Ice", "Storm", "Myth", "Life", "Death", "Balance")   # the order of the game's per-school stat lists
 
 _engine = {"emit": lambda kind, **data: None, "state": {}, "flags": {}, "run_dir": None}
 _run = {"checked": 0.0, "note": "", "settled": None, "planned": None, "failures": {}, "left_open": False,
-        "library": None, "said": set(), "waiting_since": None}
+        "library": None, "said": set(), "waiting_since": None, "rejected": {}}
+STATS_SETTLE_SECONDS = 6.0   # how long the game's totals are given to follow a swap
 _sleep = asyncio.sleep
 _now = time.time
 
@@ -55,7 +62,7 @@ def configure(emit, state, flags, run_dir):
     """Called once by engine.py."""
     _engine.update(emit=emit, state=state, flags=flags, run_dir=run_dir)
     _run.update(checked=0.0, note="", settled=None, planned=None, failures={}, left_open=False, library=None,
-                said=set(), waiting_since=None)
+                said=set(), waiting_since=None, rejected={})
 
 
 def status() -> dict:
@@ -70,7 +77,7 @@ def _emit(kind, **data):
         _engine["emit"](kind, **data)
     except Exception:
         pass
-    if kind in ("auto_equip_start", "auto_equip_done", "gear_equipped", "gear_equip_failed", "gear_row"):
+    if kind in ("auto_equip_start", "auto_equip_done", "gear_equipped", "gear_equip_failed", "gear_row", "gear_undone"):
         with contextlib.suppress(Exception):
             import mac_adapter
             mac_adapter.trail(kind, **{key: data[key] for key in ("slot", "item", "row", "page", "why", "equipped") if data.get(key) is not None})
@@ -174,10 +181,13 @@ async def _step(game) -> bool:
         return False
     health = await game.max_health()
     owned = await asyncio.to_thread(_look_up, raw)
+    # An item taken off again because the game showed no gain from it is not offered twice.
+    owned = [entry for entry in owned if entry.equipped or entry.gid not in _run["rejected"]]
     found = gear_chooser.plan(owned, level, school, health)
     if mark != _run["planned"]:
         _run["planned"] = mark
-        _emit("gear_plan", dryRun=dry_run, items=len(raw), gear=len(owned), **gear_chooser.plan_json(found))
+        _emit("gear_plan", dryRun=dry_run, items=len(raw), gear=len(owned), totals=await game.wizard_stats(),
+              rejected=sorted(_run["rejected"]), **gear_chooser.plan_json(found))
     if not found.swaps:
         _run["settled"] = mark
         _note("Best gear is already on")
@@ -231,26 +241,37 @@ async def _step(game) -> bool:
 
 def _settle(mark, found, outcome):
     done = [r for r in outcome["results"] if r["result"] == "equipped"]
-    failed = [r for r in outcome["results"] if r["result"] != "equipped"]
-    whole = outcome["opened"] and not failed and len(done) == len(found.swaps)
+    undone = [r for r in outcome["results"] if r["result"] == "undone"]
+    failed = [r for r in outcome["results"] if r["result"] not in ("equipped", "undone")]
+    whole = outcome["opened"] and not failed and len(done) + len(undone) == len(found.swaps)
     why = outcome.get("why") or next((r.get("why") for r in failed), None)
+    before, after = outcome.get("statsBefore") or {}, outcome.get("statsAfter") or {}
+    changes = gear_chooser.totals_changes(before, after, found.school)
+    said = []
+    if done:
+        said.append("Equipped " + ", ".join(r["item"] for r in done) + (": " + ", ".join(changes) if changes else ""))
+    if undone:
+        said.append("Took off again (the game showed no gain): " + ", ".join(r["item"] for r in undone))
     if whole:
         _run["failures"].pop(mark, None)
-        _note("Equipped " + ", ".join(r["item"] for r in done))
     else:
         failure = _run["failures"].get(mark)
         _run["failures"] = {mark: {"count": (failure["count"] if failure else 0) + 1, "at": _now()}}
-        _note((("Equipped " + ", ".join(r["item"] for r in done) + ". ") if done else "") + f"Auto equip did not finish: {why}")
+        said.append(f"Auto equip did not finish: {why}")
+    _note(". ".join(said))
     # Wearing something new changes the signature, so the next look plans afresh either way.
     _emit("auto_equip_done", opened=outcome["opened"], why=why, results=outcome["results"],
-          equipped=[r["item"] for r in done], complete=whole)
-    _record({"at": _now(), "dryRun": False, "plan": gear_chooser.plan_json(found), "outcome": outcome})
+          equipped=[r["item"] for r in done], undone=[r["item"] for r in undone], complete=whole,
+          statsBefore=before, statsAfter=after, changes=changes,
+          damageBefore=before.get("damage"), damageAfter=after.get("damage"))
+    _record({"at": _now(), "dryRun": False, "plan": gear_chooser.plan_json(found), "outcome": outcome, "changes": changes,
+             "damageBefore": before.get("damage"), "damageAfter": after.get("damage")})
 
 
 # --- one visit to the backpack ------------------------------------------------------------------
 
 async def _visit(game, found) -> dict:
-    outcome = {"opened": False, "why": None, "results": []}
+    outcome = {"opened": False, "why": None, "results": [], "statsBefore": await game.wizard_stats(), "statsAfter": None}
     released = await game.prepare()
     if released:
         _emit("auto_equip_released_keys", keys=released)
@@ -258,21 +279,89 @@ async def _visit(game, found) -> dict:
         outcome["why"] = "the backpack did not open" + (" while a message box is on screen" if await game.message_box() else "")
         return outcome
     outcome["opened"] = True
-    for swap in found.swaps:
-        if _engine["state"].get("stop") or not await game.free():
-            outcome["why"] = "interrupted"
-            break
-        result = await _equip_one(game, swap)
-        outcome["results"].append(result)
-        if result["result"] == "equipped":
-            _emit("gear_equipped", slot=swap.slot, item=swap.new.owned.item.name, replaced=swap.old.owned.item.name if swap.old else None,
-                  gain=round(swap.gain, 2), row=result.get("row"), page=result.get("page"), presses=result.get("presses"))
-        else:
-            _emit("gear_equip_failed", slot=swap.slot, item=swap.new.owned.item.name, why=result.get("why"), restored=result.get("restored"))
+    try:
+        for swap in found.swaps:
+            if _engine["state"].get("stop") or not await game.free():
+                outcome["why"] = "interrupted"
+                break
+            name = swap.new.owned.item.name
+            before = await game.wizard_stats()
+            result = await _equip_one(game, swap)
+            if result["result"] == "equipped":
+                await _check_gain(game, swap, found.school, before, result)
+            outcome["results"].append(result)
+            if result["result"] == "equipped":
+                _emit("gear_equipped", slot=swap.slot, item=name, replaced=swap.old.owned.item.name if swap.old else None,
+                      gain=round(swap.gain, 2), row=result.get("row"), page=result.get("page"), presses=result.get("presses"),
+                      verdict=result.get("verdict"), changes=result.get("changes"))
+            elif result["result"] == "undone":
+                _emit("gear_undone", slot=swap.slot, item=name, why=result.get("why"), restored=result.get("restored"),
+                      verdict=result.get("verdict"), changes=result.get("changes"))
+            else:
+                _emit("gear_equip_failed", slot=swap.slot, item=name, why=result.get("why"), restored=result.get("restored"))
             if result.get("stop"):
                 outcome["why"] = result.get("why")
                 break
+    finally:
+        with contextlib.suppress(Exception):
+            outcome["statsAfter"] = await game.wizard_stats()
     return outcome
+
+
+async def _check_gain(game, swap, school, before, result):
+    """The user's check (2026-11-24): save the wizard's totals before and after, so it is
+    known for sure that something went up. A swap the game's own numbers do not bear out
+    is undone and the item is not offered again."""
+    expects = gear_chooser.measurable(swap.new.owned.item, school) or bool(swap.old and gear_chooser.measurable(swap.old.owned.item, school))
+    after = await game.wizard_stats()
+    waited = 0.0
+    while expects and before and after == before and waited < STATS_SETTLE_SECONDS:
+        await _sleep(0.25)   # the totals follow a moment after the item is on
+        waited += 0.25
+        after = await game.wizard_stats()
+    verdict, gain = gear_chooser.judge(before, after, expects)
+    changes = gear_chooser.totals_changes(before or {}, after or {}, school)
+    result.update(verdict=verdict, measuredGain=gain, changes=changes, statsBefore=before, statsAfter=after,
+                  damageBefore=(before or {}).get("damage"), damageAfter=(after or {}).get("damage"))
+    _emit("gear_stats", slot=swap.slot, item=swap.new.owned.item.name, verdict=verdict, measuredGain=gain, expectedGain=round(swap.gain, 2),
+          changes=changes, before=before, after=after, damageBefore=result["damageBefore"], damageAfter=result["damageAfter"])
+    if verdict not in ("worse", "no gain"):
+        return
+    name = swap.new.owned.item.name
+    _run["rejected"][swap.new.owned.gid] = verdict
+    by_gid = await _slot_gids(game, swap.slot)
+    if swap.old is not None:
+        worn, _row, _page, _presses, _why = await _put_on(game, swap.slot, swap.old.owned.gid, swap.old.owned.item.name, by_gid)
+        restored = worn == swap.old.owned.gid
+    else:
+        restored = await _take_off(game, swap.slot, swap.new.owned.gid, name, by_gid)
+    why = (f"the game's totals were worth less with {name} on" if verdict == "worse"
+           else f"nothing in the game's totals went up with {name} on")
+    result.update(result="undone", why=why + ("" if restored else "; the slot could not be put back as it was"),
+                  restored=restored, stop=not restored)
+
+
+async def _take_off(game, slot, gid, name, by_gid) -> bool:
+    """Take off an item that went into an empty slot: Equip on a worn item's row takes it off."""
+    seen = await _survey(game, slot) or []
+    places = [(page, row) for page, row, texts, worn in seen if worn and name_match(texts, name)]
+    for page, row in places[:1]:
+        await game.first_page()
+        for _ in range(page):
+            await game.next_page()
+        await game.select_row(row)
+        if await game.equip_ready():
+            await _press_and_read(game, slot, by_gid, gid)
+    return await _worn_in_slot(game, slot, by_gid) is None
+
+
+async def _slot_gids(game, slot) -> dict:
+    by_gid = {}
+    for entry in await game.raw_items() or []:
+        item = library().item(entry["template"])
+        if item is not None and item.slot == slot:
+            by_gid[entry["gid"]] = slot
+    return by_gid
 
 
 async def _worn_in_slot(game, slot, by_gid):
@@ -320,14 +409,14 @@ def name_match(texts, name) -> int:
 
 
 async def _survey(game, slot):
-    """Every row of this slot's tab: [(page, row, texts)], first page first. None if the tab is not there."""
+    """Every row of this slot's tab: [(page, row, texts, worn)], first page first. None if the tab is not there."""
     if not await game.show_slot(slot):
         return None
     await game.first_page()
     seen = []
     for page in range(MAX_PAGES):
         for entry in await game.rows():
-            seen.append((page, entry["row"], entry["texts"]))
+            seen.append((page, entry["row"], entry["texts"], bool(entry.get("worn"))))
         if not await game.next_page():
             break
     return seen
@@ -365,15 +454,18 @@ async def _put_on(game, slot, target, name, by_gid):
     seen = await _survey(game, slot)
     if seen is None:
         return await _worn_in_slot(game, slot, by_gid), None, None, 0, f"the {slot} tab was not found in the backpack"
-    readable = any(texts for _page, _row, texts in seen)
+    readable = any(texts for _page, _row, texts, _worn in seen)
     if readable:
-        ranked = sorted(((name_match(texts, name), page, row) for page, row, texts in seen), key=lambda found: (-found[0], found[1], found[2]))
+        # A row marked as worn is never pressed: Equip on it would take that item off. (Two
+        # copies of one item show the same name; the worn copy carries the mark.)
+        ranked = sorted(((name_match(texts, name), page, row) for page, row, texts, worn in seen if not worn),
+                        key=lambda found: (-found[0], found[1], found[2]))
         places = [(page, row) for match, page, row in ranked if match]
         if not places:
-            _emit("gear_rows_seen", slot=slot, wanted=name, rows=[[page, row, texts[:3]] for page, row, texts in seen][:40])
+            _emit("gear_rows_seen", slot=slot, wanted=name, rows=[[page, row, texts[:3], worn] for page, row, texts, worn in seen][:40])
             return await _worn_in_slot(game, slot, by_gid), None, None, 0, f"no row on the {slot} tab is named {name}"
     else:
-        places = [(page, row) for page, row, _texts in seen]
+        places = [(page, row) for page, row, _texts, _worn in seen]
     worn, row, page, presses = await _press_rows(game, slot, target, by_gid, places)
     why = None if worn == target else f"{name} could not be put on from the {slot} tab"
     return worn, row, page, presses, why
@@ -383,11 +475,7 @@ async def _equip_one(game, swap) -> dict:
     slot, target = swap.slot, swap.new.owned.gid
     name = swap.new.owned.item.name
     original = swap.old.owned.gid if swap.old else None
-    by_gid = {}
-    for entry in await game.raw_items() or []:
-        item = library().item(entry["template"])
-        if item is not None and item.slot == slot:
-            by_gid[entry["gid"]] = slot
+    by_gid = await _slot_gids(game, slot)
     if target not in by_gid:
         return {"slot": slot, "item": name, "result": "failed", "why": "the item is no longer in the backpack"}
     worn, row, page, presses, why = await _put_on(game, slot, target, name, by_gid)
@@ -477,8 +565,10 @@ class Game:
             for behavior, offset, worn in ((equipment, 120, True), (inventory, 112, False)):
                 for thing in await self._list(behavior, offset):
                     gid = await thing.global_id_full()
-                    template = await thing.template_id_full()
-                    if gid and 0 < template < 2 ** 32:
+                    # The low half is the template id the data files use; the high half is
+                    # the same for every item (seen live: 2304).
+                    template = await thing.template_id_full() & 0xFFFFFFFF
+                    if gid and template:
                         out.append({"gid": gid, "template": template, "worn": worn})
             return out
         except Exception:
@@ -508,6 +598,51 @@ class Game:
                     entry["object"] = await template.object_name()
                     entry["templateId"] = await template.template_id()
                 out.append(entry)
+        return out
+
+    async def _floats(self, stats, offset):
+        """A vector of floats inside the stats object, with a limit on its length."""
+        import struct
+        from wizwalker.constants import Primitive
+        start = await stats.read_value_from_offset(offset, Primitive.int64)
+        end = await stats.read_value_from_offset(offset + 8, Primitive.int64)
+        count = (end - start) // 4
+        if not start or not 0 < count <= 64:
+            return None
+        return list(struct.unpack(f"<{count}f", await stats.read_bytes(start, count * 4)))
+
+    async def wizard_stats(self) -> dict:
+        """The wizard's own totals as the game holds them, for his school: what the character
+        sheet shows. Anything that cannot be read, or reads as nonsense, is left out."""
+        stats, out = self.client.stats, {}
+        index = SCHOOL_ORDER.index((await self.school())[1]) if (await self.school())[1] in SCHOOL_ORDER else None
+
+        def sane(value, low, high):
+            return isinstance(value, (int, float)) and value == value and low <= value <= high
+
+        for key, read in (("health", stats.max_hitpoints), ("mana", stats.max_mana)):
+            with contextlib.suppress(Exception):
+                value = await read()
+                if sane(value, 1, 1000000):
+                    out[key] = int(value)
+        # key: (per-school vector offset, all-schools reader, shown as a percent, averaged over the seven schools)
+        table = {"damage": (352, stats.dmg_bonus_percent_all, True, False), "flatDamage": (376, stats.dmg_bonus_flat_all, False, False),
+                 "accuracy": (400, stats.acc_bonus_percent_all, True, False), "pierce": (424, stats.ap_bonus_percent_all, True, False),
+                 "resist": (448, stats.dmg_reduce_percent_all, True, True), "flatResist": (472, stats.dmg_reduce_flat_all, False, True),
+                 "critical": (664, stats.critical_hit_rating_all, False, False), "block": (688, stats.block_rating_all, False, True)}
+        for key, (offset, read_all, percent, averaged) in table.items():
+            with contextlib.suppress(Exception):
+                values, everything = await self._floats(stats, offset), await read_all()
+                if values is None or len(values) < len(SCHOOL_ORDER) or (index is None and not averaged):
+                    continue
+                own = sum(values[:len(SCHOOL_ORDER)]) / len(SCHOOL_ORDER) if averaged else values[index]
+                total = (own + everything) * (100.0 if percent else 1.0)
+                if sane(total, -1000, 100000):
+                    out[key] = round(total, 1)
+        with contextlib.suppress(Exception):
+            value = await stats.power_pip_bonus_percent_all() * 100.0
+            if sane(value, -100, 1000):
+                out["powerPip"] = round(value, 1)
         return out
 
     async def mobs_near(self, distance) -> bool:
@@ -641,7 +776,9 @@ class Game:
         label = await _named(page, "PageNumber") if page else None
         text = ""
         with contextlib.suppress(Exception):
-            text = (await label.maybe_text() or "").replace("<center>", "").replace("</center>", "").strip()
+            # A tab with one page of items hides the label and leaves the old text in it.
+            if await label.is_visible():
+                text = (await label.maybe_text() or "").replace("<center>", "").replace("</center>", "").strip()
         parts = text.split("/")
         if len(parts) == 2 and parts[0].strip().isdigit() and parts[1].strip().isdigit():
             return int(parts[0]), int(parts[1])
@@ -683,32 +820,34 @@ class Game:
         return points
 
     async def rows(self) -> list:
-        """The rows on this page: [{"row": 0..7, "texts": [...]}].
+        """The rows on this page that hold an item: [{"row": 0..7, "texts": [name], "worn": bool}].
 
-        The client makes one window per listed item, named Item_1 .. Item_8 (the game's own
-        equipment tutorial, Scripts/Tutorials/Equipment/TutorialEquipment.lua, points its
-        arrow at "Item_1"). The texts are whatever the row and the windows inside it show."""
+        The client keeps eight row windows named Item_1 .. Item_8 (the game's own equipment
+        tutorial points its arrow at "Item_1"). Seen live on 2026-11-24: a row's text is the
+        item's name, an unused row has no text, and the "fist" window inside a row is visible
+        when that item is being worn. The worn item is listed first on its slot's tab."""
         page = await self.page()
-        self._row_windows, out = {}, []
+        self._row_windows, out, windows = {}, [], 0
         if page is None:
             return out
         for number in range(1, ROWS_PER_PAGE + 1):
             window = await _named(page, f"Item_{number}")
             if window is None or not await window.is_visible():
                 continue
-            texts, pending = [], [window]
-            while pending and len(texts) < 8:
-                current = pending.pop(0)
-                with contextlib.suppress(Exception):
-                    text = (await current.maybe_text() or "").strip()
-                    if text and plain(text):
-                        texts.append(text[:80])
-                with contextlib.suppress(Exception):
-                    pending.extend(await current.children())
+            windows += 1
+            text, worn = "", False
+            with contextlib.suppress(Exception):
+                text = (await window.maybe_text() or "").strip()
+            with contextlib.suppress(Exception):
+                for child in await window.children():
+                    if await child.name() == "fist" and await child.is_visible():
+                        worn = True
+            if not plain(text):
+                continue
             self._row_windows[number - 1] = window
-            out.append({"row": number - 1, "texts": texts})
-        if not out:
-            out = [{"row": row, "texts": []} for row in range(len(await self.row_points()))]
+            out.append({"row": number - 1, "texts": [text[:80]], "worn": worn})
+        if not windows:
+            out = [{"row": row, "texts": [], "worn": False} for row in range(len(await self.row_points()))]
         return out
 
     async def select_row(self, row):

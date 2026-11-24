@@ -6,7 +6,10 @@ and the item being worn stays unless another one beats it by a clear margin.
 
 The exchange rates (one percent of the wizard's health is called a "unit" below):
 - health: 1 point each; mana: 0.3 each;
-- damage for the wizard's school, or for all schools: 1.5 units per percent; flat damage 4 each;
+- damage for the wizard's school, or for all schools: 1.5 units per percent;
+- flat damage 7.5 each and flat resistance 6 each, at any level (a typical hit is about a
+  fifth of the wizard's health, so one point of flat damage is as much damage as 500/health
+  percent, which at 1.5 units per percent is always 7.5 points; likewise for hits taken);
 - resistance to all schools: 1 unit per percent; to one school: a seventh of that;
 - accuracy (own school or all): 1 unit per percent; armor piercing 0.6; power pip chance 0.6;
 - incoming healing 0.3 and outgoing healing 0.2 units per percent;
@@ -32,13 +35,13 @@ SWAP_MARGIN_SHARE = 0.02   # ...and at least this share of what the worn item is
 # stat -> (points, in units?, counts for "all schools", counts for own school, share for one other school)
 _PER_SCHOOL = {
     "Damage": (1.5, True, 1.0, 1.0, 0.0),
-    "FlatDamage": (4.0, False, 1.0, 1.0, 0.0),
+    "FlatDamage": (7.5, False, 1.0, 1.0, 0.0),
     "Accuracy": (1.0, True, 1.0, 1.0, 0.0),
     "ArmorPiercing": (0.6, True, 1.0, 1.0, 0.0),
     "CriticalHit": (0.1, True, 1.0, 1.0, 0.0),
     "PipConversion": (0.03, True, 1.0, 1.0, 0.0),
     "ReduceDamage": (1.0, True, 1.0, 1 / 7, 1 / 7),
-    "FlatReduceDamage": (2.0, False, 1.0, 1 / 7, 1 / 7),
+    "FlatReduceDamage": (6.0, False, 1.0, 1 / 7, 1 / 7),
     "Block": (0.08, True, 1.0, 1 / 7, 1 / 7),
 }
 _PLAIN = {
@@ -197,6 +200,67 @@ def score(item, school, health):
     if copies:
         parts["item cards"] = round(copies * CARD_UNITS * one, 2)
     return round(sum(parts.values()), 2), parts
+
+
+# The wizard's own totals as the game reports them (auto_equip.Game.wizard_stats), at the same
+# exchange rates: key -> (points, in units?). "resist", "flatResist" and "block" are averages
+# over the seven schools, which is what one percent "to all schools" adds to each.
+TOTALS = {
+    "health": (1.0, False), "mana": (0.3, False), "damage": (1.5, True), "flatDamage": (7.5, False),
+    "resist": (1.0, True), "flatResist": (6.0, False), "accuracy": (1.0, True), "pierce": (0.6, True),
+    "critical": (0.1, True), "block": (0.08, True), "powerPip": (0.6, True),
+}
+TOTAL_LABELS = {"health": ("Health", ""), "mana": ("Mana", ""), "damage": ("{school} damage", "%"), "flatDamage": ("{school} flat damage", ""),
+                "resist": ("Resist", "%"), "flatResist": ("Flat resist", ""), "accuracy": ("{school} accuracy", "%"),
+                "pierce": ("{school} pierce", "%"), "critical": ("{school} critical", ""), "block": ("Block", ""),
+                "powerPip": ("Power pip chance", "%")}
+
+
+def totals_worth(totals, health) -> float:
+    """One number for the wizard's totals; `health` fixes the unit so two snapshots compare."""
+    one = unit(health)
+    return round(sum(totals[key] * points * (one if in_units else 1.0) for key, (points, in_units) in TOTALS.items() if key in totals), 2)
+
+
+def totals_changes(before, after, school) -> list:
+    """["Health 702 → 737", "Death damage 0% → 3%"] for every total that moved."""
+    out = []
+    for key, (label, sign) in TOTAL_LABELS.items():
+        if key in before and key in after and abs(after[key] - before[key]) >= 0.05:
+            out.append(f"{label.format(school=school or 'School')} {before[key]:g}{sign} \u2192 {after[key]:g}{sign}")
+    return out
+
+
+def judge(before, after, expects_change) -> tuple:
+    """(verdict, gain) from the game's totals before and after a swap.
+
+    "better": the totals are worth more. "worse": worth less. "same": nothing moved and
+    nothing was expected to (an item that only gives cards). "no gain": nothing moved though
+    the item's stats said something should. "unread": the totals could not be read."""
+    if not before or not after or "health" not in before or "health" not in after:
+        return "unread", 0.0
+    gain = round(totals_worth(after, before["health"]) - totals_worth(before, before["health"]), 2)
+    if gain > 0.01:
+        return "better", gain
+    if gain < -0.01:
+        return "worse", gain
+    return ("no gain" if expects_change else "same"), 0.0
+
+
+def measurable(item, school) -> bool:
+    """True when wearing the item should move one of TOTALS for this wizard (it has such a
+    stat, not only cards, pips or another school's damage)."""
+    for key, value in (item.stats or {}).items():
+        stat_school, _, stat = key.rpartition(".")
+        if not value:
+            continue
+        if not stat_school and stat in ("MaxHealth", "MaxMana", "PowerPip"):
+            return True
+        if stat in ("ReduceDamage", "FlatReduceDamage", "Block") and stat_school in SCHOOLS + ("All",):
+            return True
+        if stat in ("Damage", "FlatDamage", "Accuracy", "ArmorPiercing", "CriticalHit") and stat_school in (school, "All"):
+            return True
+    return False
 
 
 def rate(owned, level, school, health) -> Rated:

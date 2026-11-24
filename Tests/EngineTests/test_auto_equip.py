@@ -170,8 +170,9 @@ class ReadingItems(unittest.TestCase):
         item = data.parse_item(data.load_object(raw), "Offset Dagger")
         self.assertEqual((item.template_id, item.object_name, item.name, item.slot, item.school),
                          (4697, "Athame-T1-010", "Offset Dagger", "Athame", "Death"))
-        self.assertEqual(item.stats, {"MaxMana": 9, "MaxHealth": 11, "Death.Damage": 3, "All.ReduceDamage": 2, "PowerPip": 5,
-                                      "All.Block": 1, "Healing": 8, "IncHealing": -4})
+        # The game shows one more than is stored, and percentages are stored 100 higher still.
+        self.assertEqual(item.stats, {"MaxMana": 10, "MaxHealth": 12, "Death.Damage": 4, "All.ReduceDamage": 3, "PowerPip": 6,
+                                      "All.Block": 2, "Healing": 9, "IncHealing": -3})
         self.assertEqual((item.pips, item.power_pips, item.cards), (1, 0, {"Wand Hit": 5}))
         self.assertEqual(item.other_effects, ["SpeedBuff"])
         self.assertEqual(item.flags, ["FLAG_NoAuction"])
@@ -183,7 +184,7 @@ class ReadingItems(unittest.TestCase):
     def test_the_number_one_is_not_taken_for_an_empty_string(self):
         # 01 00 00 00 is the number 1 and also a valid empty long string; a reader that guesses reads it wrong.
         item = data.parse_item(data.load_object(item_file(7, "Ring-1", "Ring", [stat("CanonicalAllBlock", 1)])))
-        self.assertEqual(item.stats, {"All.Block": 1})
+        self.assertEqual(item.stats, {"All.Block": 2})
 
     def test_a_stored_zero_percent_is_no_effect(self):
         item = data.parse_item(data.load_object(item_file(7, "Ring-1", "Ring", [stat("CanonicalAllReduceDamage", 0)])))
@@ -232,7 +233,7 @@ class TheLibrary(unittest.TestCase):
         library = data.GearLibrary(self.folder.name, self.cache)
         self.assertTrue(library.available())
         hat = library.item(102)
-        self.assertEqual((hat.name, hat.slot, hat.stats, hat.file), ("Helm of Might", "Hat", {"MaxHealth": 60}, "ObjectData/Hats/Hat-2.xml"))
+        self.assertEqual((hat.name, hat.slot, hat.stats, hat.file), ("Helm of Might", "Hat", {"MaxHealth": 61}, "ObjectData/Hats/Hat-2.xml"))
         self.assertEqual(library.item(101).name, "Cap of Vigor")
         self.assertIsNone(library.item(1), "a file that is not an object file is not an item")
         self.assertIsNone(library.item(103), "a file whose own id differs from the manifest's is not trusted")
@@ -280,11 +281,34 @@ class TheInstalledGame(unittest.TestCase):
     def test_an_item_whose_card_is_well_known(self):
         robe = self.library.item(819563)
         self.assertEqual((robe.name, robe.slot, robe.school), ("Hades' Armor of Mortality", "Robe", "Death"))
-        self.assertEqual(robe.stats, {"MaxHealth": 479, "Death.Damage": 20, "PowerPip": 8, "Death.CriticalHit": 83,
-                                      "All.ArmorPiercing": 4, "Healing": 8, "Death.Accuracy": 2})
+        self.assertEqual(robe.stats, {"MaxHealth": 480, "Death.Damage": 21, "PowerPip": 9, "Death.CriticalHit": 84,
+                                      "All.ArmorPiercing": 5, "Healing": 9, "Death.Accuracy": 3})
         self.assertEqual(chooser.eligible(robe, 90, "Death"), (True, ""))
         self.assertFalse(chooser.eligible(robe, 89, "Death")[0])
         self.assertFalse(chooser.eligible(robe, 130, "Fire")[0])
+
+    def test_items_whose_card_the_game_showed_in_the_backpack(self):
+        # What the pointer showed over each of these on 2026-11-24 (.build/evidence/probe_gear-1.txt).
+        shown = {77555: ("Martyr's Hat", {"Death.ReduceDamage": 2}), 4807: ("Martyr's Wraps", {"Death.FlatDamage": 2}),
+                 77604: ("Helm of Nightmares", {"Death.ReduceDamage": 3, "Death.FlatDamage": 3}),
+                 1475826: ("Wand of the Seven Schools", {"All.Accuracy": 5})}
+        for template, (name, stats) in shown.items():
+            item = self.library.item(template)
+            self.assertEqual((item.name, item.stats), (name, stats))
+        by_name = {}
+        root = self.library._root()
+        for file in ("Tier1/Hats", "Tier1/Rings", "Tier1/Athames", "Tier1/Shoes"):
+            for name in root.files:
+                if name.startswith(f"ObjectData/{file}/"):
+                    item = self.library.load_file(name)
+                    by_name.setdefault(item.name, item.stats)
+        self.assertEqual(by_name["Sapphyra's Studded Helm"], {"MaxHealth": 35})
+        self.assertEqual(by_name["Simple Opal Ring"], {"MaxHealth": 20})
+        self.assertEqual(by_name["Flawed Opal Band"], {"MaxHealth": 10})
+        self.assertEqual(by_name["Sturdy Blade"], {"MaxHealth": 20})
+        self.assertEqual(by_name["Novice's Athame"], {"MaxMana": 18})
+        self.assertEqual(by_name["Engraved Jade Ring"], {"MaxHealth": 18, "MaxMana": 14})
+        self.assertEqual(by_name["Onyx Studded Boots"], {"MaxHealth": 14})
 
     def test_a_wand_with_a_pip_and_cards(self):
         staff = self.library.item(819698)
@@ -386,6 +410,36 @@ class Scoring(unittest.TestCase):
         hat = gear("Hat", stats={"MaxHealth": 45, "Death.Damage": 3, "All.ReduceDamage": 2, "PowerPip": 5, "All.Block": 12}, pips=1, cards={"Hit": 5})
         self.assertEqual(chooser.describe_stats(hat), "+45 health, +3% Death damage, +2% resist, +5% power pip chance, +12 block, 1 pip, 5 item cards")
         self.assertEqual(chooser.describe_stats(gear("Hat")), "no stats")
+
+
+class Totals(unittest.TestCase):
+    def test_worth_uses_the_same_rates_as_the_items(self):
+        self.assertEqual(chooser.totals_worth({"health": 700, "mana": 100, "damage": 4.0}, 700), 700 + 30 + 4 * 1.5 * 7)
+        self.assertEqual(chooser.totals_worth({}, 700), 0)
+
+    def test_judge(self):
+        before = {"health": 700, "damage": 0.0, "flatDamage": 2.0}
+        self.assertEqual(chooser.judge(before, dict(before, health=720, flatDamage=0.0), True), ("better", 5.0))
+        self.assertEqual(chooser.judge(before, dict(before, health=714, flatDamage=0.0), True), ("worse", -1.0))
+        self.assertEqual(chooser.judge(before, dict(before, health=690), True), ("worse", -10.0))
+        self.assertEqual(chooser.judge(before, dict(before), True), ("no gain", 0.0))
+        self.assertEqual(chooser.judge(before, dict(before), False), ("same", 0.0))
+        self.assertEqual(chooser.judge({}, dict(before), True), ("unread", 0.0))
+        self.assertEqual(chooser.judge(before, {"damage": 3.0}, True), ("unread", 0.0))
+
+    def test_changes_are_worded_for_the_wizards_school(self):
+        before = {"health": 702, "damage": 12.0, "resist": 1.4, "accuracy": 5.0}
+        after = {"health": 737, "damage": 18.0, "resist": 1.4, "accuracy": 5.0}
+        self.assertEqual(chooser.totals_changes(before, after, "Fire"), ["Health 702 \u2192 737", "Fire damage 12% \u2192 18%"])
+        self.assertEqual(chooser.totals_changes(before, before, "Fire"), [])
+
+    def test_measurable(self):
+        self.assertTrue(chooser.measurable(gear("Hat", stats={"MaxHealth": 5}), "Fire"))
+        self.assertTrue(chooser.measurable(gear("Hat", stats={"Fire.Damage": 2}), "Fire"))
+        self.assertTrue(chooser.measurable(gear("Hat", stats={"Death.ReduceDamage": 2}), "Fire"))
+        self.assertFalse(chooser.measurable(gear("Hat", stats={"Death.Damage": 2}), "Fire"), "another school's damage moves nothing of his")
+        self.assertFalse(chooser.measurable(gear("Amulet", slot="Amulet", cards={"Troll": 1}), "Fire"))
+        self.assertFalse(chooser.measurable(gear("Wand", slot="Weapon", pips=1), "Fire"))
 
 
 class Planning(unittest.TestCase):
@@ -501,6 +555,9 @@ class FakeGame:
         self.log, self.zone_ = [], "WizardCity/WC_Hub"
         self.unreadable = False
         self.names_shown = True
+        self.frozen_totals = None      # the game's totals never move
+        self.totals_unreadable = False
+        self.hidden_cost = {}          # gid -> health the game takes off while it is worn, unknown to the data files
 
     def worn(self, slot):
         return next((gid for gid, e in self.things.items() if e["worn"] and e["item"].slot == slot), None)
@@ -527,6 +584,30 @@ class FakeGame:
 
     async def mobs_near(self, _distance):
         return self.mobs
+
+    async def wizard_stats(self):
+        if self.totals_unreadable:
+            return {}
+        if self.frozen_totals is not None:
+            return dict(self.frozen_totals)
+        totals = {"health": 600, "mana": 100, "damage": 0.0, "flatDamage": 0.0, "resist": 0.0}
+        for gid, entry in self.things.items():
+            if not entry["worn"]:
+                continue
+            totals["health"] -= self.hidden_cost.get(gid, 0)
+            for key, value in entry["item"].stats.items():
+                school, _, stat = key.rpartition(".")
+                if stat == "MaxHealth":
+                    totals["health"] += value
+                elif stat == "MaxMana":
+                    totals["mana"] += value
+                elif stat == "Damage" and school in (self.school_, "All"):
+                    totals["damage"] += value
+                elif stat == "FlatDamage" and school in (self.school_, "All"):
+                    totals["flatDamage"] += value
+                elif stat == "ReduceDamage":
+                    totals["resist"] += value if school == "All" else round(value / 7, 1)
+        return totals
 
     async def message_box(self):
         return self.box
@@ -572,8 +653,8 @@ class FakeGame:
 
     async def rows(self):
         if not self.names_shown:
-            return [{"row": row, "texts": []} for row in range(8)]
-        return [{"row": row, "texts": [f"<center>{self.things[gid]['item'].name}</center>", "Lvl 5+"]}
+            return [{"row": row, "texts": [], "worn": False} for row in range(8)]
+        return [{"row": row, "texts": [f"<center>{self.things[gid]['item'].name}</center>"], "worn": self.things[gid]["worn"]}
                 for row, gid in enumerate(self._shown())]
 
     async def select_row(self, row):
@@ -645,7 +726,7 @@ class Visits(unittest.TestCase):
         done = self.last("auto_equip_done")
         self.assertTrue(done["complete"])
         self.assertEqual(done["equipped"], ["New Hat"])
-        self.assertEqual(auto_equip.status()["autoEquipNote"], "Equipped New Hat")
+        self.assertEqual(auto_equip.status()["autoEquipNote"], "Equipped New Hat: Health 620 \u2192 660")
         self.assertEqual(self.last("gear_equipped")["replaced"], "Old Hat")
         self.assertEqual([line for line in game.log if line.startswith("equip")], ["equip 3"], "only the named row is pressed")
         self.assertEqual(game.log, ["open", "tab Hat", "equip 3", "close"])
@@ -657,7 +738,7 @@ class Visits(unittest.TestCase):
         self.assertEqual([line for line in game.log if line.startswith("equip")], [])
         self.assertEqual(game.worn("Hat"), 1)
         self.assertEqual(self.last("auto_equip_done")["why"], "no row on the Hat tab is named New Hat")
-        self.assertEqual(self.last("gear_rows_seen")["rows"][0][:2], [0, 0])
+        self.assertEqual(self.last("gear_rows_seen")["rows"][0], [0, 0, ["<center>Old Hat</center>"], True])
 
     def test_two_rows_with_the_same_name_are_told_apart_by_what_memory_says(self):
         twin = gear("New Hat", level=10, stats={"MaxHealth": 31}, template=14)
@@ -665,6 +746,95 @@ class Visits(unittest.TestCase):
         self.assertTrue(self.step(game))
         self.assertEqual(game.worn("Hat"), 3)
         self.assertEqual([line for line in game.log if line.startswith("equip")], ["equip 4", "equip 3"])
+
+    def test_the_worn_copy_of_two_alike_items_is_never_pressed(self):
+        # Pressing Equip on the worn item's row would take it off.
+        old, plain_hat, new = self.hats()
+        worn_twin = (5, gear("New Hat", level=10, stats={"MaxHealth": 10}, template=15), True)
+        game = self.game(worn_twin, (1, old[1], False), plain_hat, new)
+        self.assertTrue(self.step(game))
+        self.assertEqual(game.worn("Hat"), 3)
+        self.assertEqual([line for line in game.log if line.startswith("equip")], ["equip 3"])
+
+    def test_the_totals_before_and_after_are_saved_and_shown(self):
+        damage = gear("Reaper Hat", level=10, school="Death", stats={"MaxHealth": 30, "Death.Damage": 4}, template=21)
+        game = self.game(self.hats()[0], (7, damage, False))
+        self.assertTrue(self.step(game))
+        self.assertEqual(game.worn("Hat"), 7)
+        stats = self.last("gear_stats")
+        self.assertEqual((stats["verdict"], stats["damageBefore"], stats["damageAfter"]), ("better", 0.0, 4.0))
+        self.assertEqual(stats["changes"], ["Health 620 \u2192 630", "Death damage 0% \u2192 4%"])
+        self.assertEqual((stats["before"]["health"], stats["after"]["health"]), (620, 630))
+        done = self.last("auto_equip_done")
+        self.assertEqual((done["damageBefore"], done["damageAfter"]), (0.0, 4.0))
+        self.assertEqual(done["changes"], ["Health 620 \u2192 630", "Death damage 0% \u2192 4%"])
+        self.assertEqual(auto_equip.status()["autoEquipNote"], "Equipped Reaper Hat: Health 620 \u2192 630, Death damage 0% \u2192 4%")
+        import json
+        with open(os.path.join(self.folder.name, auto_equip.RECORD_FILE), encoding="utf-8") as f:
+            record = json.load(f)
+        self.assertEqual((record["damageBefore"], record["damageAfter"]), (0.0, 4.0))
+
+    def test_a_swap_the_games_totals_do_not_bear_out_is_undone_and_not_offered_again(self):
+        game = self.game(*self.hats())
+        game.hidden_cost = {3: 100}     # the new hat costs health the data files know nothing of
+        self.assertTrue(self.step(game))
+        self.assertEqual(game.worn("Hat"), 1, "the old hat is back on")
+        undone = self.last("gear_undone")
+        self.assertEqual((undone["item"], undone["verdict"], undone["restored"]), ("New Hat", "worse", True))
+        self.assertEqual(undone["changes"], ["Health 620 \u2192 560"])
+        self.assertIn("Took off again (the game showed no gain): New Hat", auto_equip.status()["autoEquipNote"])
+        game.log.clear()
+        for _ in range(3):
+            self.clock[0] += auto_equip.RETRY_AFTER + 1
+            self.assertFalse(self.step(game))
+        self.assertEqual(game.log, [], "the rejected hat is not tried again")
+        self.assertEqual(game.worn("Hat"), 1)
+
+    def test_totals_that_do_not_move_mean_no_gain_and_the_swap_is_undone(self):
+        game = self.game(*self.hats())
+        game.frozen_totals = {"health": 620, "mana": 100, "damage": 0.0}
+        self.assertTrue(self.step(game))
+        self.assertEqual(game.worn("Hat"), 1)
+        self.assertEqual(self.last("gear_undone")["verdict"], "no gain")
+
+    def test_totals_that_follow_a_moment_later_are_waited_for(self):
+        game = self.game(*self.hats())
+        real, calls = game.wizard_stats, [0]
+
+        async def late():
+            calls[0] += 1
+            totals = await real()
+            if calls[0] < 8 and game.worn("Hat") == 3:
+                totals["health"] = 620   # the old total, for a few reads after the swap
+            return totals
+
+        game.wizard_stats = late
+        self.assertTrue(self.step(game))
+        self.assertEqual(game.worn("Hat"), 3)
+        self.assertEqual(self.last("gear_stats")["verdict"], "better")
+
+    def test_an_item_that_only_gives_a_card_needs_no_gain_in_the_totals(self):
+        amulet = gear("Choker", slot="Amulet", cards={"Troll": 1}, template=31)
+        game = self.game((9, amulet, False))
+        self.assertTrue(self.step(game))
+        self.assertEqual(game.worn("Amulet"), 9)
+        self.assertEqual(self.last("gear_stats")["verdict"], "same")
+
+    def test_unreadable_totals_do_not_undo_a_swap_memory_confirmed(self):
+        game = self.game(*self.hats())
+        game.totals_unreadable = True
+        self.assertTrue(self.step(game))
+        self.assertEqual(game.worn("Hat"), 3)
+        self.assertEqual(self.last("gear_stats")["verdict"], "unread")
+        self.assertEqual(auto_equip.status()["autoEquipNote"], "Equipped New Hat")
+
+    def test_a_worse_item_in_an_empty_slot_is_taken_off_again(self):
+        ring = gear("Cursed Ring", slot="Ring", stats={"MaxHealth": 12}, template=41)
+        game = self.game((8, ring, False))
+        game.hidden_cost = {8: 50}
+        self.assertTrue(self.step(game))
+        self.assertIsNone(game.worn("Ring"))
+        self.assertTrue(self.last("gear_undone")["restored"])
 
     def test_rows_that_show_no_text_are_tried_one_by_one(self):
         game = self.game(*self.hats())

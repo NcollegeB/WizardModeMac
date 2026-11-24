@@ -158,6 +158,17 @@ async def main():
         level, health = await game.level(), await game.max_health()
         say("level:", level, "school:", school, "school id:", school_id, "max health:", health)
         say("mob close by:", await game.mobs_near(auto_equip.MOB_DISTANCE))
+        say("wizard totals:", json.dumps(await game.wizard_stats(), sort_keys=True))
+        for name, offset in (("damage %", 352), ("flat damage", 376), ("accuracy %", 400), ("pierce %", 424), ("resist %", 448),
+                             ("flat resist", 472), ("critical", 664), ("block", 688)):
+            with contextlib.suppress(Exception):
+                values = await game._floats(c.stats, offset)
+                say(f"  {name} by school:", None if values is None else [round(v, 4) for v in values[:12]])
+        for name in ("dmg_bonus_percent_all", "dmg_bonus_flat_all", "acc_bonus_percent_all", "ap_bonus_percent_all", "dmg_reduce_percent_all",
+                     "dmg_reduce_flat_all", "critical_hit_rating_all", "block_rating_all", "power_pip_bonus_percent_all", "bonus_hitpoints",
+                     "base_hitpoints", "bonus_mana", "base_mana"):
+            with contextlib.suppress(Exception):
+                say(f"  {name}:", await getattr(c.stats, name)())
 
         say("--- items from memory")
         for entry in await game.describe_items():

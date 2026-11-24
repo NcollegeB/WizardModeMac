@@ -17,10 +17,12 @@ File formats, as far as this module needs them (the same ones `Tools/GameData` d
   and read with `as_int` / `as_text` / `as_float`, because a guess from the bytes alone
   cannot tell the number 1 from an empty string.
 
-Numbers, checked against items whose in-game card is well known (2026-11-24, r814545):
-- "Canonical<School><Stat>" effects hold whole numbers. Percentages (damage, resist,
-  accuracy, power pip chance, piercing, healing, stun resist) are stored as 100 + percent;
-  health, mana, critical, block and the other ratings are stored as they are shown.
+Numbers, checked on 2026-11-24 (r814545) against what the game itself shows when the pointer
+rests on an item in the backpack (22 items, Docs/Auto-Equip.md):
+- "Canonical<School><Stat>" effects hold whole numbers, and the game shows one more than is
+  stored: a stored 34 is "+35 Max Health", a stored 1 is "+2" flat damage.
+- Percentages (damage, resist, accuracy, power pip chance, piercing, healing, stun resist)
+  are stored 100 higher still: a stored 104 is "+5%" accuracy.
 - "StartingPips" holds pips and power pips; "ProvideSpell" an item card and its copies.
 """
 import dataclasses
@@ -73,7 +75,7 @@ SLOTS = ("Hat", "Robe", "Shoes", "Weapon", "Athame", "Amulet", "Ring")
 OTHER_SLOTS = ("Deck", "Pet", "Mount", "Jewel", "Elixir", "Housing")
 SCHOOLS = ("Fire", "Ice", "Storm", "Myth", "Life", "Death", "Balance")
 STAT_SCHOOLS = SCHOOLS + ("Shadow", "All")
-# Stored as 100 + percent.
+# Stored as 99 + the percent shown; everything else as one less than the number shown.
 PERCENT_STATS = ("PowerPip", "Damage", "ReduceDamage", "Accuracy", "ArmorPiercing", "IncHealing", "Healing", "StunResistance")
 COMPARE = {"OPERATOR_GREATER_THAN_EQ": ">=", "OPERATOR_GREATER_THAN": ">", "OPERATOR_LESS_THAN_EQ": "<=",
            "OPERATOR_LESS_THAN": "<", "OPERATOR_EQUALS": "==", "OPERATOR_NOT_EQUALS": "!="}
@@ -331,9 +333,11 @@ def parse_item(obj, shown_name=None, file="") -> Item:
         name = as_text(data.get(P_EFFECT_NAME))
         if effect["type"] == T_STAT_EFFECT:
             school, stat = split_stat(name)
-            value = as_int(data.get(P_STAT_VALUE))
+            stored = as_int(data.get(P_STAT_VALUE))
             if stat in PERCENT_STATS:
-                value = value - 100 if value else 0  # a stored 0 is an empty line, not "minus 100%"
+                value = stored - 99 if stored else 0  # a stored 0 is an empty line, not "minus 99%"
+            else:
+                value = stored + 1
             key = stat_key(school, stat)
             item.stats[key] = item.stats.get(key, 0) + value
         elif effect["type"] == T_PIPS_EFFECT:
@@ -355,7 +359,7 @@ class GearLibrary:
     `cache_file` keeps what was read between runs. It is tied to Root.wad's size and time,
     so a game update throws it away."""
 
-    VERSION = 1
+    VERSION = 2
 
     def __init__(self, game_data=None, cache_file=None):
         self.game_data = find_game_data(game_data)

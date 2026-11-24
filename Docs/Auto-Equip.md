@@ -13,12 +13,25 @@ It is off by default and starts as a dry run that only reports what it would put
 - Nothing is pressed during a duel, a dialogue or a loading screen, with a monster within 1500 units, or while you have the backpack open yourself.
 - The row to select is found by the item's name; when no row carries it, nothing is pressed.
 - After every press of Equip the worn items are read back from the client's memory. If the chosen item cannot be put on, the slot is put back to what was worn before, and the same plan is tried at most three times.
+- A row marked as worn (the fist icon) is never pressed, because Equip on it would take that item off.
+
+## Knowing for sure that something went up
+
+Before and after every swap the wizard's own totals are read from the game (what the character sheet shows): health, mana, and for his school damage, flat damage, accuracy, pierce and critical, plus resist, flat resist and block averaged over the seven schools, and power pip chance. Both sets are saved with the swap (`gear_stats` event: `before`, `after`, `damageBefore`, `damageAfter`, and the changes in words, such as "Health 702 → 737"), and the totals around the whole visit go into `auto_equip_done`, the note under the toggle and `run/auto-equip.json`.
+
+The totals are then rated with the same exchange rates as the items:
+
+- worth more afterwards: the swap stays;
+- worth less: the old item goes back on (or the new one comes off an empty slot), and that item is not offered again in this run;
+- nothing moved although the item's stats said something should (the game is given six seconds): treated the same way, as "no gain";
+- nothing moved and nothing was expected to (an item that only gives a card): the swap stays;
+- the totals cannot be read: the swap stays, on the strength of the memory check alone, and the event says "unread".
 
 ## Where the numbers come from
 
 The running client only tells the engine *which* items the wizard has: a template id for each item worn (`WizardEquipmentBehavior`) and carried (`WizardInventoryBehavior`). What an item gives, which slot it goes in and who may wear it is read from the installed game's own data files (`Root.wad`: `TemplateManifest.xml` maps a template id to its file under `ObjectData/`), by `Engine/gear_data.py`. So a layout change in a new client build cannot turn into a wrong stat. What was read is kept in `run/gear-cache.json` and thrown away when `Root.wad` changes.
 
-Checked against an item whose card is well known (Hades' Armor of Mortality: 479 health, 20% Death damage, 8% power pip chance, 83 critical, 4% pierce, 8% outgoing healing, 2% accuracy): percentages are stored as 100 + percent, everything else as shown.
+Checked on 2026-11-24 (r814545) against what the game itself shows when the pointer rests on an item in the backpack, for 22 of Wizard's items: the game shows one more than the file stores (a stored 34 is "+35 Max Health", a stored 1 is "+2" flat damage), and percentages are stored 100 higher still (a stored 104 is "+5%" accuracy). The game's Equip button was greyed out for exactly the four items the chooser calls ineligible (other schools' gear) and for none of the others.
 
 To look at any item the way the engine sees it:
 
@@ -34,8 +47,10 @@ python3 Tools/GameData/gear.py --school Death --level 10 --health 700 "offset da
 | --- | --- |
 | Health | 1 per point |
 | Mana | 0.3 per point |
-| Damage, own school or all schools | 1.5 units per percent (flat damage: 4 per point) |
-| Resist, all schools | 1 unit per percent (one school: a seventh; flat resist: 2 per point) |
+| Damage, own school or all schools | 1.5 units per percent |
+| Flat damage, own school or all schools | 7.5 per point, at any level |
+| Resist, all schools | 1 unit per percent (one school: a seventh) |
+| Flat resist, all schools | 6 per point (one school: a seventh) |
 | Accuracy, own school or all | 1 unit per percent |
 | Armor piercing, own school or all | 0.6 units per percent |
 | Power pip chance | 0.6 units per percent |
@@ -50,7 +65,11 @@ Every comparison is written to the event log as a `gear_plan` event: each candid
 
 ## How it equips
 
-With Questing on, the check runs between quest steps (`engine.guarded_auto_quest_solo`), so a backpack visit and a teleport never overlap; with Questing off it runs from a loop of its own. A visit presses B, clicks the slot's tab (`Tab_Hat` … `Tab_Ring`), finds the row that carries the item's name, selects it, presses `Equip_Item`, and closes the backpack with B. Window names are from the game's `GUI/InventorySpellbookPage.gui`; the rows are the windows the game's own equipment tutorial (`Scripts/Tutorials/Equipment/TutorialEquipment.lua`) calls `Item_1` … `Item_8`. When no row carries the item's name, nothing is pressed. Should the rows show no text at all, each row is tried in turn and memory decides which press was the right one; a row is then clicked midway between its `lockN` and `crownsN` markers.
+With Questing on, the check runs between quest steps (`engine.guarded_auto_quest_solo`), so a backpack visit and a teleport never overlap; with Questing off it runs from a loop of its own. A visit presses B, clicks the slot's tab (`Tab_Hat` … `Tab_Ring`), finds the row that carries the item's name, selects it, presses `Equip_Item` (never when the game shows it greyed out), and closes the backpack with B. Window names are from the game's `GUI/InventorySpellbookPage.gui`; the rows are the eight windows the game's own equipment tutorial (`Scripts/Tutorials/Equipment/TutorialEquipment.lua`) calls `Item_1` … `Item_8`.
+
+Seen live on 2026-11-24 (`Engine/probe_gear.py`): a row's text is the item's name, an unused row has no text, the `fist` window inside a row is visible when that item is worn, and the worn item is listed first on its slot's tab. A tab with one page of items hides the page number and leaves the old text in it. Two copies of an item show the same name; the worn copy carries the mark and memory tells the others apart. Should the rows ever show no text at all, each row is tried in turn and memory decides which press was the right one; a row is then clicked midway between its `lockN` and `crownsN` markers.
+
+In memory, an item's template id is the low half of the 64-bit number at offset 96 (the high half read 2304 for every item).
 
 ## Files
 
@@ -63,7 +82,7 @@ With Questing on, the check runs between quest steps (`engine.guarded_auto_quest
 | `Tools/GameData/gear.py` | Shows any item by id or name as the engine sees it. |
 | `Tests/EngineTests/test_auto_equip.py` | Offline tests, including object files built in the game's format and, when the game is installed, its real files. |
 
-Events: `gear_plan`, `auto_equip_would` (dry run), `auto_equip_start`, `gear_row`, `gear_equipped`, `gear_equip_failed`, `auto_equip_done`. The last plan and outcome are also kept in `run/auto-equip.json`.
+Events: `gear_plan`, `auto_equip_would` (dry run), `auto_equip_start`, `gear_row`, `gear_stats`, `gear_equipped`, `gear_undone`, `gear_equip_failed`, `auto_equip_done`. The last plan and outcome are also kept in `run/auto-equip.json`.
 
 ## Not done
 
