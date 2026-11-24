@@ -743,6 +743,8 @@ def _short(xyz):
     return f"({xyz.x:.0f},{xyz.y:.0f},{xyz.z:.0f})"
 
 
+after_teleport_pause = 0.0  # set by the engine while a zone search runs
+
 _plain_send_key = Client.send_key
 
 
@@ -763,6 +765,8 @@ async def _teleport_recorded(self, xyz, *args, **kwargs):
     result = await _hop_teleport(self, xyz, *args, **kwargs)
     with contextlib.suppress(Exception):
         trail("teleport_done", at=_short(await self.body.position()))
+    if after_teleport_pause:
+        await asyncio.sleep(after_teleport_pause)
     return result
 
 

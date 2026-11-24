@@ -259,15 +259,34 @@ async def leave_dorm(client) -> bool:
     """
     if not await is_free(client):
         return False
-    emit("leaving_dorm")
+    dorm_fails = state.get("dorm_fails", 0)
+    emit("leaving_dorm", earlier_failures=dorm_fails)
+    # Start from where the game puts a wizard who arrives in the dorm. Walking to the door
+    # from anywhere else can end outside the room (2026-11-23: he stood in the sky past the
+    # floor edge and every retry backed him further out).
+    await client.teleport(XYZ(29.56, 4.14, 0.0))
+    await asyncio.sleep(1)
+    if dorm_fails >= 2:
+        # Still inside after two tries: arrive afresh with the game's own dorm teleport.
+        state["dorm_fails"] = 0
+        await click_window_by_path(client, DORM_BUTTON, True)
+        await asyncio.sleep(6)
     await client.goto(70.15016174316406, 9.419374465942383)
+    # Deimos then walks backwards, which only leads out of the door if he faces the way he
+    # would after walking here from the arrival point. Coming from anywhere else he backs
+    # into a wall, so the facing is set, not assumed.
+    with contextlib.suppress(Exception):
+        await client.body.write_yaw(utils.calculate_perfect_yaw(XYZ(29.56, 4.14, 0.0), XYZ(70.15, 9.42, 0.0)))
     started = time.time()
     while not await client.is_loading() and await client.zone_name() == DORM and time.time() - started < 20:
         await client.send_key(Keycode.S, 0.1)
     for _ in range(40):
         if await client.zone_name() not in (DORM, None) and not await client.is_loading():
+            state["dorm_fails"] = 0
             return True
         await asyncio.sleep(0.5)
+    state["dorm_fails"] = dorm_fails + 1
+    emit("leaving_dorm_failed", failures=state["dorm_fails"])
     return False
 
 
@@ -304,18 +323,32 @@ _auto_collect_rewrite = Quester.auto_collect_rewrite
 # 2026-11-23 22:22Z Triton Avenue, 22:41Z Dark Cave) happened inside this search, a second
 # or two after one of its grid teleports. Until that is understood the wizard does not do
 # it; a quest that truly needs it shows up as a stall instead of a dead client.
-ZONE_SEARCH = os.environ.get("ENGINE_ZONE_SEARCH") == "1"
+ZONE_SEARCH = os.environ.get("ENGINE_ZONE_SEARCH", "slow") != "off"  # ground points only, in the quest's own zone, paused after each jump
+SEARCH_JUMP_PAUSE = 4.0
 
 
 async def guarded_auto_collect_rewrite(self, client):
     objective = (await read_objective(client) or "").lower()
     plain_defeat = objective.startswith("defeat ") and " collect " not in objective
-    if objective.startswith(ARROW_QUEST_PREFIXES) or plain_defeat or not ZONE_SEARCH:
-        emit("zone_search_skipped", objective=objective)
+    zone = await client.zone_name() or ""
+    place = zone.split("/")[-1].replace("WC_", "").lower()  # "WC_Triton" -> "triton"
+    in_quest_zone = bool(place) and place in objective
+    if objective.startswith(ARROW_QUEST_PREFIXES) or plain_defeat or not ZONE_SEARCH or not in_quest_zone:
+        # Deimos searches whatever zone the wizard stands in; searching Ravenwood for
+        # cogs that lie in Triton Avenue only adds risk.
+        if state.get("search_skip_reported") != (objective, zone):
+            state["search_skip_reported"] = (objective, zone)
+            emit("zone_search_skipped", objective=objective, zone=zone, in_quest_zone=in_quest_zone)
         await asyncio.sleep(2)
         return
-    emit("zone_search", objective=objective)
-    return await _auto_collect_rewrite(self, client)
+    emit("zone_search", objective=objective, zone=zone)
+    # Experiment and precaution in one: the losses came a second or two after a search
+    # jump, with the scan of everything nearby started at once. Let the place load first.
+    mac_adapter.after_teleport_pause = SEARCH_JUMP_PAUSE
+    try:
+        return await _auto_collect_rewrite(self, client)
+    finally:
+        mac_adapter.after_teleport_pause = 0.0
 
 
 # The search visits each point 550 units under the ground "to avoid pull / detection".
@@ -325,7 +358,33 @@ _get_zone_chunks = Quester.get_zone_chunks
 
 
 async def surface_zone_chunks(self):
-    return [XYZ(point.x, point.y, point.z + 550) for point in await _get_zone_chunks(self)]
+    """Search points that are real walkable ground.
+
+    Deimos lays a grid over the zone's bounding box at height 0 and teleports to every cell,
+    most of which are off the map. Each of the client losses whose last actions are known
+    came a second or two after one of those jumps. Here every cell is replaced by the
+    zone's own navigation point nearest to it, cells with no ground nearby are dropped,
+    and the list is ordered so each jump is to the nearest point not yet visited.
+    """
+    from src.teleport_math import parse_nav_data
+    cells = await _get_zone_chunks(self)
+    wad = await self.load_wad(await self.client.zone_name())
+    vertices, _ = parse_nav_data(await wad.get_file("zone.nav"))
+    points = []
+    for cell in cells:
+        near = min(vertices, key=lambda v: (v.x - cell.x) ** 2 + (v.y - cell.y) ** 2, default=None)
+        if near is None or ((near.x - cell.x) ** 2 + (near.y - cell.y) ** 2) ** 0.5 > 3200:
+            continue
+        if all(near.distance(other) > 800 for other in points):
+            points.append(near)
+    ordered, here = [], await self.client.body.position()
+    while points:
+        nearest = min(points, key=lambda v: v.distance(here))
+        points.remove(nearest)
+        ordered.append(nearest)
+        here = nearest
+    emit("zone_search_points", cells=len(cells), on_ground=len(ordered))
+    return [XYZ(point.x, point.y, point.z + 550) for point in ordered]  # Deimos subtracts 550 again
 
 
 Quester.get_zone_chunks = surface_zone_chunks
@@ -713,7 +772,8 @@ async def restart_loops(client, tasks, why):
         closed = [path[-1] for path in SHOP_EXITS if await is_visible_by_path(client, path)]
         if closed:
             await asyncio.wait_for(exit_menus(client, SHOP_EXITS), 15)
-    if why.get("attempt") == 2:
+    if why.get("attempt") == 2 and not (await read_objective(client) or "").lower().startswith("collect "):
+        # (not on a collect quest: those have no arrow to lead him back from the dorm)
         state["reset_position"] = True  # same objective twice: start from the dorm instead of from here
     client.questing_status = flags["questing"]
     client.combat_status = flags["combat"]
