@@ -37,6 +37,17 @@ final class ScreenWatchdogTests: XCTestCase {
         XCTAssertEqual(popup.kind, "disconnected")
     }
 
+    func testReportedWarningIsFlaggedWithoutAButton() throws {
+        // Live, 2026-11-24: the wide warning text was missed by the modal rule.
+        let popup = try XCTUnwrap(PopupClassifier.classify([
+            line("YOU HAVE BEEN REPORTED!", y: 0.38),
+            line("Remember, the use of foul or inappropriate language will not be tolerated,", x: 0.5, y: 0.45),
+            line("and could result in account suspension.", y: 0.5),
+            line("OK", y: 0.6)]))
+        XCTAssertEqual(popup.kind, "reported")
+        XCTAssertNil(popup.button, "the user decides; nothing is pressed")
+    }
+
     func testUnknownCentredBoxIsOnlyAModal() throws {
         let popup = try XCTUnwrap(PopupClassifier.classify([line("Are you sure you want to leave?", y: 0.45),
                                                             line("Yes", x: 0.42, y: 0.55), line("No", x: 0.58, y: 0.55)]))

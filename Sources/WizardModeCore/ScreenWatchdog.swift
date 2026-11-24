@@ -9,7 +9,7 @@ import UniformTypeIdentifiers
 public struct ScreenPopup: Codable, Equatable, Sendable {
     public var id: String
     /// endorse, friend, invitation, upsell (the engine may close these), reconnect (the engine presses
-    /// Reconnect), disconnected, modal (reported only).
+    /// Reconnect), disconnected, reported (another player reported the account), modal (reported only).
     public var kind: String
     public var text: String
     /// The closing label read on screen, if one was.
@@ -45,6 +45,7 @@ public struct ScreenReport: Codable, Equatable, Sendable {
         if let crashDialog { return "Screen watch: the game shows a crash box (\(crashDialog))." }
         if ghost != nil { return "Screen watch: a dead game window is still on screen." }
         guard windowSeen else { return "Screen watch: no game window on screen." }
+        if let popup, popup.kind == "reported" { return "Screen watch: the game says the account was reported. Check the game." }
         if let popup { return "Screen watch: \(popup.kind == "modal" ? "a pop-up" : popup.kind + " pop-up") is up." }
         if frozenSeconds >= 20 { return "Screen watch: picture unchanged for \(Int(frozenSeconds)) s." }
         return "Screen watch: game screen looks normal."
@@ -105,6 +106,14 @@ public enum PopupClassifier {
         if has(["unable to find your zone", "connect too long"]), closing.contains("reconnect") || has(["reconnect"]) {
             return ScreenPopup(id: fingerprint("reconnect|" + words), kind: "reconnect", text: String(text.prefix(300)),
                                button: buttons.first { normalized($0.text) == "reconnect" }?.text ?? "Reconnect")
+        }
+        // Live, 2026-11-24 07:40Z: "YOU HAVE BEEN REPORTED! Remember, the use of foul or inappropriate
+        // language will not be tolerated, and could result in account suspension." with one OK. It was
+        // missed by the modal rule. Another player filed it; only the user decides what to do, so it is
+        // reported and never closed, and it matches on its words alone.
+        if has(["you have been reported", "account suspension", "inappropriate language"]) {
+            return ScreenPopup(id: fingerprint("reported|" + words), kind: "reported", text: String(text.prefix(300)),
+                               button: nil)
         }
         let kind: String
         if has(["disconnected", "lost connection", "connection to the server", "connection has been lost"]) {

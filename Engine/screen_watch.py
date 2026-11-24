@@ -31,7 +31,7 @@ FREEZE_RESTART_SECONDS = 180    # with "restart a frozen game" on, close the cli
 POPUP_ATTEMPTS = 3              # presses per sighting before the engine gives up and tells the user
 POPUP_RETRY_SECONDS = 4.0
 
-# Kinds the engine may act on. "modal" (an unknown box) and "disconnected" are only reported.
+# Kinds the engine may act on. "modal" (an unknown box), "disconnected" and "reported" are only reported.
 # "reconnect" is the game's "Unable to find your zone on server" box: its Reconnect is pressed.
 CLOSABLE_KINDS = {"endorse", "friend", "invitation", "upsell", "reconnect"}
 # Pressed in this order of preference. Never Accept, Yes, Join, Buy or similar.
@@ -243,6 +243,8 @@ async def handle_popup(client, report, watch, emit, notify, now=None):
         emit("screen_popup_seen", kind=popup.get("kind"), text=(popup.get("text") or "")[:200])
         if popup.get("kind") == "disconnected":
             notify("The game shows a disconnect message. Your wizard may need a hand.")
+        elif popup.get("kind") == "reported":
+            notify("The game says your account was reported by another player. Check the game; the engine leaves this box alone.")
         return None
     if not watch.popup_due(popup, now):
         return None

@@ -128,6 +128,20 @@ class Popups(unittest.TestCase):
         self.assertEqual(len(notes), 1)
 
 
+    def test_reported_box_notifies_and_is_never_clicked(self):
+        ok = FakeWindow("okButton", "OK")
+        box = FakeWindow("MessageBoxModalWindow", children=[FakeWindow("txt", "YOU HAVE BEEN REPORTED!"), ok])
+        client, events, notes = FakeClient(FakeWindow("root", children=[box])), [], []
+        report = {"popup": {"id": "r", "kind": "reported", "text": "YOU HAVE BEEN REPORTED!"}}
+        watch = sw.Watch()
+        for t in (1, 10, 20):
+            run(sw.handle_popup(client, report, watch, lambda k, **d: events.append(k), notes.append, now=t))
+        self.assertEqual(client.mouse_handler.clicked, [])
+        self.assertEqual(events, ["screen_popup_seen"])
+        self.assertEqual(len(notes), 1)
+        self.assertIn("reported", notes[0])
+
+
 class Reconnect(unittest.TestCase):
     def test_zone_not_found_box_gets_reconnect_not_quit(self):
         reconnect = FakeWindow("centerButton", "Reconnect")
