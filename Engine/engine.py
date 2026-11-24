@@ -328,6 +328,7 @@ class NavWalker:
                 self.links[a].add(b)
                 self.links[b].add(a)
         self.legs, self.skipped, self.started, self.zone = 0, 0, time.time(), None
+        self.blocked, self.last_jump = 0, 0.0
 
     @classmethod
     async def for_zone(cls, client):
@@ -362,16 +363,30 @@ class NavWalker:
             path.append(back[path[-1]])
         return path[::-1]
 
-    async def leg(self, x, y):
+    async def leg(self, x, y, z=None):
         waited = time.time()
         while not await is_free(self.client) and time.time() - waited < 300:
             await asyncio.sleep(0.5)  # a duel or a dialogue on the way: the other loops handle it
         here = await self.client.body.position()
         if ((here.x - x) ** 2 + (here.y - y) ** 2) ** 0.5 < 60:
             return
+        before = ((here.x - x) ** 2 + (here.y - y) ** 2) ** 0.5
         mac_adapter.trail("walk", start=f"({here.x:.0f},{here.y:.0f})", to=f"({x:.0f},{y:.0f})")
         await self.client.goto(x, y)
         self.legs += 1
+        if not await is_free(self.client):
+            return  # pulled into a duel on the way; not the terrain's fault
+        now = await self.client.body.position()
+        after = ((now.x - x) ** 2 + (now.y - y) ** 2) ** 0.5
+        if after > 150 and after > before * 0.6:
+            # A wall or a ledge: the graph says the two points connect, the ground disagrees
+            # (2026-11-24: fourteen walks into the same ledge). One jump over it, never a run
+            # of them.
+            self.blocked += 1
+            mac_adapter.trail("walk_blocked", left=round(after))
+            if time.time() - self.last_jump > 20:
+                self.last_jump = time.time()
+                await type(self.client).teleport(self.client, XYZ(x, y, now.z if z is None else z))
 
     async def walk_to(self, xyz, *_args, **_kwargs):
         if await self.client.zone_name() != self.zone:
@@ -388,7 +403,7 @@ class NavWalker:
             if await self.client.zone_name() != self.zone:
                 return
             point = self.vertices[index]
-            await self.leg(point.x, point.y)
+            await self.leg(point.x, point.y, point.z)
         end = self.vertices[self.nearest(xyz)]
         if ((end.x - xyz.x) ** 2 + (end.y - xyz.y) ** 2) ** 0.5 < 900:
             await self.leg(xyz.x, xyz.y)  # the last stretch off the graph, e.g. up to a collectible
@@ -481,7 +496,7 @@ async def guarded_auto_collect_rewrite(self, client):
         return await _auto_collect_rewrite(self, client)
     finally:
         client.__dict__.pop("teleport", None)
-        emit("zone_search_done", on_foot=True, legs=walker.legs, unreachable=walker.skipped, seconds=round(time.time() - walker.started))
+        emit("zone_search_done", on_foot=True, legs=walker.legs, blocked=walker.blocked, unreachable=walker.skipped, seconds=round(time.time() - walker.started))
 
 
 # The search visits each point 550 units under the ground "to avoid pull / detection".
