@@ -50,6 +50,7 @@ import bootstrap  # noqa: E402,F401
 import mac_adapter  # noqa: E402,F401
 import autologin  # noqa: E402
 import screen_watch  # noqa: E402
+import deck_update  # noqa: E402
 import spell_training  # noqa: E402
 
 from loguru import logger  # noqa: E402
@@ -324,6 +325,9 @@ async def guarded_auto_quest_solo(self, *args_, **kwargs):
     if await health_guard(self.client):
         return
     if await spell_training.step(self.client):
+        return
+    # After training, so the trainer's window and the spellbook are never open together.
+    if await deck_update.step(self.client):
         return
     return await _auto_quest_solo(self, *args_, **kwargs)
 
@@ -1220,6 +1224,14 @@ async def popup_loop(client):
 LOOPS = (in_combat_loop, combat_loop, dialogue_loop, quest_menu_loop, popup_loop, questing_loop)
 
 
+async def deck_idle_loop(client):
+    """Deck updates while questing is switched off; with questing on, the questing loop runs them."""
+    await deck_update.idle_loop(client, lambda: flags["questing"])
+
+
+LOOPS += (deck_idle_loop,)
+
+
 def start_loops(client):
     return [asyncio.create_task(contained(loop(client)), name=loop.__name__) for loop in LOOPS]
 
@@ -1665,6 +1677,8 @@ async def main():
         state["phase"] = "stopped"
         write_status()
         return
+    # Automatic deck updating keeps its own settings and status files next to the events file.
+    deck_update.configure(emit, state, os.path.dirname(os.path.abspath(args.events)))
     credentials = autologin.read_credentials_from_stdin() if args.credentials_stdin else None
     state["autoLogin"] = credentials is not None
     relaunches = []
