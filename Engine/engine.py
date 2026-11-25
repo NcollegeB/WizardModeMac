@@ -271,6 +271,7 @@ async def go_to_dorm(client, health):
 
 
 _auto_quest_solo = Quester.auto_quest_solo
+WALK_IN_TRANSIT = os.environ.get("ENGINE_WALK_IN_TRANSIT", "1") == "1"
 
 
 DORM = "WizardCity/Interiors/WC_Housing_Dorm_Interior"
@@ -353,6 +354,14 @@ async def guarded_auto_quest_solo(self, *args_, **kwargs):
     # The backpack is a page of the same book as the deck, so one after the other.
     if await auto_equip.step(self.client):
         return
+    objective = await read_objective(self.client) or ""
+    if WALK_IN_TRANSIT and " in " in objective and not in_objective_zone(await self.client.zone_name(), objective):
+        # Only passing through this zone: walk to its doors instead of jumping onto them.
+        self.client.teleport = walking_teleport(self.client)
+        try:
+            return await _auto_quest_solo(self, *args_, **kwargs)
+        finally:
+            self.client.__dict__.pop("teleport", None)
     return await _auto_quest_solo(self, *args_, **kwargs)
 
 
@@ -636,6 +645,62 @@ def known_travel_zones():
     return state["travel_zones"]
 
 
+def _squash(text):
+    return "".join(ch for ch in (text or "").lower() if ch.isalnum())
+
+
+def in_objective_zone(zone, objective):
+    """True when the objective's place ("... in Haunted Cave") is the zone he stands in."""
+    place = _squash((zone or "").split("/")[-1].replace("WC_", ""))
+    return bool(place) and place in _squash(objective)
+
+
+def walking_teleport(client):
+    """A stand-in for client.teleport that walks along the zone's navigation graph.
+
+    Used while passing through zones on the way to an objective. Every teleport is a small
+    chance of losing the client, and the jumps onto zone doors were the worst of them: on
+    r815378 the jump to Olde Town's door killed the client twice running (2026-11-25), and
+    three losses on 11-24 came from the jump to Ravenwood's. Walking takes longer and has
+    never cost a client. Where the graph has no way there, the jump lands short of the
+    target and walks the last stretch.
+    """
+    walkers = {}
+
+    async def walk(xyz, *_args, **_kwargs):
+        zone = await client.zone_name()
+        try:
+            if zone not in walkers:
+                walkers[zone] = await NavWalker.for_zone(client)
+            walker = walkers[zone]
+            here = await client.body.position()
+            start = walker.nearest(here)
+            route = walker.route(start, walker.nearest(xyz))
+            if route is not None and walker.vertices[start].distance(here) <= 1500:
+                if state.setdefault("transit_walks", 0) < 5:
+                    emit("walking_through", zone=zone, to=[round(xyz.x), round(xyz.y), round(xyz.z)], legs=len(route))
+                state["transit_walks"] += 1
+                for index in route:
+                    if await client.zone_name() != zone:
+                        return
+                    point = walker.vertices[index]
+                    await walker.leg(point.x, point.y, point.z)
+                if await client.zone_name() == zone:
+                    await walker.leg(xyz.x, xyz.y, xyz.z)  # the last steps, into a door if there is one
+                return
+        except CollectibleTaken:
+            return  # health is low: the guard takes over on the next quest step
+        except Exception as exc:
+            mac_adapter.trail("walk_failed", zone=zone, error=type(exc).__name__)
+        mac_adapter.walk_last_stretch = True
+        try:
+            await type(client).teleport(client, xyz)
+        finally:
+            mac_adapter.walk_last_stretch = False
+
+    return walk
+
+
 async def travel_to_quest_zone(client, objective):
     """A collect quest has no arrow, so nothing in Deimos's questing leads to its zone.
 
@@ -660,17 +725,17 @@ async def travel_to_quest_zone(client, objective):
     emit("travel_to_quest_zone", place=place, start=await client.zone_name())
     from wizwalker.extensions.wizsprinter.wiz_navigator import toZoneDisplayName
     result = None
-    mac_adapter.walk_last_stretch = True
+    client.teleport = walking_teleport(client)
     try:
-        result = await asyncio.wait_for(toZoneDisplayName([client], "WC " + place), 180)
+        result = await asyncio.wait_for(toZoneDisplayName([client], "WC " + place), 600)
     except (asyncio.TimeoutError, KeyboardInterrupt, Exception) as exc:
         if asyncio.current_task().cancelling():
             raise asyncio.CancelledError() from None
         result = type(exc).__name__
     finally:
         # Also on a cancellation (a stall restart or a stop): left on, every later
-        # teleport of the run would land 450 units short and walk the rest.
-        mac_adapter.walk_last_stretch = False
+        # teleport of the run would walk.
+        client.__dict__.pop("teleport", None)
     emit("travel_to_quest_zone_done", place=place, result=result, zone=await client.zone_name())
 
 
