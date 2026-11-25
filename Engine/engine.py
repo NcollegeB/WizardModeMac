@@ -57,6 +57,7 @@ import autologin  # noqa: E402
 import auto_equip  # noqa: E402
 import deck_update  # noqa: E402
 import spell_training  # noqa: E402
+import world_state  # noqa: E402
 
 from loguru import logger  # noqa: E402
 from wizwalker import XYZ, Keycode, utils  # noqa: E402
@@ -1891,6 +1892,25 @@ async def close_social_panels(client):
 seen_panels = set()
 
 
+# Deimos's paths (src/paths.py spiral_door_teleport_path, spiral_door_exit_path).
+SPIRAL_MAP_GO = ["WorldView", "", "messageBoxBG", "ControlSprite", "teleportButton"]
+SPIRAL_MAP_EXIT = ["WorldView", "", "messageBoxBG", "ControlSprite", "cancelButton"]
+
+
+async def close_spiral_map(client) -> bool:
+    """Close the Spiral Map with its Exit button when the engine is the one travelling.
+
+    Questing stays in Wizard City, so the map is never used. On 2026-11-25 it was left open
+    with Krokotopia picked after an X at the Spiral door. While the user travels with
+    questing off, the map is theirs and is left alone (unless the engine pressed X just now)."""
+    if not flags["questing"] and time.time() - mac_adapter.last_key_at("X") > 15:
+        return False
+    if not await is_visible_by_path(client, SPIRAL_MAP_GO):
+        return False
+    await click_window_by_path(client, SPIRAL_MAP_EXIT)
+    return True
+
+
 async def popup_loop(client):
     """Decline friend requests and other invitations from players.
 
@@ -1904,6 +1924,13 @@ async def popup_loop(client):
         with contextlib.suppress(Exception):
             for name, button, text in await close_social_panels(client):
                 emit("social_panel_closed", window=name, button=button, text=text)
+        with contextlib.suppress(Exception):
+            if await close_spiral_map(client):
+                emit("spiral_map_closed", zone=await client.zone_name(), objective=(await read_objective(client) or "")[:80])
+                if flags["questing"]:
+                    await refuse_other_world()
+                await asyncio.sleep(2)
+                continue
         try:
             boxes = [box for box in await client.root_window.get_windows_with_name("MessageBoxModalWindow")
                      if await box.is_visible()]
@@ -2070,6 +2097,8 @@ async def watchdog(client):
             request_stop("stop file")
             break
         read_control(client)
+        with contextlib.suppress(Exception):
+            await world_state.sample(client)  # scenes, popups, dialogue: for the waits before teleports and side tasks
         released = mac_adapter.release_stuck_modifiers(client.is_foreground)
         if released:
             emit("released_stuck_modifiers", keys=[hex(k) for k in released])
@@ -2403,6 +2432,7 @@ async def main():
         return
     # Automatic deck updating keeps its own settings and status files next to the events file.
     deck_update.configure(emit, state, os.path.dirname(os.path.abspath(args.events)))
+    world_state.configure(trail=mac_adapter.trail)
     credentials = autologin.read_credentials_from_stdin() if args.credentials_stdin else None
     state["autoLogin"] = credentials is not None
     relaunches = []

@@ -630,6 +630,9 @@ class FakeGame:
     async def free(self):
         return self.is_free
 
+    async def idle_in_world(self):
+        return self.is_free
+
     async def zone(self):
         return self.zone_
 

@@ -65,6 +65,7 @@ class FakeGame:
 
     # --- what the engine reads
     async def free(self): return self.is_free
+    async def idle_in_world(self): return self.is_free
     async def zone(self): return self.zone_now
     async def level(self): return self.level_now
     async def school(self): return self.school_id, spell_plan.SCHOOL_IDS.get(self.school_id)

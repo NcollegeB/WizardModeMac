@@ -155,8 +155,8 @@ async def _step(game) -> bool:
         # wizard is stuck) before the backpack could be closed.
         with contextlib.suppress(Exception):
             _run["left_open"] = not await asyncio.wait_for(game.close_backpack(), 15)
-    if _engine["state"].get("side_task") or not await game.free():
-        return False  # another side task (spell training, a deck update) has a window open
+    if _engine["state"].get("side_task") or not await game.idle_in_world():
+        return False  # another side task has a window open, or a scene or popup is on
     zone = await game.zone()
     if not zone or not zone.startswith("WizardCity/"):
         return False
@@ -521,6 +521,13 @@ class Game:
     async def free(self) -> bool:
         from src.utils import is_free
         return await is_free(self.client)
+
+    async def idle_in_world(self) -> bool:
+        """Free, with no cinematic, conversation or popup for the last few seconds."""
+        if not await self.free():
+            return False
+        import world_state
+        return await world_state.settled(self.client, world_state.UI_QUIET_SECONDS)
 
     async def zone(self):
         return await self.client.zone_name()

@@ -22,6 +22,7 @@ class World:
         self.cards = {card.name: card for card in death_wizard(copies=copies, in_deck=in_deck or {})}
         self.capacity = capacity
         self.free = True
+        self.scene = False         # a cinematic, conversation or popup is on (free can still be True between lines)
         self.page = False
         self.mob_near = False
         self.level = 12
@@ -55,6 +56,9 @@ class FakeGame:
 
     async def is_free(self):
         return self.world.free
+
+    async def idle_in_world(self):
+        return await self.is_free() and not self.world.scene
 
     async def page_open(self):
         return self.world.page
@@ -232,6 +236,20 @@ class Triggers(DeckUpdateCase):
         world.mob_near = False
         self.assertTrue(await deck_update.step(world))
         self.assertEqual(self.last("deck_plan")["reason"], "spell learned: Banshee")
+
+    async def test_a_rebuild_waits_out_a_cinematic_even_between_its_lines(self):
+        # 2026-11-25: free (no dialogue box) in a gap of Bartleby's scene; the page must stay shut.
+        self.start(auto=True)
+        world = World()
+        await self.settle(world)
+        world.scene = True
+        deck_update.request_rebuild("the spellbook changed")
+        self.assertEqual(await self.settle(world), [False] * 4)
+        self.assertEqual(world.opens, 1)
+        self.assertEqual(self.read(deck_update.STATUS_FILE)["state"], "waiting")
+        world.scene = False
+        self.assertTrue(await deck_update.step(world))
+        self.assertEqual(world.opens, 2)
 
     async def test_a_request_is_dropped_while_the_feature_is_off(self):
         self.start()

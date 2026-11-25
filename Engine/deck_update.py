@@ -8,7 +8,8 @@ memory, a change of level queues the check instead.
 
 Where it runs. `step` is called from the questing loop between two quest steps, so
 nothing else is steering the wizard while the deck page is open. It waits until the
-wizard is free (no duel, dialogue or loading screen) and no monster is close.
+wizard is idle in the world (no duel, dialogue, cinematic, popup or loading screen for a
+few seconds; see world_state) and no monster is close.
 
 What it does. It opens the deck page with the pinned DeckBuilder, reads every known
 spell, asks deck_chooser for the deck, and logs it. With dry run on (the default) it
@@ -262,7 +263,9 @@ async def _watch(game):
 
 
 async def _safe_now(game) -> bool:
-    if not await game.is_free():
+    # Idle in the world for a while, not merely "free": on 2026-11-25 the page was opened in a
+    # gap between two lines of Bartleby's cinematic, and the client was lost right after.
+    if not await game.idle_in_world():
         return False
     if await game.page_open():
         return False  # someone is using the spellbook; not ours to close
@@ -460,6 +463,13 @@ class Game:
     async def is_free(self) -> bool:
         from src.utils import is_free
         return await is_free(self.client)
+
+    async def idle_in_world(self) -> bool:
+        """Free, with no cinematic, conversation or popup for the last few seconds."""
+        if not await self.is_free():
+            return False
+        import world_state
+        return await world_state.settled(self.client, world_state.UI_QUIET_SECONDS)
 
     async def book(self):
         """The open spellbook window, or None. Looked up at its usual place first and then by

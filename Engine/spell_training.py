@@ -162,7 +162,7 @@ async def _step(game) -> bool:
             pass
         finally:
             _engine["state"]["side_task"] = None
-    if not await game.free():
+    if not await game.idle_in_world():
         return False
     zone = await game.zone()
     if not zone or not zone.startswith("WizardCity/"):
@@ -675,6 +675,13 @@ class Game:
     async def free(self) -> bool:
         from src.utils import is_free
         return await is_free(self.client)
+
+    async def idle_in_world(self) -> bool:
+        """Free, with no cinematic, conversation or popup for the last few seconds."""
+        if not await self.free():
+            return False
+        import world_state
+        return await world_state.settled(self.client, world_state.UI_QUIET_SECONDS)
 
     async def zone(self):
         return await self.client.zone_name()

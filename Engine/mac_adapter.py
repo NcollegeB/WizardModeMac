@@ -428,12 +428,25 @@ async def _walkable_near(client, xyz):
     return None
 
 
-async def _prompt_visible(client):
+async def _door_prompt(client):
+    """The text of the interact prompt when it asks for X to go through a door, else None.
+
+    Only "... to enter" prompts, and never in a Spiral Chamber: on 2026-11-25 the X pressed
+    after walking up to the Spiral door opened the Spiral Map with Krokotopia picked, and
+    this wizard stays in Wizard City."""
     try:
-        from src.utils import is_visible_by_path
-        return await is_visible_by_path(client, ["WorldView", "NPCRangeWin"])
+        from src.utils import is_visible_by_path, get_window_from_path
+        if not await is_visible_by_path(client, ["WorldView", "NPCRangeWin"]):
+            return None
+        if (await client.zone_name() or "").endswith("Teleporter"):
+            return None
+        window = await get_window_from_path(client.root_window, ["WorldView", "NPCRangeWin", "imgBackground", "NPCRangeTxtMessage"])
+        text = (await window.maybe_text()) if window else ""
+        if "to enter" in text.lower() and "spiral" not in text.lower():
+            return text
     except Exception:
-        return False
+        pass
+    return None
 
 
 # A jump the server pulled back, or one that could not be made, must not simply be asked
@@ -441,6 +454,7 @@ async def _prompt_visible(client):
 SNAP_BACK_BLOCK_SECONDS = 120.0
 _last_jump = {"start": None, "target": None, "at": 0.0}
 _refused_targets = {}
+_scene_skips = {"at": 0.0}  # when a teleport last stood down for a scene
 
 
 def _target_key(xyz):
@@ -478,6 +492,16 @@ async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
         if await self.in_battle():
             trail("teleport_skipped", reason="in a duel")
             return
+    # Not while the game plays a conversation or a cinematic: the client was lost to the
+    # first teleport after Bartleby's scene (2026-11-25 11:50:02Z), made while it still ran.
+    scene = None
+    with contextlib.suppress(Exception):
+        import world_state
+        scene = await world_state.wait_out_scene(self)
+    if scene:
+        _scene_skips["at"] = time.time()
+        trail("teleport_skipped", reason=f"{scene} still playing")
+        return
     try:
         current = await self.body.position()
         if current.distance(xyz) > MAX_TELEPORT_HOP:
@@ -912,7 +936,16 @@ async def _send_key_recorded(self, key, seconds: float = 0):
         with contextlib.suppress(Exception):
             await before_key(self, name)
     trail("key", key=name, seconds=seconds)
+    _last_keys[name] = time.time()
     return await _plain_send_key(self, key, seconds)
+
+
+_last_keys = {}
+
+
+def last_key_at(name) -> float:
+    """When the engine last pressed this key (0 if never)."""
+    return _last_keys.get(name, 0.0)
 
 
 Client.send_key = _send_key_recorded
@@ -948,20 +981,29 @@ async def _teleport_recorded(self, xyz, *args, **kwargs):
                 if short is None:
                     part = (span - LAST_STRETCH) / span
                     short = XYZ(here.x + (xyz.x - here.x) * part, here.y + (xyz.y - here.y) * part, xyz.z)
+                asked = time.time()
                 result = await _hop_teleport(self, short, *args, **kwargs)
+                if _scene_skips["at"] >= asked:
+                    return result  # a scene is playing; not the door's fault, and no walking into it
                 await asyncio.sleep(1.0)
                 landed = await self.body.position()
                 if landed.distance(short) > 400:
                     trail("walk_in_skipped", reason="the jump did not land", to=_short(xyz))
                     _note_refusal(xyz)
                     return result
+            import world_state
+            scene = await world_state.wait_out_scene(self)
+            if scene:
+                trail("walk_in_skipped", reason=f"{scene} still playing", to=_short(xyz))
+                return result
             trail("walk_in", to=_short(xyz))
             await self.goto(xyz.x, xyz.y)
             await asyncio.sleep(0.5)
             if await self.zone_name() == zone and not await self.is_loading():
                 # Not through yet: some doors want X pressed (a "Press X to enter" prompt).
-                if await _prompt_visible(self):
-                    trail("door_press_x", to=_short(xyz))
+                prompt = await _door_prompt(self)
+                if prompt:
+                    trail("door_press_x", to=_short(xyz), prompt=prompt[:60])
                     await self.send_key(Keycode.X, 0.1)
                     await asyncio.sleep(2)
                 if await self.zone_name() == zone and not await self.is_loading():
