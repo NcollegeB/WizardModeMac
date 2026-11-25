@@ -10,6 +10,8 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     public var potions: Bool
     /// Not in Deimos: below 70% health, stop questing, collect wisps and rest until back at 95%.
     public var healthGuard: Bool
+    /// Not in Deimos, off by default: after a lost duel, enter the next sigil on that objective through Team Up.
+    public var teamUpAfterLoss: Bool
     /// Not in Deimos: learn the school's free spells from its trainer in Ravenwood when the level allows.
     public var spellTraining: Bool
     /// While on, spell training goes to the trainer and reports what it would learn, but buys nothing.
@@ -20,10 +22,11 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     public var autoEquipDryRun: Bool
 
     public init(questing: Bool = true, combat: Bool = true, dialogue: Bool = true, sideQuests: Bool = true,
-                potions: Bool = true, healthGuard: Bool = true, spellTraining: Bool = false, spellTrainingDryRun: Bool = true,
+                potions: Bool = true, healthGuard: Bool = true, teamUpAfterLoss: Bool = false,
+                spellTraining: Bool = false, spellTrainingDryRun: Bool = true,
                 autoEquip: Bool = false, autoEquipDryRun: Bool = true) {
         self.questing = questing; self.combat = combat; self.dialogue = dialogue; self.sideQuests = sideQuests
-        self.potions = potions; self.healthGuard = healthGuard
+        self.potions = potions; self.healthGuard = healthGuard; self.teamUpAfterLoss = teamUpAfterLoss
         self.spellTraining = spellTraining; self.spellTrainingDryRun = spellTrainingDryRun
         self.autoEquip = autoEquip; self.autoEquipDryRun = autoEquipDryRun
     }
@@ -36,6 +39,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
         sideQuests = try values.decodeIfPresent(Bool.self, forKey: .sideQuests) ?? true
         potions = try values.decodeIfPresent(Bool.self, forKey: .potions) ?? true
         healthGuard = try values.decodeIfPresent(Bool.self, forKey: .healthGuard) ?? true
+        teamUpAfterLoss = try values.decodeIfPresent(Bool.self, forKey: .teamUpAfterLoss) ?? false
         spellTraining = try values.decodeIfPresent(Bool.self, forKey: .spellTraining) ?? false
         spellTrainingDryRun = try values.decodeIfPresent(Bool.self, forKey: .spellTrainingDryRun) ?? true
         autoEquip = try values.decodeIfPresent(Bool.self, forKey: .autoEquip) ?? false
@@ -46,7 +50,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     public var launchArguments: [String] {
         (questing ? ["--questing"] : []) + (combat ? ["--combat"] : []) + (dialogue ? ["--dialogue"] : [])
             + (sideQuests ? [] : ["--no-side-quests"]) + (potions ? [] : ["--no-potions"])
-            + (healthGuard ? [] : ["--no-health-guard"])
+            + (healthGuard ? [] : ["--no-health-guard"]) + (teamUpAfterLoss ? ["--team-up-after-loss"] : [])
             + (spellTraining ? ["--spell-training"] : []) + (spellTrainingDryRun ? [] : ["--spell-training-live"])
             + (autoEquip ? ["--auto-equip"] : []) + (autoEquipDryRun ? [] : ["--auto-equip-live"])
     }
@@ -77,6 +81,9 @@ public struct EngineStatus: Codable, Equatable, Sendable {
     public var sideQuests: Bool?
     public var potions: Bool?
     public var healthGuard: Bool?
+    public var teamUpAfterLoss: Bool?
+    /// Set while the wizard is waiting in a Team Up queue.
+    public var teamUp: String?
     /// True while the health guard is holding questing.
     public var recovering: Bool?
     /// True when this engine was given a login and will restart the game by itself.
@@ -97,7 +104,8 @@ public struct EngineStatus: Codable, Equatable, Sendable {
     public func flags(over base: EngineFlags) -> EngineFlags {
         EngineFlags(questing: questing ?? base.questing, combat: combat ?? base.combat, dialogue: dialogue ?? base.dialogue,
                     sideQuests: sideQuests ?? base.sideQuests, potions: potions ?? base.potions,
-                    healthGuard: healthGuard ?? base.healthGuard, spellTraining: spellTraining ?? base.spellTraining,
+                    healthGuard: healthGuard ?? base.healthGuard, teamUpAfterLoss: teamUpAfterLoss ?? base.teamUpAfterLoss,
+                    spellTraining: spellTraining ?? base.spellTraining,
                     spellTrainingDryRun: spellTrainingDryRun ?? base.spellTrainingDryRun,
                     autoEquip: autoEquip ?? base.autoEquip, autoEquipDryRun: autoEquipDryRun ?? base.autoEquipDryRun)
     }
