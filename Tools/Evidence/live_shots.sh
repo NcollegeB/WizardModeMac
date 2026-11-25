@@ -10,15 +10,17 @@ main() {
     OUT="${2:-$HOME/Documents/wm-live-shots}"
     mkdir -p "$OUT"
     BIN="$OUT/.gamewindow"
+    # screencapture may not write into ~/Documents; it captures to a temporary folder.
+    RAW="${TMPDIR:-/tmp}/wm-live-shot.png"; TINY="${TMPDIR:-/tmp}/wm-live-shot.bmp"
     [ -x "$BIN" ] || swiftc -O -o "$BIN" "$HERE/gamewindow.swift" || exit 1
     same=0; last=""
     while :; do
         id="$("$BIN")"
         stamp="$(date -u +%Y-%m-%dT%H-%M-%SZ)"
-        if [ -n "$id" ] && screencapture -x -o -l"$id" "$OUT/.raw.png" 2>/dev/null; then
-            sips -Z 1280 "$OUT/.raw.png" --out "$OUT/$stamp.png" >/dev/null 2>&1
+        if [ -n "$id" ] && screencapture -x -o -l"$id" "$RAW" 2>/dev/null; then
+            sips -Z 1280 "$RAW" --out "$OUT/$stamp.png" >/dev/null 2>&1
             ln -sf "$stamp.png" "$OUT/latest.png"
-            sig="$(sips -z 24 40 -s format bmp "$OUT/.raw.png" --out "$OUT/.tiny.bmp" >/dev/null 2>&1 && md5 -q "$OUT/.tiny.bmp")"
+            sig="$(sips -z 24 40 -s format bmp "$RAW" --out "$TINY" >/dev/null 2>&1 && md5 -q "$TINY")"
             if [ "$sig" = "$last" ]; then same=$((same + 1)); else same=0; fi
             last="$sig"
             echo "$same" > "$OUT/frozen.txt"
