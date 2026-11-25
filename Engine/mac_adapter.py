@@ -977,6 +977,7 @@ from wizwalker.combat.card import CombatCard as _CombatCard
 from wizwalker.memory.memory_objects.enums import WindowFlags as _WindowFlags
 from wizwalker.memory.memory_objects.window import Window as _DuelWindow
 from wizwalker.memory.memory_objects.spell import DynamicGraphicalSpell as _GraphicalSpell
+from wizwalker.memory.memory_objects.combat_participant import DynamicCombatParticipant as _Participant
 
 # Where a card window keeps the pointer to its spell. 1104 up to r814545; on r815378 the
 # spell sits 8 bytes further on (a duel timeline on 2026-11-25: 1104 held 0 while 1112 held
@@ -1026,6 +1027,44 @@ async def _card_spell_grayed(self, *, check_type: bool = False):
         raise ValueError("This object is not a SpellCheckBox.")
     moved = (_card_field["spell"] or _CARD_SPELL_OFFSETS[0]) - _CARD_SPELL_OFFSETS[0]
     return await self.read_value_from_offset(_CARD_GRAYED_OFFSET + moved, Primitive.bool)
+
+
+# The duel members' windows (CombatantDataControl) moved their pointer to the
+# CombatParticipant the same way: 1888 before, 8 bytes on in the same duels where the card
+# spell sat at 1112 (2026-11-25: every member's health and pips read as garbage). A pointer
+# is taken as a participant when its hand size (1 to 8, at either of its two known places)
+# reads sensibly.
+_PARTICIPANT_POINTER_OFFSETS = (1888, 1896)
+_participant_field = {"offset": None}
+
+
+async def _plausible_participant(window, pointer):
+    if not 0x10000 < pointer < 0x7FFFFFFFFFFF:
+        return False
+    try:
+        old = await window.read_typed(pointer + _OLD_MAX_HAND_SIZE, Primitive.int32)
+        new = await window.read_typed(pointer + _OLD_MAX_HAND_SIZE + _PARTICIPANT_SHIFT, Primitive.int32)
+    except Exception:
+        return False
+    return 1 <= old <= 8 or 1 <= new <= 8
+
+
+async def _combat_participant(self, *, check_type: bool = False):
+    if check_type and await self.maybe_read_type_name() != "CombatantDataControl":
+        raise ValueError("This object is not a CombatantDataControl.")
+    learned = _participant_field["offset"]
+    order = [learned] + [o for o in _PARTICIPANT_POINTER_OFFSETS if o != learned] if learned else list(_PARTICIPANT_POINTER_OFFSETS)
+    for offset in order:
+        pointer = await self.read_value_from_offset(offset, Primitive.int64)
+        if not pointer:
+            continue
+        if offset == learned or await _plausible_participant(self, pointer):
+            if offset != learned:
+                _participant_field["offset"] = offset
+                trail("participant_field", offset=offset)
+                scan_reports.append({"participant_offset": offset})
+            return _Participant(self.hook_handler, pointer)
+    return None
 
 
 async def _cards_holding_spells(self):
@@ -1079,6 +1118,7 @@ async def _windows_with_predicate(self, predicate):
 
 
 _DuelWindow.maybe_graphical_spell = _card_graphical_spell
+_DuelWindow.maybe_combat_participant = _combat_participant
 _DuelWindow.maybe_spell_grayed = _card_spell_grayed
 _CombatHandler.get_cards = _cards_holding_spells
 _DuelWindow.get_windows_with_predicate = _windows_with_predicate
