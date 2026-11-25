@@ -360,7 +360,9 @@ from wizwalker.client import Client
 
 MAX_TELEPORT_HOP = 10000.0   # the longest single jump; the engine sets it from the travel mode (travel.py)
 FARTHEST_JUMP = 10000.0      # the server undoes jumps much longer than this
-_HOP_SETTLE_SECONDS = 1.0
+# 3 s between hops, not 1. The 2026-11-25 trial in the Commons: hops 1 s apart lost the client
+# three times in 31 hops; hops 3 s apart, 131 hops without a loss (probe_travel.py).
+_HOP_SETTLE_SECONDS = 3.0
 _nav_vertices = {}
 _direct_teleport = Client.teleport
 
@@ -383,7 +385,7 @@ async def _zone_vertices(client):
 # hangs or dies (2026-11-24 05:32Z: door of Ravenwood 8 s after arriving).
 ZONE_SETTLE_SECONDS = 20.0
 REFUSED_HOLD_SECONDS = 8.0
-TELEPORT_GAP_SECONDS = 0.5
+TELEPORT_GAP_SECONDS = 3.0  # rapid teleports in a row are what costs clients (see _HOP_SETTLE_SECONDS)
 _settle = {"zone": None, "since": 0.0, "last": 0.0}
 
 
