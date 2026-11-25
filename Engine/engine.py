@@ -1624,41 +1624,62 @@ async def report_combat_reads(client):
 
 async def card_timeline(client, seconds=90):
     """Every half second for the first 90 s of a duel: the hand and the first card as the
-    engine sees them, written down whenever something changes. Shows whether the cards
-    ever turn visible and get a spell, and whether the spell sits somewhere else."""
+    engine sees them, written down whenever something changes; and once, while the planning
+    window is up, everything under it with its type. Shows where the cards really are."""
     from wizwalker.constants import Primitive
     from wizwalker.memory.memory_objects.spell import DynamicGraphicalSpell
-    started, last, rows = time.time(), None, []
-    hand = card = None
+    started, last, rows, planning_dumped = time.time(), None, [], False
     while time.time() - started < seconds and len(rows) < 40:
         await asyncio.sleep(0.5)
         try:
-            if card is None or int(time.time() - started) % 10 == 0:
-                hands = await client.root_window.get_windows_with_name("Hand")
-                hand = next((h for h in hands if await h.get_child_by_name("Card1")), None) if hands else None
-                card = await hand.get_child_by_name("Card1") if hand else None
-            if card is None:
-                continue
-            base = await card.read_base_address()
-            row = {"hand": hex(int(await hand.flags())), "card1": hex(int(await card.flags())),
-                   "at1104": hex(await card.read_value_from_offset(1104, Primitive.int64))}
-            moved = []
-            for offset in range(1000, 1320, 8):
-                pointer = await card.read_typed(base + offset, Primitive.int64)
-                if 0x10000 < pointer < 0x7FFFFFFFFFFF:
-                    with contextlib.suppress(Exception):
-                        template = await DynamicGraphicalSpell(card.hook_handler, pointer).spell_template()
-                        name = await template.name() if template else None
-                        if name and len(name) < 60 and name.isprintable():
-                            moved.append([offset, name])
-            row["spells_at"] = moved[:4]
+            hand = card = None
+            for candidate in await client.root_window.get_windows_with_name("Hand"):
+                first = await candidate.get_child_by_name("Card1")
+                if first:
+                    hand, card = candidate, first
+                    break
+            row = {"hand": hex(int(await hand.flags())) if hand else None}
+            if card is not None:
+                base = await card.read_base_address()
+                row.update(card1=hex(int(await card.flags())),
+                           at1104=hex(await card.read_value_from_offset(1104, Primitive.int64)))
+                spells = []
+                for offset in range(1000, 1320, 8):
+                    pointer = await card.read_typed(base + offset, Primitive.int64)
+                    if 0x10000 < pointer < 0x7FFFFFFFFFFF:
+                        with contextlib.suppress(Exception):
+                            template = await DynamicGraphicalSpell(card.hook_handler, pointer).spell_template()
+                            name = await template.name() if template else None
+                            if name and len(name) < 60 and name.isprintable():
+                                spells.append([offset, name])
+                row["spells_at"] = spells[:4]
+            planning = await client.root_window.get_windows_with_name("PlanningPhase")
+            if planning:
+                row["planning"] = hex(int(await planning[0].flags()))
+                if not planning_dumped and int(await planning[0].flags()) & 1:
+                    planning_dumped = True
+                    emit("planning_windows", windows=await window_listing(planning[0]))
             if row != last:
                 last = row
                 rows.append(dict(row, t=round(time.time() - started, 1)))
         except Exception as exc:
             rows.append({"t": round(time.time() - started, 1), "error": repr(exc)[:80]})
-            card = None
     emit("card_timeline", rows=rows)
+
+
+async def window_listing(window, depth=0, out=None):
+    """Name, type and flags of everything under a window, two hundred at most."""
+    out = [] if out is None else out
+    if depth > 12 or len(out) >= 200:
+        return out
+    with contextlib.suppress(Exception):
+        for child in await window.children():
+            if len(out) >= 200:
+                break
+            with contextlib.suppress(Exception):
+                out.append([depth, await child.name(), await child.maybe_read_type_name(), hex(int(await child.flags()))])
+            await window_listing(child, depth + 1, out)
+    return out
 
 
 async def describe_duel_windows(client):
