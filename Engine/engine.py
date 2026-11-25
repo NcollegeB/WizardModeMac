@@ -1581,6 +1581,7 @@ async def report_combat_reads(client):
     read empty on r815378), and this is where it shows first."""
     from wizwalker.combat import CombatHandler
     reader = CombatHandler(client)
+    timeline = asyncio.create_task(card_timeline(client))
     for _ in range(120):
         await asyncio.sleep(0.5)
         try:
@@ -1619,6 +1620,45 @@ async def report_combat_reads(client):
             return
     emit("combat_reads", hand=[], members=[], scans=mac_adapter.scan_reports[-6:], note="no card windows in 60 s",
          tree=await describe_duel_windows(client))
+
+
+async def card_timeline(client, seconds=90):
+    """Every half second for the first 90 s of a duel: the hand and the first card as the
+    engine sees them, written down whenever something changes. Shows whether the cards
+    ever turn visible and get a spell, and whether the spell sits somewhere else."""
+    from wizwalker.constants import Primitive
+    from wizwalker.memory.memory_objects.spell import DynamicGraphicalSpell
+    started, last, rows = time.time(), None, []
+    hand = card = None
+    while time.time() - started < seconds and len(rows) < 40:
+        await asyncio.sleep(0.5)
+        try:
+            if card is None or int(time.time() - started) % 10 == 0:
+                hands = await client.root_window.get_windows_with_name("Hand")
+                hand = next((h for h in hands if await h.get_child_by_name("Card1")), None) if hands else None
+                card = await hand.get_child_by_name("Card1") if hand else None
+            if card is None:
+                continue
+            base = await card.read_base_address()
+            row = {"hand": hex(int(await hand.flags())), "card1": hex(int(await card.flags())),
+                   "at1104": hex(await card.read_value_from_offset(1104, Primitive.int64))}
+            moved = []
+            for offset in range(1000, 1320, 8):
+                pointer = await card.read_typed(base + offset, Primitive.int64)
+                if 0x10000 < pointer < 0x7FFFFFFFFFFF:
+                    with contextlib.suppress(Exception):
+                        template = await DynamicGraphicalSpell(card.hook_handler, pointer).spell_template()
+                        name = await template.name() if template else None
+                        if name and len(name) < 60 and name.isprintable():
+                            moved.append([offset, name])
+            row["spells_at"] = moved[:4]
+            if row != last:
+                last = row
+                rows.append(dict(row, t=round(time.time() - started, 1)))
+        except Exception as exc:
+            rows.append({"t": round(time.time() - started, 1), "error": repr(exc)[:80]})
+            card = None
+    emit("card_timeline", rows=rows)
 
 
 async def describe_duel_windows(client):
