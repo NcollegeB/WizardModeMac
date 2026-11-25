@@ -12,6 +12,7 @@ read fails, the round is stock Deimos.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Callable, Dict, FrozenSet, List, Optional, Tuple
 
 from loguru import logger
@@ -272,11 +273,14 @@ class SmartCombat(SprintyCombat):
         self._learn_from_hits(round_no, foes)
         for f in foes:
             f.taken = dict(TAKEN.get(f.name, {}))
-        cards = [await self._card(c) for c in await self.get_castable_cards()]
-        try:   # the whole hand, castable or not, for the event log (team fight 2026-11-24 cast nothing for 17 rounds)
-            whole = [f"{await c.name()}{'' if await c.is_castable() else ' (grey)'}" for c in await self.get_cards()]
-        except Exception:
-            whole = None
+        # The whole hand: greyed cards (not enough pips yet) are planned for later rounds,
+        # never cast now, so a cheap hit can wait for Banshee instead of using the traps up.
+        cards, whole = [], []
+        for c in await self.get_cards():
+            ready = await c.is_castable()
+            parsed = replace(await self._card(c), ready=ready)   # a copy: the parse cache stays clean
+            cards.append(parsed)
+            whole.append(f"{parsed.name}{'' if ready else ' (grey)'}")
         plan = brain.plan_round(me, foes, cards, self.mode, self._allowed)
         self._plan_key, self._plan = key, plan
         self._remember_hit(round_no, plan, me, foes)
@@ -286,7 +290,7 @@ class SmartCombat(SprintyCombat):
                           score=plan.score, options=plan.options, health=me.health, pips=me.pips,
                           incoming=self._incoming,
                           enemies=[(f.name, f.health, len(f.traps())) for f in foes],
-                          hand=whole, castable=[f"{c.name}:{c.kind}" for c in cards],
+                          hand=whole, castable=[f"{c.name}:{c.kind}" for c in cards if c.ready],
                           taken={f.name: f.taken for f in foes if f.taken})
         return plan
 

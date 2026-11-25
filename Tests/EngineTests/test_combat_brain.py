@@ -60,7 +60,9 @@ class NoWastedBuffs(unittest.TestCase):
         self.assertEqual(p.reason, "finishes this enemy")
         trapped = plan(me(1), [foe("Minion", 135, mods=[DEATH_TRAP]), foe("Other", 300)], hand)
         self.assertNotEqual(said(trapped)[2:], ("Minion",) if trapped.action == "trap" else ("-",))
-        self.assertEqual(said(trapped), ("attack", "Dark Sprite", "Minion"))   # use the trap that is there
+        # Ghoul is a pip away and kills the trapped minion; a Dark Sprite would only use the trap
+        # up (user's rule, 2026-11-25), so the free trap goes on the other enemy meanwhile.
+        self.assertEqual(said(trapped), ("trap", "Death Trap", "Other"))
 
     def test_user_example_spare_trap_goes_on_the_other_enemy(self):
         """No pips for Ghoul yet: the free trap goes on the enemy that will still be
@@ -322,6 +324,54 @@ class Situations(unittest.TestCase):
 
     def test_empty_deck_dead_hand_flees(self):
         self.assertTrue(b.out_of_attacks([trap(), blade(), feint()], 0))
+
+
+class HoldTrapsForTheBigHit(unittest.TestCase):
+    """Live team fight vs Lord Nightshade, 2026-11-25: two Death Traps on a Field Guard, and a
+    Dark Sprite used them up for about 115 while Banshee sat in hand one pip short."""
+
+    def guard(self, hp=395):
+        g = foe("Field Guard", hp, 395, mods=[DEATH_TRAP, b.Modifier(102, "modify_incoming_damage", 40, "Death")])
+        return g
+
+    def grey(self, card):
+        from dataclasses import replace
+        return replace(card, ready=False)
+
+    def test_waits_for_banshee_when_it_kills_through_the_traps(self):
+        for pips in (1, 2):
+            p = plan(me(pips, hp=600, max_hp=732), [self.guard()], [sprite(), self.grey(banshee())])
+            self.assertNotEqual(said(p)[:2], ("attack", "Dark Sprite"), pips)
+
+    def test_uses_the_cheap_hit_when_it_is_the_biggest_in_hand(self):
+        p = plan(me(1, hp=600, max_hp=732), [self.guard()], [sprite(), trap()])
+        self.assertEqual(said(p), ("attack", "Dark Sprite", "Field Guard"))
+
+    def test_uses_the_cheap_hit_when_it_kills(self):
+        # the user's example: an enemy at 115 of 300 gets the Dark Sprite
+        p = plan(me(1, hp=600, max_hp=732), [self.guard(hp=115)], [sprite(), self.grey(banshee())])
+        self.assertEqual(said(p), ("attack", "Dark Sprite", "Field Guard"))
+
+    def test_casts_banshee_once_affordable(self):
+        p = plan(me(3, hp=600, max_hp=732), [self.guard()], [sprite(), banshee()])
+        self.assertEqual(said(p), ("attack", "Banshee", "Field Guard"))
+
+    def test_greyed_cards_are_never_cast_now(self):
+        p = plan(me(1), [foe("A", 900)], [self.grey(banshee()), self.grey(ghoul())])
+        self.assertNotIn(p.action, ("attack", "aoe"))
+
+    def test_greyed_card_with_unknown_cost_counts_as_one_more_pip(self):
+        from dataclasses import replace
+        unknown = replace(banshee(), pips=None, ready=False)
+        p = plan(me(1), [foe("A", 900)], [sprite(), unknown])
+        self.assertIn(p.action, ("attack", "pass", "trap"))     # no crash, Banshee not cast now
+        self.assertNotEqual(p.card.name if p.card else None, "Banshee")
+
+    def test_hold_rule_does_not_apply_in_danger(self):
+        h = me(2, hp=200, max_hp=732)
+        h.incoming = 150
+        p = plan(h, [self.guard()], [sprite(), self.grey(banshee())])
+        self.assertNotIn("keeping the traps", p.reason)
 
 
 if __name__ == "__main__":

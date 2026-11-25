@@ -18,7 +18,7 @@ shields are decided first, by health thresholds that depend on the mode.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 UNIVERSAL_SCHOOLS = {"", "all", "universal", "any", "none"}
@@ -133,6 +133,7 @@ class Card:
     places: Optional[Modifier] = None      # what a trap/blade/ward hangs on its target
     self_mod: Optional[Modifier] = None    # what it also hangs on the caster (Feint's +30%)
     enchanted: bool = False
+    ready: bool = True                     # castable this round (not greyed out)
 
 
 @dataclass
@@ -249,12 +250,12 @@ class _State:
     threat: float = 0.0
 
 
-def _actions(state: _State, cards: Sequence[Card], allowed: FrozenSet[str]):
+def _actions(state: _State, cards: Sequence[Card], allowed: FrozenSet[str], root: bool = False):
     seen = set()
     alive = [f for f in state.foes if f.hp > 0]
     for pos, ci in enumerate(state.hand):
         card = cards[ci]
-        if _cost(card) > state.pips:
+        if _cost(card) > state.pips or (root and not card.ready):
             continue
         sig = (card.name, card.enchanted)
         if sig in seen:
@@ -390,15 +391,47 @@ def _free_cycle(cards: Sequence[Card], foes: Sequence[Member], alive: Sequence[M
     return (c, target) if c.kind == "trap" else (c, None)
 
 
+def _hold_traps_for(action, cards: Sequence[Card], me: Member, foes: Sequence[Member], pips: int, in_danger: bool):
+    """The user's rule (2026-11-25): look at the health of the enemy about to be hit. If a
+    cheap attack would use up the traps on it without killing it, while a bigger attack in
+    hand (affordable within two rounds) kills it through those same traps, hold the traps
+    for the bigger one. Returns (bigger card, target) when the planned hit should wait."""
+    kind, pos, tgt = action
+    if kind != "attack" or in_danger or tgt is None:
+        return None
+    card, target = cards[pos], foes[tgt]
+    if kills(card, me, target):
+        return None
+    traps = [m for m in target.traps() if applies(m, card.school)]
+    if not traps:
+        return None
+    for big in cards:
+        if (big.kind == "damage" and not big.aoe and big.damage and big.damage > (card.damage or 0)
+                and _cost(big) <= pips + 2 and kills(big, me, target)):
+            return big, target
+    return None
+
+
 def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: Mode = MODES[DEFAULT_MODE],
                allowed: FrozenSet[str] = ALL_ACTIONS) -> Plan:
-    """The one action to take this round. `cards` are the castable cards in hand."""
+    """The one action to take this round.
+
+    `cards` is the whole hand. Cards with ready=False are greyed out this round (not enough
+    pips yet); they are never cast now, but later rounds of the lookahead may use them, so
+    the planner can hold a cheap hit and the traps already up for a bigger spell that becomes
+    affordable in a round or two. Live team fight vs Lord Nightshade, 2026-11-25: with two
+    Death Traps on a Field Guard and 1 pip, a Dark Sprite used both traps up for about 115
+    because Banshee (3 pips) was not even considered."""
     alive = living(foes)
     if not alive:
         return Plan("defer", reason="no enemy standing")
     pips = me.pips
     if pips is None:   # unknown: anything castable now is affordable
-        pips = max([_cost(c) for c in cards] + [0])
+        pips = max([_cost(c) for c in cards if c.ready] + [0])
+    # a greyed card whose pip cost could not be read costs at least one more than we have
+    cards = [c if c.ready or c.pips is not None else replace(c, pips=pips + 1) for c in cards]
+    hand = cards
+    cards = [c for c in hand if c.ready]   # what can be cast this round
 
     # 1. Survival first
     share = me.health_share
@@ -425,7 +458,7 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
                 return Plan("ward", c, me, reason=f"health {share:.0%} and no heal in hand")
 
     # 2. Damage plan
-    plannable = [c for c in cards if c.kind in ("damage", "trap", "blade")]
+    plannable = [c for c in hand if c.kind in ("damage", "trap", "blade")]
     if any(c.kind == "damage" and not c.damage for c in plannable):
         return Plan("defer", reason="an attack's damage is unreadable; stock choice")
     if not plannable:
@@ -442,7 +475,7 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
                for c in plannable if c.kind == "damage" and c.damage and _cost(c) > 0 and not c.aoe]
     memo["pip_worth"] = 0.5 * max(per_pip) if per_pip else 0.0
     scored = []
-    for action in _actions(state, plannable, allowed):
+    for action in _actions(state, plannable, allowed, root=True):
         nxt, value = _apply(state, action, plannable, mode)
         total = value + mode.gamma * _best(nxt, plannable, mode, allowed, depth - 1, memo)
         scored.append((total, action))
@@ -476,6 +509,18 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
         return " ".join(x for x in (kind, name, "->" if who else "", who) if x)
 
     kind, pos, tgt = best
+    held = _hold_traps_for(best, plannable, me, foes, pips, in_danger)
+    if held is not None:
+        bigger, target = held
+        keep = [(t, a) for t, a in scored
+                if not (a[0] == "attack" and a[2] == tgt) and a[0] != "aoe"]
+        if keep:
+            best_total, best = keep[0]
+            kind, pos, tgt = best
+            if kind == "pass":
+                return Plan("pass", None, None,
+                            reason=f"keeping the traps on {target.name} for {bigger.name}, which kills it",
+                            score=round(best_total, 1), options=[(label(a), round(t, 1)) for t, a in scored[:5]])
     if kind == "pass" and not any(c.kind == "damage" for c in plannable):
         # Passing keeps a clogged hand clogged: no card leaves it, so none is drawn. Live
         # fight vs Lord Nightshade, 2026-11-24: a hand of Death Traps already in play passed
