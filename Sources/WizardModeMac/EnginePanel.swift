@@ -181,6 +181,7 @@ final class EngineSession: ObservableObject {
         case "running":
             message = latest.stuck != nil ? latest.stuck!
                 : latest.battle == true ? "In a duel"
+                : latest.teamUp != nil ? latest.teamUp!
                 : latest.recovering == true ? "Recovering health before the next fight" : "Running in the background"
         case "stopping": message = "Detaching from the game…"
         default: break
@@ -237,6 +238,11 @@ struct EnginePanel: View {
                             OptionLabel(title: "Recover before fights", detail: "Wisps and rest below 70% health",
                                         systemImage: "heart.fill", school: .life)
                         }
+                        Toggle(isOn: $session.flags.teamUpAfterLoss) {
+                            OptionLabel(title: "Team Up after a boss loss", detail: "Rematch with other wizards, solo after 5 min",
+                                        systemImage: "person.3.fill", school: .balance)
+                        }
+                        .help("Off by default. After a lost duel, the next sigil on that quest is entered through Team Up. If no team forms in 5 minutes, he goes in alone.")
                     }
                     Card(title: "Spell training", systemImage: nil) {
                         Toggle(isOn: $session.flags.spellTraining) {
@@ -361,6 +367,9 @@ struct EnginePanel: View {
                     if let level = session.status?.level { Chip(text: "Level \(level)", systemImage: "star.fill", school: .myth) }
                     if let mana = session.status?.mana { Chip(text: "Mana \(mana)", systemImage: "drop.fill", school: .ice) }
                 }
+            }
+            if let teamUp = session.status?.teamUp {
+                Chip(text: teamUp, systemImage: "person.3.fill", school: .balance)
             }
             if !session.message.isEmpty {
                 Label(session.message, systemImage: "sparkles")

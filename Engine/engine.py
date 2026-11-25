@@ -35,6 +35,10 @@ in-game gold) unless --no-potions is given or the control file turns them off.
   wizard stops questing, collects health wisps, and rests where health regenerates
   (using the game's own dorm teleport if nothing else helps) until back at 95%.
   Deimos alone walks a low-level wizard without potions straight back into the fight.
+- Team Up after a loss (not in Deimos, off unless --team-up-after-loss): after the
+  wizard loses a duel, the next time questing enters a sigil on the same objective it
+  presses the sigil's Team Up button instead of X, waits up to five minutes for a
+  team, and enters alone if none forms.
 - screen watchdog (not in Deimos): see screen_watch.py. The app reports pop-ups, a still
   screen and Wine crash boxes; the engine closes the pop-ups and crash boxes and, with
   --restart-frozen-game and automatic login, restarts a frozen client.
@@ -45,6 +49,7 @@ import contextlib
 import ctypes
 import json
 import os
+import re
 import sys
 import time
 import traceback
@@ -91,6 +96,9 @@ parser.add_argument("--dialogue", action="store_true")
 parser.add_argument("--no-side-quests", action="store_true")
 parser.add_argument("--no-potions", action="store_true")
 parser.add_argument("--no-health-guard", action="store_true")
+parser.add_argument("--team-up-after-loss", action="store_true")
+parser.add_argument("--team-up-lost-to", metavar="OBJECTIVE",
+                    help="count a loss on this objective that happened before the engine attached")
 parser.add_argument("--until-objective-changes", action="store_true")
 parser.add_argument("--max-minutes", type=float, default=30)
 parser.add_argument("--control")
@@ -114,7 +122,8 @@ mac_adapter.set_trail_file(os.path.join(os.path.dirname(os.path.abspath(args.eve
 state = {"stop": None, "phase": "starting"}
 flags = {"questing": args.questing, "combat": args.combat, "dialogue": args.dialogue, "sideQuests": not args.no_side_quests,
          "potions": not args.no_potions, "healthGuard": not args.no_health_guard,
-         "restartFrozenGame": args.restart_frozen_game}
+         "restartFrozenGame": args.restart_frozen_game,
+         "teamUpAfterLoss": args.team_up_after_loss}
 # Spell training at the school's trainer (spell_training.py). Off unless asked for, and a dry
 # run that buys nothing unless --spell-training-live is given or the control file says so.
 flags.update(spellTraining=args.spell_training, spellTrainingDryRun=not args.spell_training_live)
@@ -136,7 +145,8 @@ def write_status(**fields):
         return
     body = {"phase": state["phase"], "stopReason": state["stop"], "updated": time.time(), "pid": os.getpid(),
             "recovering": recovery["active"], "autoLogin": bool(state.get("autoLogin")),
-            "stuck": stuck["text"], "notice": state.get("notice")}
+            "stuck": stuck["text"], "notice": state.get("notice"),
+            "teamUp": team_up["status"]}
     body.update(flags)
     body.update(spell_training.status())
     body.update(auto_equip.status())
@@ -336,7 +346,12 @@ async def guarded_auto_quest_solo(self, *args_, **kwargs):
         # next attempt does not start from the spot that led nowhere.
         await go_to_dorm(self.client, await self.client.stats.current_hitpoints())
         return
-    if await health_guard(self.client):
+    # Inside a Team Up instance the team is waiting on him and the dorm is not an option:
+    # resting there left him standing still after the live test, so the guard stands aside.
+    if team_up["joining"]:  # walking to the team's fight; Deimos would teleport him there
+        await asyncio.sleep(1)
+        return
+    if not in_team_up_instance(await self.client.zone_name()) and await health_guard(self.client):
         return
     if await spell_training.step(self.client):
         return
@@ -1034,6 +1049,454 @@ async def init_client_attrs(client):
     client.buy_potions = flags["potions"]
     client.client_to_follow = None
     client.in_combat = False
+    install_team_up(client)
+
+
+# Team Up after a loss. Not in Deimos: its questing always presses X at a sigil, and
+# its use_team_up setting is read only by Auto Sigil farming (src/sigil.py). The
+# user's rule is solo play, with this one opt-in exception: once the wizard has lost
+# a duel, the next sigil on the same objective is entered through the game's Team Up
+# button. If no team forms within TEAM_UP_WAIT the queue is left and he goes in alone.
+# Deimos's own team_up waits for a team forever.
+TEAM_UP_BUTTON = ["WorldView", "NPCRangeWin", "imgBackground", "TeamUpButton"]  # Deimos src/paths.py
+TEAM_UP_CONFIRM = ["WorldView", "TeamUpConfirmationWindow", "TeamUpConfirmationBackground", "TeamUpButton"]
+TEAM_UP_WAIT = 300
+TEAM_UP_ARMED_FOR = 45 * 60
+TEAM_UP_JOIN_FIGHT_FOR = 180
+team_up = {"armed": None, "waiting": False, "status": None, "instance": None, "task": None,
+           "joining": False, "largest_team": None, "sigil": None, "tried": set()}
+if args.team_up_lost_to:
+    # A loss under an engine that came before this one (the main run hands the game over
+    # right after losing to a boss). Arms Team Up exactly as note_duel_outcome would have.
+    team_up["armed"] = {"objective": args.team_up_lost_to, "at": time.time(), "zone": None}
+
+
+def in_team_up_instance(zone) -> bool:
+    """True while the wizard is still inside the instance a Team Up loaded him into."""
+    if team_up["instance"] and zone not in (team_up["instance"], None):
+        emit("team_up_instance_left", instance=team_up["instance"], zone=zone)
+        team_up["instance"] = None
+    return bool(team_up["instance"]) and zone == team_up["instance"]
+
+
+async def join_team_fight(client, teammates):
+    """After a Team Up loads in, go to the fight instead of waiting at the entrance.
+
+    Live test 2026-11-23: the team loaded into Bastilla Gravewynd's instance and Wizard stood
+    at the entrance until the user walked him in. Teammates usually start the duel at the
+    boss; touching that duel circle joins it. The target is the nearest mob (Deimos's Auto
+    Sigil does the same after entering), then the quest marker, which points at the boss.
+
+    With other wizards in the team (the Team Up count was 2/4 or more), he walks there, as
+    the user asked: teleporting in front of real players gives the bot away. Teleport is the
+    fallback when walking has not got him into the duel after two tries, and the normal way
+    when he is alone.
+    """
+    team_up["status"] = "Walking to the Team Up fight" if teammates else "Going to the fight"
+    started = time.time()
+    attempt = 0
+    while time.time() - started < TEAM_UP_JOIN_FIGHT_FOR and state["stop"] is None and flags["questing"]:
+        if await client.in_battle():
+            emit("team_up_fight_joined", seconds=round(time.time() - started), attempts=attempt)
+            return True
+        if not await is_free(client):
+            await asyncio.sleep(0.5)
+            continue
+        attempt += 1
+        walk = teammates and attempt <= 2
+        target, via = None, "closest mob"
+        with contextlib.suppress(Exception):
+            sprinter = SprintyClient(client)
+            mob = await sprinter.find_closest_of_entities(await sprinter.get_mobs())
+            target = await mob.location() if mob else None
+        if target is None or attempt % 3 == 0:
+            with contextlib.suppress(Exception):
+                target, via = await client.quest_position.position(), "quest marker"
+        moved = False
+        if target is not None:
+            with contextlib.suppress(Exception):
+                if walk:
+                    # goto holds W for distance/speed; it is not cancelled (that could leave W
+                    # held down). A duel pull mid-walk just ends the walk inside the duel.
+                    await client.goto(target.x, target.y)
+                else:
+                    await client.teleport(target)
+                moved = True
+        emit("team_up_go_to_fight", attempt=attempt, via=via, how="walk" if walk else "teleport", moved=moved)
+        for _ in range(6):  # step forward so the duel circle takes him in
+            if await client.in_battle():
+                break
+            await client.send_key(Keycode.W, 0.1)
+            await asyncio.sleep(0.4)
+        await asyncio.sleep(1.5)
+    emit("team_up_fight_not_found", seconds=round(time.time() - started), attempts=attempt)
+    return False
+
+
+async def note_duel_outcome(client, before):
+    """Called after every duel. A loss sends the wizard out of the instance with almost no health."""
+    for _ in range(30):  # a loss is followed by a loading screen out of the dungeon
+        if not await client.is_loading():
+            break
+        await asyncio.sleep(0.5)
+    await asyncio.sleep(1)
+    health = await client.stats.current_hitpoints()
+    maximum = await client.stats.max_hitpoints()
+    zone = await client.zone_name()
+    lost = health <= max(1, maximum * 0.05) or (zone not in (before["zone"], None) and health < maximum * 0.5)
+    if not lost:
+        return
+    team_up["armed"] = {"objective": before["objective"], "at": time.time(), "zone": zone}
+    team_up["tried"].clear()
+    team_up["landing_failures"] = 0
+    emit("duel_lost", objective=before["objective"], zone_before=before["zone"], zone_after=zone,
+         health=health, team_up_armed=flags["teamUpAfterLoss"])
+
+
+def trail_team_up(kind, **data):
+    with contextlib.suppress(Exception):
+        mac_adapter.trail("team_up_" + kind, **data)
+
+
+def team_up_armed_for(objective):
+    armed = team_up["armed"]
+    if not armed or time.time() - armed["at"] > TEAM_UP_ARMED_FOR:
+        return False
+    same = (armed["objective"] or "").split("<")[0].strip() == (objective or "").split("<")[0].strip()
+    return same and bool(objective)
+
+
+async def team_up_windows(client):
+    """Names of visible windows that mention Team Up, for the log: the cancel path is unverified."""
+    names = []
+    with contextlib.suppress(Exception):
+        pending = [client.root_window]
+        while pending and len(names) < 40:
+            window = pending.pop()
+            for child in await window.children():
+                if not await child.is_visible():
+                    continue
+                name = await child.name()
+                if "team" in name.lower():
+                    names.append(name)
+                pending.append(child)
+    return names
+
+
+TEAM_COUNT = re.compile(r"\b([1-4])\s*/\s*([2-4])\b")
+
+
+async def team_up_texts(client):
+    """Text of every visible window inside a window whose name mentions Team Up."""
+    texts = []
+    with contextlib.suppress(Exception):
+        pending, inside = [(w, False) for w in await client.root_window.children()], []
+        seen = 0
+        while pending and seen < 600:
+            window, teamed = pending.pop()
+            seen += 1
+            if not await window.is_visible():
+                continue
+            teamed = teamed or "team" in (await window.name()).lower()
+            if teamed:
+                with contextlib.suppress(Exception):
+                    text = (await window.maybe_text()).strip()
+                    if text:
+                        texts.append(text)
+            pending.extend((c, teamed) for c in await window.children())
+    return texts
+
+
+async def team_up_count(client):
+    """(joined, size) from the game's Team Up window, such as 1/4, or None if it shows none."""
+    for text in await team_up_texts(client):
+        match = TEAM_COUNT.search(text.replace("<center>", "").replace("</center>", ""))
+        if match:
+            return int(match.group(1)), int(match.group(2))
+    return None
+
+
+async def leave_team_up_queue(client):
+    """Best effort: click a visible cancel or leave button inside a Team Up window."""
+    with contextlib.suppress(Exception):
+        pending = [w for w in await client.root_window.children() if "team" in (await w.name()).lower()]
+        while pending:
+            window = pending.pop()
+            for child in await window.children():
+                if not await child.is_visible():
+                    continue
+                name, text = (await child.name()).lower(), ""
+                with contextlib.suppress(Exception):
+                    text = (await child.maybe_text()).lower()
+                if any(word in name or word in text for word in ("cancel", "leave", "quit")):
+                    await client.mouse_handler.click_window(child)
+                    return name
+                pending.append(child)
+    return None
+
+
+async def start_team_up(client, original_send_key) -> bool:
+    """Press the sigil's Team Up button and hand the wait to a background task.
+
+    Returns at once, like the X press it replaces. Deimos's sigil step presses X and then
+    waits for a loading screen; in the live test of 2026-11-23 the X press was held until
+    the team had already loaded in, so that wait never ended and questing hung (Wizard
+    stood in the instance until the user walked him to the fight). Now the loading screen
+    comes while Deimos is watching for it, whether a team forms or he enters alone.
+    """
+    if team_up["waiting"] or team_up.get("starting"):
+        return True  # live run 8: the button watcher and the walk-up both pressed it at once
+    team_up["starting"] = True  # set before the first await, so a second caller sees it
+    try:
+        return await _start_team_up(client, original_send_key)
+    finally:
+        team_up["starting"] = False
+
+
+async def _start_team_up(client, original_send_key) -> bool:
+    zone = await client.zone_name()
+    objective = team_up["armed"]["objective"]
+    await click_window_by_path(client, TEAM_UP_BUTTON, True)
+    await asyncio.sleep(0.5)
+    if await is_visible_by_path(client, TEAM_UP_CONFIRM):
+        await click_window_by_path(client, TEAM_UP_CONFIRM, True)
+    team_up["armed"] = None  # one try per loss: if it fails he enters alone, and a second loss arms it again
+    team_up.update(waiting=True, status="Waiting for a Team Up")
+    notify("Your wizard lost to this boss, so he joined Team Up for the rematch. He goes in alone if no team forms in 5 minutes.")
+    emit("team_up_queue", zone=zone, objective=objective, windows=await team_up_windows(client))
+    team_up["task"] = asyncio.create_task(contained(team_up_wait(client, zone, original_send_key)), name="team_up_wait")
+    return True
+
+
+async def team_up_wait(client, zone, original_send_key):
+    """Wait for the team to load in, then make sure he reaches the fight; or give up and enter alone."""
+    started = time.time()
+    last_count, texts_logged = None, False
+    team_up["largest_team"] = None
+    try:
+        while time.time() - started < TEAM_UP_WAIT:
+            # The tracker in the app shows how full the team is (user, 2026-11-23: "1/4").
+            count = await team_up_count(client)
+            if count:
+                team_up["largest_team"] = max(team_up.get("largest_team") or 0, count[0])
+            if count != last_count:
+                last_count = count
+                emit("team_up_count", joined=count[0] if count else None, size=count[1] if count else None)
+            if count is None and not texts_logged and time.time() - started > 3:
+                texts_logged = True  # the count's window is not known yet: log what Team Up shows
+                emit("team_up_texts", texts=(await team_up_texts(client))[:20])
+            left_s = int(TEAM_UP_WAIT - (time.time() - started))
+            team_up["status"] = (f"Team Up: {count[0]}/{count[1]} wizards" if count else "Waiting for a Team Up") + \
+                f" · going in alone in {left_s // 60}:{left_s % 60:02d}"
+            if state["stop"] is not None or not flags["questing"] or not flags["teamUpAfterLoss"]:
+                left = await leave_team_up_queue(client)
+                emit("team_up_cancelled", waited=round(time.time() - started), left_with=left)
+                return
+            if await client.is_loading() or await client.zone_name() not in (zone, None):
+                while await client.is_loading():
+                    await asyncio.sleep(0.2)
+                team_up["instance"] = await client.zone_name()
+                emit("team_up_joined", zone=team_up["instance"], waited=round(time.time() - started),
+                     health=await client.stats.current_hitpoints())
+                # A Team Up only loads once others have joined, so there are always teammates.
+                # The count read in the queue is not the team size (live run 8 showed 1/3,
+                # then 1/2, and he still loaded in with a team), so it is not used here.
+                # With teammates, questing is held (it would teleport) and he walks to their fight.
+                teammates = True
+                team_up["joining"] = teammates
+                try:
+                    await join_team_fight(client, teammates)
+                finally:
+                    team_up["joining"] = False
+                return
+            await asyncio.sleep(0.5)
+        left = await leave_team_up_queue(client)
+        emit("team_up_gave_up", waited=round(time.time() - started), left_with=left,
+             windows=await team_up_windows(client))
+        notify("No Team Up formed, so your wizard is going in alone.")
+        await asyncio.sleep(1)
+        if await client.zone_name() == zone and await is_free(client):
+            await original_send_key(Keycode.X, 0.1)  # the solo entry Deimos is still waiting for
+            await asyncio.sleep(3)
+            sigil = team_up.get("sigil")
+            if sigil and await is_free(client) and not await client.is_loading():
+                await client.goto(sigil.x, sigil.y)  # a walk-in sigil: X does nothing, stepping on it does
+    finally:
+        team_up.update(waiting=False, status=None, task=None)
+
+
+SIGIL_NEAR = 450        # a teleport ending this close to a sigil is a teleport onto it
+SIGIL_STOP_SHORT = 380  # where he lands instead, then walks in
+SIGIL_STEP = 60
+SIGIL_LAST_STEP = 40
+SIGIL_LANDING_SLACK = 600   # a landing farther than this from where it aimed was undone by the game
+TEAM_UP_LANDING_RETRY = 30  # seconds before another Team Up landing after one was undone    # closer than this he is on the sigil: whatever it does, it does
+
+
+async def sigils_near(client, xyz, radius=SIGIL_NEAR):
+    """Sigil objects within radius of xyz, nearest first (probe_tp.py finds them by name)."""
+    found = []
+    for entity in await client.get_base_entity_list():
+        with contextlib.suppress(Exception):
+            name = await (await entity.object_template()).object_name()
+            if "sigil" not in name.lower():
+                continue
+            where = await entity.location()
+            distance = where.distance(xyz)
+            if distance <= radius:
+                found.append((distance, name, where))
+    return [(name, where) for _, name, where in sorted(found, key=lambda f: f[0])]
+
+
+async def names_near(client, xyz, radius=700):
+    """Object names around a spot, nearest first: to learn what an entrance is called."""
+    found = []
+    for entity in await client.get_base_entity_list():
+        with contextlib.suppress(Exception):
+            where = await entity.location()
+            distance = where.distance(xyz)
+            if distance <= radius:
+                found.append((round(distance), await (await entity.object_template()).object_name()))
+    return sorted(found)[:15]
+
+
+async def team_up_button_loop(client):
+    """Press Team Up the moment its button shows while a Team Up is due, however he got there."""
+    while True:
+        await asyncio.sleep(0.2)
+        with contextlib.suppress(Exception):
+            if (flags["teamUpAfterLoss"] and flags["questing"] and team_up["armed"] and not team_up["waiting"]
+                    and await is_visible_by_path(client, TEAM_UP_BUTTON)
+                    and team_up_armed_for(await read_objective(client)) and await is_free(client)):
+                emit("team_up_button_seen", zone=await client.zone_name())
+                await start_team_up(client, client._team_up_original_send_key)
+
+
+async def approach_sigil_for_team_up(client, original_teleport, original_send_key, sigil_name, sigil):
+    """Land short of a boss sigil and walk up to it, pressing Team Up as soon as it shows.
+
+    Live test 2026-11-24: questing teleported Wizard straight onto Foulgaze's sigil inside an
+    Olde Town interior. Walk-in sigils start the duel on contact, so X was never pressed and
+    Team Up never had a chance; he lost alone again. Returns True once queued.
+    """
+    here = await client.body.position()
+    gap = here.distance(sigil)
+    if gap > SIGIL_STOP_SHORT:
+        scale = SIGIL_STOP_SHORT / gap  # the point on the line from the sigil back towards him
+        landing = XYZ(sigil.x + (here.x - sigil.x) * scale, sigil.y + (here.y - sigil.y) * scale, sigil.z)
+        await original_teleport(landing)
+        await asyncio.sleep(1)
+        if await client.in_battle() or await client.is_loading():
+            return "skip"
+        landed = await client.body.position()
+        if landed.distance(landing) > SIGIL_LANDING_SLACK:
+            # Live run 7 (2026-11-24): a 36,000-unit jump across Triton Avenue was undone by the
+            # game, and walking from there got nowhere. Do not walk, do not give up on this
+            # entrance, and do not jump again at once: a retried refused jump froze the client.
+            emit("team_up_landing_failed", sigil=sigil_name, wanted=round(gap), off_by=round(landed.distance(landing)))
+            team_up["landing_failed_at"] = time.time()
+            team_up["landing_failures"] = team_up.get("landing_failures", 0) + 1
+            return "skip"
+    emit("team_up_sigil_approach", sigil=sigil_name, start=round((await client.body.position()).distance(sigil)))
+    for _ in range(20):
+        if await client.is_loading():
+            # Live run 6 (2026-11-24): from the Shopping District the quest marker is the Olde
+            # Town gate, so walking up to it changes zone. That is not the boss: stay armed.
+            emit("team_up_sigil_no_button", sigil=sigil_name, reason="zone changed")
+            return False
+        if await client.in_battle():
+            emit("team_up_sigil_no_button", sigil=sigil_name, reason="duel started")
+            team_up["armed"] = None
+            return False
+        if await is_visible_by_path(client, TEAM_UP_BUTTON):
+            emit("team_up_sigil_button", sigil=sigil_name,
+                 distance=round((await client.body.position()).distance(sigil)))
+            return await start_team_up(client, original_send_key)
+        gap = (await client.body.position()).distance(sigil)
+        if gap < SIGIL_LAST_STEP or gap > SIGIL_STOP_SHORT + SIGIL_LANDING_SLACK:
+            break  # there, or pushed far off: never walk a long way towards it
+        step = min(SIGIL_STEP, gap - SIGIL_LAST_STEP + 5) / gap
+        here = await client.body.position()
+        await client.goto(here.x + (sigil.x - here.x) * step, here.y + (sigil.y - here.y) * step)
+        await asyncio.sleep(0.4)
+    emit("team_up_sigil_no_button", sigil=sigil_name, reason="walked up and no Team Up button showed")
+    if sigil_name == "quest marker":
+        # A quest marker can be a gate or an NPC rather than the boss's entrance: remember it
+        # and stay armed for the real entrance.
+        team_up["tried"].add(marker_key(await client.zone_name(), sigil))
+    else:
+        team_up["armed"] = None  # this sigil has no Team Up: go in alone rather than walk up again
+    return False
+
+
+def marker_key(zone, where):
+    return (zone, round(where.x / 100), round(where.y / 100))
+
+
+def install_team_up(client):
+    """Use Team Up instead of entering a boss sigil alone, after a loss there.
+
+    Questing either presses X at a sigil (Bastilla Gravewynd) or teleports straight onto a
+    walk-in sigil (Foulgaze). Both are intercepted while Team Up is armed for the objective.
+    """
+    if getattr(client, "_team_up_installed", False):
+        return
+    original = client.send_key
+    original_teleport = client.teleport
+
+    async def teleport(xyz, *a, **kw):
+        if team_up["waiting"] and not team_up.get("joining"):
+            trail_team_up("teleport_held", reason="waiting in the Team Up queue")
+            return None  # leaving the sigil would lose the queue
+        if (flags["teamUpAfterLoss"] and flags["questing"] and not team_up["joining"]
+                and team_up["armed"] and not await client.in_battle()):
+            with contextlib.suppress(Exception):
+                if team_up_armed_for(await read_objective(client)):
+                    near = await sigils_near(client, xyz)
+                    if not near and not in_team_up_instance(await client.zone_name()):
+                        # Foulgaze (2026-11-24): no "sigil" object, but the user saw Team Up
+                        # there. Doors and other entrances show the button too, so treat
+                        # a teleport onto the quest marker the same way.
+                        with contextlib.suppress(Exception):
+                            marker = await client.quest_position.position()
+                            if (marker.distance(xyz) < SIGIL_NEAR
+                                    and marker_key(await client.zone_name(), marker) not in team_up["tried"]):
+                                near = [("quest marker", marker)]
+                                emit("team_up_nearby", names=await names_near(client, marker))
+                    if near and team_up.get("landing_failures", 0) >= 2:
+                        near = []  # twice undone: leave the way there to questing's own teleport
+                    if near and time.time() - team_up.get("landing_failed_at", 0) < TEAM_UP_LANDING_RETRY:
+                        # The last landing near it was undone: questing's own pace decides the
+                        # next try, and no extra jump is added here.
+                        trail_team_up("teleport_held", reason="last Team Up landing was undone")
+                        return None
+                    if near:
+                        name, where = near[0]
+                        team_up["sigil"] = where
+                        result = await approach_sigil_for_team_up(client, original_teleport, original, name, where)
+                        if result:
+                            return None
+                        if await client.in_battle() or await client.is_loading():
+                            return None
+        return await original_teleport(xyz, *a, **kw)
+
+    client.teleport = teleport
+    client._team_up_original_send_key = original
+
+    async def send_key(*a, **kw):
+        key = kw.get("key", a[0] if a else None)
+        if key == Keycode.X and flags["teamUpAfterLoss"] and flags["questing"] and not team_up["waiting"]:
+            with contextlib.suppress(Exception):
+                if (team_up_armed_for(await read_objective(client))
+                        and await is_visible_by_path(client, TEAM_UP_BUTTON) and await is_free(client)):
+                    if await start_team_up(client, original):
+                        return None
+        if key == Keycode.X and team_up["waiting"]:
+            return None  # queued: a second X would enter the sigil alone
+        return await original(*a, **kw)
+
+    client.send_key = send_key
+    client._team_up_installed = True
 
 
 async def in_combat_loop(client):
@@ -1052,10 +1515,13 @@ async def combat_loop(client):
             await asyncio.sleep(1)
         if await client.in_battle():
             logger.debug(f"Client {client.title} in combat, handling combat.")
+            before = {"zone": await client.zone_name(), "objective": state.get("quest_objective")}
             emit("combat_start", health=await client.stats.current_hitpoints(), position=str(await client.body.position()))
             battle = SprintyCombat(client, StrCombatConfigProvider(client.combat_config), True)
             await battle.wait_for_combat()
             emit("combat_end", health=await client.stats.current_hitpoints())
+            with contextlib.suppress(Exception):
+                await note_duel_outcome(client, before)
 
 
 async def dialogue_loop(client):
@@ -1226,6 +1692,8 @@ async def popup_loop(client):
                     emit("reconnect_pressed", message=message[:120])
                     await asyncio.sleep(5)
                     continue
+            if "team" in message.lower() and "endorse" not in message.lower() and (team_up["waiting"] or flags["teamUpAfterLoss"]):
+                social = False  # a Team Up prompt is the game's, not a player's invitation
             decline = next((b for b in buttons if b[2].lower() in DECLINE_WORDS), None)
             if social and decline:
                 await client.mouse_handler.click_window(decline[0])
@@ -1238,7 +1706,7 @@ async def popup_loop(client):
             continue
 
 
-LOOPS = (in_combat_loop, combat_loop, dialogue_loop, quest_menu_loop, popup_loop, questing_loop)
+LOOPS = (in_combat_loop, combat_loop, dialogue_loop, quest_menu_loop, popup_loop, questing_loop, team_up_button_loop)
 
 
 async def deck_idle_loop(client):
@@ -1291,6 +1759,9 @@ async def watch_for_stall(client, now):
     if "read_error" in now:
         return
     clock = time.time()
+    if team_up["waiting"]:  # standing still at the sigil for up to five minutes is expected
+        state["progress_at"] = state["quest_progress_at"] = clock
+        return
     place = await client.body.position()
     round_number = None
     if now.get("battle"):
@@ -1415,7 +1886,10 @@ async def act_on_screen(client):
     if report is None or state["phase"] != "running":
         return
     clock = time.time()
-    closed = await screen_watch.handle_popup(client, report, screen, emit, notify, now=clock)
+    # The Team Up queue window has a Cancel button; leaving it to the Team Up code keeps the
+    # watchdog from pulling him out of the queue.
+    queued = team_up["waiting"] or bool(team_up["status"])
+    closed = None if queued else await screen_watch.handle_popup(client, report, screen, emit, notify, now=clock)
     if closed:
         state["changed_at"] = clock  # a cleared pop-up is progress
     idle = clock - state.get("changed_at", clock)
@@ -1673,7 +2147,7 @@ async def session(credentials) -> str:
         # Whatever happened above, the hooks come out of the client. BaseException on
         # purpose: a cancellation arriving here must not skip the detach.
         try:
-            await cancel_all(tasks)
+            await cancel_all(tasks + ([team_up["task"]] if team_up.get("task") else []))
         except BaseException as exc:  # noqa: BLE001
             emit("shutdown_interrupted", error=repr(exc)[:200])
         try:

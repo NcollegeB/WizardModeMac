@@ -61,6 +61,11 @@ final class ScreenWatchdogTests: XCTestCase {
         XCTAssertEqual(popup.button, "No")
     }
 
+    func testTeamUpQueueIsLeftToTeamUp() {
+        XCTAssertNil(PopupClassifier.classify([line("Team Up", y: 0.35), line("Waiting for wizards: 2/4", y: 0.45),
+                                               line("Cancel", y: 0.6)]))
+    }
+
     func testUnknownCentredBoxIsOnlyAModal() throws {
         let popup = try XCTUnwrap(PopupClassifier.classify([line("Are you sure you want to leave?", y: 0.45),
                                                             line("Yes", x: 0.42, y: 0.55), line("No", x: 0.58, y: 0.55)]))

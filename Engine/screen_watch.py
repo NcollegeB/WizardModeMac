@@ -265,6 +265,8 @@ async def handle_popup(client, report, watch, emit, notify, now=None):
     if not popup:
         watch.forget()  # it went away: the same box coming back later is a new sighting
         return None
+    if re.search(r"\bteam ?up\b", (popup.get("text") or "").lower()):
+        return None  # Team Up windows belong to the Team Up code (its queue has a Cancel button)
     if re.search(r"\bquests?\b", (popup.get("text") or "").lower()):
         # Quest boxes belong to the questing loop (user rule, 2026-11-24). Whole words:
         # "friend request" contains "quest".

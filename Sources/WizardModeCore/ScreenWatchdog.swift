@@ -107,6 +107,8 @@ public enum PopupClassifier {
         // request on screen.
         let tokens = Set(words.split(separator: " ").map(String.init))
         if tokens.contains("quest") || tokens.contains("quests") { return nil }
+        // Team Up windows (the queue has a Cancel button) belong to the Team Up code.
+        if words.contains("team up") || tokens.contains("teamup") { return nil }
         // Live, 2026-11-24: "Unable to find your zone on server (connect too long?)" over the loading
         // screen, with Reconnect and Quit. Left alone, the client hung and was lost 90 s later.
         if has(["unable to find your zone", "connect too long"]), closing.contains("reconnect") || has(["reconnect"]) {

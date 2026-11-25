@@ -176,6 +176,16 @@ class Popups(unittest.TestCase):
             run(sw.handle_popup(client, report, watch, lambda k, **d: None, lambda t: None, now=t))
         self.assertEqual(client.mouse_handler.clicked, [])
 
+    def test_team_up_windows_are_left_alone(self):
+        cancel = FakeWindow("cancelButton", "Cancel")
+        box = FakeWindow("TeamUpWindow", children=[FakeWindow("txt", "Team Up: waiting for wizards 2/4"), cancel])
+        client = FakeClient(FakeWindow("root", children=[box]))
+        report = {"popup": {"id": "t", "kind": "modal", "text": "Team Up: waiting for wizards 2/4"}}
+        watch = sw.Watch()
+        for t in (0, 20, 40):
+            run(sw.handle_popup(client, report, watch, lambda k, **d: None, lambda t: None, now=t))
+        self.assertEqual(client.mouse_handler.clicked, [])
+
     def test_modal_never_gets_yes(self):
         yes, no = FakeWindow("yesButton", "Yes"), FakeWindow("noButton", "No")
         box = FakeWindow("MessageBoxModalWindow", children=[FakeWindow("txt", "Are you sure?"), yes, no])

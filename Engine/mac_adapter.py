@@ -459,6 +459,7 @@ async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
                 if not closer:
                     break
                 hop = min(closer, key=lambda v: v.distance(xyz))
+                trail("hop", to=_short(hop), length=round(current.distance(hop)), left=round(hop.distance(xyz)))
                 await _direct_teleport(self, hop, **kwargs)
                 await asyncio.sleep(_HOP_SETTLE_SECONDS)
                 if await self.in_battle() or await self.is_loading() or await self.zone_name() != zone:
