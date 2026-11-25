@@ -284,10 +284,10 @@ struct EnginePanel: View {
                                         systemImage: "eye.fill", school: .storm)
                         }
                         Toggle(isOn: $session.flags.restartFrozenGame) {
-                            Text("Restart the game if it freezes or dies").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
+                            Text("Restart the game if it freezes, dies or stays stuck").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
                         }
-                        .disabled(!session.screenWatch || !session.autoLogin).padding(.leading, 38)
-                        .help("Needs automatic login. After three minutes of a still screen and no progress, or when the game has died but left its window, the game is closed and started again.")
+                        .disabled(!session.autoLogin).padding(.leading, 38)
+                        .help("Needs automatic login. The game is closed and started again after three minutes of a still screen and no progress, when it has died but left its window, or when three restarts of questing, combat and dialogue did not get the wizard moving on his objective (twice per objective at most). Freezes and dead windows also need the screen watch.")
                         if !session.screenLine.isEmpty {
                             Label(session.screenLine, systemImage: "eye")
                                 .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.inkSoft)
