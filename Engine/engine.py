@@ -59,6 +59,7 @@ import bootstrap  # noqa: E402,F401
 import mac_adapter  # noqa: E402,F401
 import autologin  # noqa: E402
 import screen_watch  # noqa: E402
+import stuck_policy  # noqa: E402
 import auto_equip  # noqa: E402
 import deck_update  # noqa: E402
 import spell_training  # noqa: E402
@@ -991,11 +992,10 @@ async def cancel_all(tasks, patience=20.0) -> bool:
 
 # "Stuck" is decided by the watchdog and acted on by the session: every loop is started
 # afresh, not questing alone, because the wait that never ends can be in any of them.
-STALL_SECONDS = 180       # nothing at all changed for this long
-CIRCLING_SECONDS = 900    # moving, but the same objective and no fight for this long
+# The limits and the escalation (restart the loops, then the game) are in stuck_policy.py.
 STUCK_SHOWN_SECONDS = 20
-STUCK_RESTARTS_BEFORE_FAILED = 3
-stuck = {"text": None, "failed": False, "at": 0.0, "count": 0, "objective": None}
+STUCK_RESTARTS_BEFORE_FAILED = stuck_policy.RESTARTS_BEFORE_FAILED
+stuck = {"text": None, "failed": False, "at": 0.0, "count": 0, "objective": None, "game_restarts": 0}
 
 
 def notify(text):
@@ -2151,7 +2151,7 @@ async def watch_for_stall(client, now):
         return
     clock = time.time()
     if team_up["waiting"]:  # standing still at the sigil for up to five minutes is expected
-        state["progress_at"] = state["quest_progress_at"] = clock
+        state["progress_at"] = state["quest_progress_at"] = state["objective_since"] = clock
         return
     place = await client.body.position()
     round_number = None
@@ -2166,6 +2166,10 @@ async def watch_for_stall(client, now):
         if stuck["text"] and not stuck["failed"] and clock - stuck["at"] > STUCK_SHOWN_SECONDS:
             stuck["text"] = None
     objective = now.get("objective") or state.get("quest_objective")  # the tracker reads empty while a zone loads
+    if objective != state.get("quest_objective") or not flags["questing"]:
+        state["objective_since"] = clock  # fights and healing do not reset this one
+    if objective != state.get("quest_objective"):
+        stuck["game_restarts"] = 0
     if objective != state.get("quest_objective") or now.get("battle") or recovery["active"] or not flags["questing"]:
         if objective != state.get("quest_objective") or now.get("battle"):
             stuck.update(text=None, failed=False, count=0)
@@ -2173,24 +2177,42 @@ async def watch_for_stall(client, now):
         state["quest_progress_at"] = clock
     watching = flags["questing"] or (now.get("battle") and flags["combat"])
     if not watching:
-        state["progress_at"] = state["quest_progress_at"] = clock
+        state["progress_at"] = state["quest_progress_at"] = state["objective_since"] = clock
         return
     idle = clock - state.setdefault("progress_at", clock)
     circling = clock - state.setdefault("quest_progress_at", clock)
-    if idle > STALL_SECONDS:
-        reason = "nothing changed"
-    elif flags["questing"] and circling > CIRCLING_SECONDS:
-        reason = "same objective and no fight"
-    else:
+    looping = clock - state.setdefault("objective_since", clock)
+    reason = stuck_policy.stuck_reason(idle, circling, looping, flags["questing"])
+    if reason is None:
         return
+    # A fight resets "count" (above), so the fight loop keeps its own tally on the objective.
+    if reason.endswith("fights included") and objective == stuck["objective"]:
+        stuck["count"] = max(stuck["count"], stuck.get("loop_count", 0))
     stuck["count"] = stuck["count"] + 1 if objective == stuck["objective"] else 1
+    stuck["loop_count"] = stuck["count"] if reason.endswith("fights included") else stuck.get("loop_count", 0)
     failed = stuck["count"] > STUCK_RESTARTS_BEFORE_FAILED
     was_failed = stuck["failed"]
     stuck.update(objective=objective, at=clock, failed=failed,
                  text="Still stuck after several restarts. He may need a hand." if failed
                  else "Stuck, restarting questing, combat and dialogue")
-    state["progress_at"] = state["quest_progress_at"] = clock
-    state["restart_loops"] = {"reason": reason, "attempt": stuck["count"], "seconds": round(max(idle, circling))}
+    state["progress_at"] = state["quest_progress_at"] = state["objective_since"] = clock
+    action = stuck_policy.escalation(stuck["count"], flags["restartFrozenGame"] and bool(state.get("autoLogin")),
+                                     stuck["game_restarts"])
+    if action == "restart_game":
+        # Restarting questing, combat and dialogue did not help, so the game itself is closed
+        # and automatic login starts it again (the user's "Restart the game" setting).
+        stuck["game_restarts"] += 1
+        stuck.update(count=0, failed=False, loop_count=0, text="Stuck, restarting the game")
+        ended = False
+        with contextlib.suppress(Exception):
+            ended = screen_watch.terminate_client(client.window_handle)
+        emit("stuck_game_restarted", reason=reason, ok=ended, game_restarts=stuck["game_restarts"],
+             zone=now.get("zone"), objective=now.get("objective"))
+        where = (objective or "").split("<")[0].strip() or "his current objective"
+        notify(f"Your wizard stayed stuck on \u201c{where}\u201d after {STUCK_RESTARTS_BEFORE_FAILED} restarts, so the game is being restarted."
+               if ended else "Your wizard is stuck and the game could not be restarted. He may need a hand.")
+        return
+    state["restart_loops"] = {"reason": reason, "attempt": stuck["count"], "seconds": round(max(idle, circling, looping))}
     where = (objective or "").split("<")[0].strip() or "his current objective"
     if stuck["count"] == 1:
         notify(f"Your wizard stopped making progress on \u201c{where}\u201d. Restarting questing, combat and dialogue.")
