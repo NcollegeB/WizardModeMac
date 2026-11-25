@@ -1598,6 +1598,9 @@ async def report_combat_reads(client):
                         if isinstance(exc, asyncio.CancelledError):
                             raise
                         entry[key] = f"error: {type(exc).__name__}"
+                with contextlib.suppress(Exception):
+                    window = card._spell_window
+                    entry["bytes1200"] = (await window.read_bytes(await window.read_base_address() + 1200, 24)).hex()
                 hand.append(entry)
             members = []
             for member in await reader.get_members():

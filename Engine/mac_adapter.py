@@ -978,9 +978,12 @@ from wizwalker.memory.memory_objects.enums import WindowFlags as _WindowFlags
 from wizwalker.memory.memory_objects.window import Window as _DuelWindow
 from wizwalker.memory.memory_objects.spell import DynamicGraphicalSpell as _GraphicalSpell
 
-_CARD_SPELL_OFFSET = 1104
+# Where a card window keeps the pointer to its spell. 1104 up to r814545; on r815378 the
+# spell sits 8 bytes further on (a duel timeline on 2026-11-25: 1104 held 0 while 1112 held
+# "Heartbeat" whenever the card was on screen), and the greyed-out flag with it.
+_CARD_SPELL_OFFSETS = (1104, 1112)
 _CARD_GRAYED_OFFSET = 1208
-_card_shift = {"value": None}
+_card_field = {"spell": None}
 scan_reports = []  # read by the engine for its combat report
 
 
@@ -998,46 +1001,31 @@ async def _spell_name_at(window, pointer):
     return None
 
 
-async def _find_card_shift(window):
-    base = await window.read_base_address()
-    for delta in sorted(range(-256, 264, 8), key=abs):
-        with contextlib.suppress(Exception):
-            if await _spell_name_at(window, await window.read_typed(base + _CARD_SPELL_OFFSET + delta, Primitive.int64)):
-                return delta
-    return None
-
-
 async def _card_graphical_spell(self, *, check_type: bool = False):
     if check_type and await self.maybe_read_type_name() != "SpellCheckBox":
         raise ValueError("This object is not a SpellCheckBox.")
-    shift = _card_shift["value"]
-    pointer = await self.read_value_from_offset(_CARD_SPELL_OFFSET + (shift or 0), Primitive.int64)
-    if shift is None and pointer:
-        # A card whose spell reads by name settles that the field is where it was. Only
-        # when three different cards fail that, and two agree on another place, is the
-        # field taken to have moved; a single odd window must not move it.
-        if await _spell_name_at(self, pointer):
-            _card_shift["value"] = 0
-        else:
-            failed = _card_shift.setdefault("failed", set())
-            failed.add(await self.read_base_address())
-            if len(failed) >= 3:
-                found = await _find_card_shift(self)
-                votes = _card_shift.setdefault("votes", {})
-                if found is not None:
-                    votes[found] = votes.get(found, 0) + 1
-                    scan_reports.append({"card_spell_offset_candidate": _CARD_SPELL_OFFSET + found, "votes": votes[found]})
-                    if votes[found] >= 2:
-                        _card_shift["value"] = found
-                        trail("card_spell_offset_moved", offset=_CARD_SPELL_OFFSET + found)
-                        pointer = await self.read_value_from_offset(_CARD_SPELL_OFFSET + found, Primitive.int64)
-    return _GraphicalSpell(self.hook_handler, pointer) if pointer else None
+    learned = _card_field["spell"]
+    order = [learned] + [o for o in _CARD_SPELL_OFFSETS if o != learned] if learned else list(_CARD_SPELL_OFFSETS)
+    for offset in order:
+        pointer = await self.read_value_from_offset(offset, Primitive.int64)
+        if not pointer:
+            continue
+        if offset == learned:
+            return _GraphicalSpell(self.hook_handler, pointer)
+        name = await _spell_name_at(self, pointer)
+        if name:
+            _card_field["spell"] = offset
+            trail("card_spell_field", offset=offset, spell=name)
+            scan_reports.append({"card_spell_offset": offset, "spell": name})
+            return _GraphicalSpell(self.hook_handler, pointer)
+    return None
 
 
 async def _card_spell_grayed(self, *, check_type: bool = False):
     if check_type and await self.maybe_read_type_name() != "SpellCheckBox":
         raise ValueError("This object is not a SpellCheckBox.")
-    return await self.read_value_from_offset(_CARD_GRAYED_OFFSET + (_card_shift["value"] or 0), Primitive.bool)
+    moved = (_card_field["spell"] or _CARD_SPELL_OFFSETS[0]) - _CARD_SPELL_OFFSETS[0]
+    return await self.read_value_from_offset(_CARD_GRAYED_OFFSET + moved, Primitive.bool)
 
 
 async def _cards_holding_spells(self):
