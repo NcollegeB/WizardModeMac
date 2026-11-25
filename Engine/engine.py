@@ -225,33 +225,72 @@ def read_control(client):
 # starts earlier and fills nearly all the way.
 RECOVER_BELOW = 0.70
 RECOVER_UNTIL = 0.95
+# Mana too (the user, 2026-11-25: "he is out of mana rn"). He had walked into Triton Avenue with
+# 6 of 100 mana, could cast nothing and lost. Below 30% the guard holds questing as it does for
+# health, and lets go at 80%: a potion if he has one, then mana wisps, then rest in the Commons.
+MANA_RECOVER_BELOW = 0.30
+MANA_RECOVER_UNTIL = 0.80
 DORM_BUTTON = ["WorldView", "windowHUD", "compassAndTeleporterButtons", "GotoDormButton"]
 PASS_THROUGH_ZONES = {"WizardCity/WC_Ravenwood"}
 REST_ZONES = {"WizardCity/WC_Hub"}
-recovery = {"active": False, "last_hp": 0, "last_gain": 0.0, "dorm_tried": 0.0, "left_the_street": False}
+recovery = {"active": False, "last_hp": 0, "last_mp": 0, "last_gain": 0.0, "dorm_tried": 0.0, "left_the_street": False,
+            "potion_tried": False}
+
+
+async def vitals(client):
+    """(health, max health, mana, max mana)."""
+    return (await client.stats.current_hitpoints(), await client.stats.max_hitpoints(),
+            await client.stats.current_mana(), await client.stats.max_mana())
+
+
+def vitals_low(health, max_health, mana, max_mana) -> str | None:
+    """Why the guard should step in ("health", "mana"), or None."""
+    if max_health > 0 and health / max_health < RECOVER_BELOW:
+        return "health"
+    if max_mana > 0 and mana / max_mana < MANA_RECOVER_BELOW:
+        return "mana"
+    return None
+
+
+def vitals_restored(health, max_health, mana, max_mana) -> bool:
+    return (max_health <= 0 or health / max_health >= RECOVER_UNTIL) and (max_mana <= 0 or mana / max_mana >= MANA_RECOVER_UNTIL)
 
 
 async def health_guard(client) -> bool:
-    """True while questing should hold so the wizard can get health back."""
+    """True while questing should hold so the wizard can get health and mana back."""
     if not flags["healthGuard"]:
         recovery["active"] = False
         return False
-    health = await client.stats.current_hitpoints()
-    maximum = await client.stats.max_hitpoints()
+    health, maximum, mana, max_mana = await vitals(client)
     if maximum <= 0:
         return False
     now = time.time()
     if not recovery["active"]:
-        if health / maximum >= RECOVER_BELOW:
+        why = vitals_low(health, maximum, mana, max_mana)
+        if why is None:
             return False
-        recovery.update(active=True, last_hp=health, last_gain=now, left_the_street=False)
-        emit("health_recovery_start", health=health, max=maximum, zone=await client.zone_name())
-    if health / maximum >= RECOVER_UNTIL:
+        recovery.update(active=True, last_hp=health, last_mp=mana, last_gain=now, left_the_street=False, potion_tried=False)
+        emit("health_recovery_start", health=health, max=maximum, mana=mana, max_mana=max_mana, low=why,
+             zone=await client.zone_name())
+    if vitals_restored(health, maximum, mana, max_mana):
         recovery["active"] = False
-        emit("health_recovery_done", health=health, max=maximum)
+        emit("health_recovery_done", health=health, max=maximum, mana=mana, max_mana=max_mana)
         return False
     if not await is_free(client):
         return True
+    if not recovery["potion_tried"] and flags["potions"]:
+        # A potion fills both, and is the quickest way back.
+        recovery["potion_tried"] = True
+        with contextlib.suppress(Exception):
+            if await client.stats.potion_charge() >= 1:
+                await deimos_utils.use_potion(client)
+                await asyncio.sleep(2)
+                health, maximum, mana, max_mana = await vitals(client)
+                emit("potion_drunk", health=health, mana=mana, potions_left=await client.stats.potion_charge())
+                return True
+    if mana > recovery["last_mp"]:
+        recovery.update(last_mp=mana, last_gain=now)  # mana coming back counts as progress too
+    recovery["last_mp"] = max(recovery["last_mp"], mana)
     zone = await client.zone_name()
     if zone in PASS_THROUGH_ZONES:
         # No mobs here and health comes back slowly; the way on leads through the
@@ -264,8 +303,8 @@ async def health_guard(client) -> bool:
         # once, and if that is not enough leave for the dorm straight away.
         recovery["left_the_street"] = True
         sprinter = SprintyClient(client)
-        wisps = await sprinter.find_safe_entities_from(await sprinter.get_health_wisps())
-        emit("health_wisps", count=len(wisps), health=health)
+        wisps = await safe_wisps(sprinter, health, maximum, mana, max_mana)
+        emit("health_wisps", count=len(wisps), health=health, mana=mana)
         for wisp in wisps[:8]:
             if not await is_free(client):
                 return True
@@ -273,10 +312,10 @@ async def health_guard(client) -> bool:
             await asyncio.sleep(0.4)
         if wisps:
             await asyncio.sleep(1)
-        health = await client.stats.current_hitpoints()
-        if health / maximum < RECOVER_UNTIL and await is_free(client):
+        health, maximum, mana, max_mana = await vitals(client)
+        if not vitals_restored(health, maximum, mana, max_mana) and await is_free(client):
             await go_to_dorm(client, health)
-        recovery.update(last_hp=health, last_gain=time.time())
+        recovery.update(last_hp=health, last_mp=mana, last_gain=time.time())
         return True
     if health > recovery["last_hp"]:
         recovery.update(last_hp=health, last_gain=now)  # regenerating here, or a wisp landed
@@ -285,9 +324,9 @@ async def health_guard(client) -> bool:
     if now - recovery["last_gain"] < 6:
         return True
     sprinter = SprintyClient(client)
-    wisps = await sprinter.find_safe_entities_from(await sprinter.get_health_wisps())
+    wisps = await safe_wisps(sprinter, health, maximum, mana, max_mana)
     if wisps:
-        emit("health_wisps", count=len(wisps), health=health)
+        emit("health_wisps", count=len(wisps), health=health, mana=mana)
         for wisp in wisps[:8]:
             if not await is_free(client):
                 break
@@ -295,11 +334,81 @@ async def health_guard(client) -> bool:
             await asyncio.sleep(0.4)
         recovery["last_gain"] = now - 3  # give the wisps a moment before trying anything else
         return True
+    if health / maximum >= RECOVER_UNTIL and max_mana > 0 and mana / max_mana < MANA_RECOVER_UNTIL:
+        # Health is back but mana is not, and mana does not come back by resting (2026-11-25:
+        # 0 of 100 for minutes in the Commons while health refilled). With no potion and no gold
+        # for one, mana wisps are the way: go where they are.
+        if now - recovery["last_gain"] > 20 and now - recovery.get("mana_run_at", 0) > MANA_RUN_RETRY_SECONDS:
+            recovery["mana_run_at"] = now
+            if not await mana_run(client):
+                notify("Your wizard is out of mana and found no mana wisps to take. He is resting and will look again.")
+            recovery["last_gain"] = time.time()
+        return True
     if now - recovery["last_gain"] > 20 and now - recovery["dorm_tried"] > 180:
         # Nothing heals here. The dorm is a Wizard City zone where health comes back.
         await go_to_dorm(client, health)
         recovery["last_gain"] = time.time()
     return True
+
+
+# Streets next to the Commons with mana wisps lying about, nearest first.
+MANA_STREETS = ("unicorn way", "firecat alley", "triton avenue")
+MANA_RUN_RETRY_SECONDS = 180
+MANA_STREET_SECONDS = 180
+
+
+async def mana_run(client) -> bool:
+    """Go to a street with mana wisps and take the safe ones (2,000 units from any mob)
+    until mana is back to MANA_RECOVER_UNTIL. True when it is."""
+    from wizwalker.extensions.wizsprinter.wiz_navigator import toZoneDisplayName
+    health, maximum, mana, max_mana = await vitals(client)
+    emit("mana_run", mana=mana, max_mana=max_mana, zone=await client.zone_name())
+    sprinter = SprintyClient(client)
+    for street in MANA_STREETS:
+        if state["stop"] is not None or not flags["questing"]:
+            return False
+        previous_teleport = client.__dict__.get("teleport")
+        client.teleport = walking_teleport(client)
+        try:
+            await asyncio.wait_for(toZoneDisplayName([client], "WC " + street), 300)
+        except Exception as exc:  # noqa: BLE001
+            emit("mana_run_travel_failed", street=street, error=type(exc).__name__)
+        finally:
+            if previous_teleport is None:
+                client.__dict__.pop("teleport", None)
+            else:
+                client.teleport = previous_teleport
+        deadline = time.time() + MANA_STREET_SECONDS
+        taken = 0
+        while time.time() < deadline and state["stop"] is None:
+            health, maximum, mana, max_mana = await vitals(client)
+            if max_mana <= 0 or mana / max_mana >= MANA_RECOVER_UNTIL:
+                emit("mana_run_done", mana=mana, max_mana=max_mana, wisps=taken, zone=await client.zone_name())
+                return True
+            if not await is_free(client):
+                await asyncio.sleep(1)  # a duel on the way: the combat loop has it
+                continue
+            here = await client.body.position()
+            wisps = await sprinter.find_safe_entities_from(await sprinter.get_mana_wisps())
+            if not wisps:
+                await asyncio.sleep(10)  # wisps come back after a while
+                continue
+            spots = sorted([await wisp.location() for wisp in wisps], key=lambda w: w.distance(here))
+            await client.teleport(spots[0])
+            taken += 1
+            await asyncio.sleep(1.5)
+        emit("mana_run_street_done", street=street, mana=mana, wisps=taken)
+    return False
+
+
+async def safe_wisps(sprinter, health, maximum, mana, max_mana):
+    """The wisps worth taking, away from mobs: health wisps while health is short, mana wisps while mana is."""
+    found = []
+    if maximum > 0 and health / maximum < RECOVER_UNTIL:
+        found += await sprinter.get_health_wisps()
+    if max_mana > 0 and mana / max_mana < MANA_RECOVER_UNTIL:
+        found += await sprinter.get_mana_wisps()
+    return await sprinter.find_safe_entities_from(found) if found else []
 
 
 async def go_to_dorm(client, health):
@@ -1630,6 +1739,11 @@ async def team_up_test(client, place):
     flags["teamUpAfterLoss"] = True
     started = time.time()
     await asyncio.sleep(8)  # time for a travel mode written to control.json just after the start
+    # Not into mob streets with nothing to cast (2026-11-25: 6 mana, lost in Triton Avenue).
+    if flags["healthGuard"]:
+        waited = time.time()
+        while time.time() - waited < 900 and state["stop"] is None and await health_guard(client):
+            await asyncio.sleep(2)
     emit("team_up_test", place=place, zone=await client.zone_name(), travel=travel.mode())
     from wizwalker.extensions.wizsprinter.wiz_navigator import toZoneDisplayName
     # The way questing's transit goes: on foot in walk mode, else short of each door and walking in.
@@ -2339,6 +2453,23 @@ async def read_objective(client):
     return None
 
 
+async def press_play_if_at_character_screen(client):
+    """Back at the character screen while attached: press Play, as the login does.
+
+    2026-11-25 23:29Z: after "Unable to find your zone on server" the Reconnect button led to
+    the character screen, and he sat there with every loop waiting for a world that did not
+    come; the user found him there."""
+    if not await is_visible_by_path(client, play_button_path):
+        state.pop("at_character_screen", None)
+        return
+    first = state.setdefault("at_character_screen", time.time())
+    if time.time() - first < 8 or time.time() - state.get("play_pressed_again", 0) < 30:
+        return
+    state["play_pressed_again"] = time.time()
+    emit("pressing_play", again=True, waited=round(time.time() - first))
+    await click_window_by_path(client, play_button_path, True)
+
+
 async def watchdog(client):
     last = {}
     first_objective = None
@@ -2348,6 +2479,8 @@ async def watchdog(client):
             request_stop("stop file")
             break
         read_control(client)
+        with contextlib.suppress(Exception):
+            await press_play_if_at_character_screen(client)
         with contextlib.suppress(Exception):
             await world_state.sample(client)  # scenes, popups, dialogue: for the waits before teleports and side tasks
         released = mac_adapter.release_stuck_modifiers(client.is_foreground)

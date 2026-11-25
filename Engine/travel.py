@@ -22,7 +22,7 @@ import contextlib
 import heapq
 
 MODES = ("jump", "hops", "walk")
-DEFAULT = "hops"
+DEFAULT = "walk"  # the only mode with no client lost so far (trial and live, 2026-11-25)
 HOP_UNITS = 1500.0
 FARTHEST_JUMP = 10000.0
 WALK_FROM = 300.0      # nearer than this a move is always a teleport

@@ -54,10 +54,11 @@ class Modes(unittest.TestCase):
         travel.current["mode"] = travel.DEFAULT
 
     def test_switching(self):
-        self.assertTrue(travel.set_mode("walk"))
-        self.assertFalse(travel.set_mode("walk"), "already walking")
+        self.assertEqual(travel.mode(), "walk", "walking is the default")
+        self.assertTrue(travel.set_mode("hops"))
+        self.assertFalse(travel.set_mode("hops"), "already hopping")
         self.assertFalse(travel.set_mode("fly"))
-        self.assertEqual(travel.mode(), "walk")
+        self.assertEqual(travel.mode(), "hops")
 
     def test_hop_limit(self):
         travel.set_mode("jump")
