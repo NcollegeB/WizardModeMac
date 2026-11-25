@@ -15,7 +15,7 @@ main() {
             log_in
             echo "$(date -u +%H:%M:%S) start mode=$mode" >> "$RESULTS"
             out="$("$ROOT/Tools/DeimosRuntime/run-engine.sh" Engine/probe_teleports.py "$MINUTES" 2.5 3000 "$mode" 2>&1 \
-                | grep -E "^RESULT|pulled back|attached")"
+                | tee -a "$RESULTS.full" | grep -E "^RESULT|pulled back|attached|Error|error")"
             echo "$out" | sed "s/^/$(date -u +%H:%M:%S) /" >> "$RESULTS"
             # A lost or frozen game is closed, so the next run starts from a fresh login.
             echo "$out" | grep -q -E "outcome=(client_died|no_client)" && { pkill -f WizardGraphicalClient.exe; sleep 5; }
