@@ -1,3 +1,4 @@
+import CoreGraphics
 import Security
 import SwiftUI
 import WizardModeCore
@@ -10,6 +11,20 @@ final class EngineSession: ObservableObject {
     @Published private(set) var running = false
     @Published private(set) var message = ""
     @Published var autoLogin: Bool { didSet { UserDefaults.standard.set(autoLogin, forKey: Self.autoLoginKey) } }
+    /// The screen watchdog runs in this app while the engine runs. On unless turned off.
+    @Published var screenWatch: Bool {
+        didSet {
+            UserDefaults.standard.set(screenWatch, forKey: Self.screenWatchKey)
+            if screenWatch, !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
+            if !screenWatch { watchdog?.clear(); screenLine = "" }
+        }
+    }
+    @Published private(set) var screenLine = ""
+    private static let screenWatchKey = "screenWatch"
+    private let watchdog: ScreenWatchdog?
+    private var lastCrashBox: String?
+    private var lastGhost: UInt32?
+    private var ghostWatchUntil = Date.distantPast
     @Published private(set) var savedUsername: String?
     @Published var usernameField = ""
     @Published var passwordField = ""
@@ -27,10 +42,12 @@ final class EngineSession: ObservableObject {
            let saved = try? JSONDecoder().decode(EngineFlags.self, from: data) { flags = saved }
         else { flags = EngineFlags() }
         autoLogin = UserDefaults.standard.bool(forKey: Self.autoLoginKey)
+        screenWatch = UserDefaults.standard.object(forKey: Self.screenWatchKey) as? Bool ?? true
         let saved = LoginKeychain().savedUsername()
         savedUsername = saved
         usernameField = saved ?? ""
         engine = EngineLayout.locate().map { DeimosEngine(layout: $0) }
+        watchdog = engine.map { ScreenWatchdog(runDirectory: $0.runDirectory) }
         if engine == nil { message = EngineError.notInstalled.localizedDescription }
     }
 
@@ -86,6 +103,44 @@ final class EngineSession: ObservableObject {
         }
     }
 
+    /// Every three seconds while the engine runs: look at the game window and write what is
+    /// on it for the engine. It only looks; the engine does any clicking.
+    func watchScreen() async {
+        while !Task.isCancelled {
+            // After the engine stops because the game closed, keep looking for a while: a client
+            // that dies can leave its Mac window on screen with nothing behind it.
+            let afterClose = Date() < ghostWatchUntil
+            if (running || afterClose), screenWatch, let watchdog {
+                let hasClient = running && status?.phase != "waiting for the game"
+                let report = await watchdog.tick(engineHasClient: hasClient)
+                screenLine = report.summary
+                if let box = report.crashDialog, box != lastCrashBox {
+                    Self.notify("Wizard101 crashed and shows a \u{201C}\(box)\u{201D} box. The engine will close it" + (autoLogin ? " and start the game again." : "."))
+                }
+                lastCrashBox = report.crashDialog
+                if let ghost = report.ghost, ghost.windowID != lastGhost {
+                    lastGhost = ghost.windowID
+                    await handleGhost(ghost)
+                }
+            } else if !screenLine.isEmpty {
+                watchdog?.clear(); screenLine = ""; lastCrashBox = nil; lastGhost = nil
+            }
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+        }
+    }
+
+    /// The game process behind this window is gone; only its Mac window is left.
+    private func handleGhost(_ ghost: GhostWindow) async {
+        guard flags.restartFrozenGame, autoLogin else {
+            Self.notify("Wizard101 has died but left its window on screen. Quit that window (Force Quit if needed)" +
+                        (running ? "; the engine is waiting for a fresh game." : "."))
+            return
+        }
+        let closed = await ScreenWatchdog.close(ghost)
+        Self.notify(closed ? "Closed a dead Wizard101 window. Automatic login starts the game again."
+                           : "Wizard101 has died but left a window this app could not close. Force Quit it.")
+    }
+
     private func refresh() {
         guard let engine else { return }
         let latest = engine.status()
@@ -105,6 +160,7 @@ final class EngineSession: ObservableObject {
             running = false; stopping = false
             message = latest?.stopReason.map { "Stopped: \($0)" } ?? "Stopped"
             if !asked { Self.notify(latest?.stopReason.map { "The engine stopped: \($0)" } ?? "The engine stopped unexpectedly.") }
+            if latest?.stopReason?.contains("closed") == true { ghostWatchUntil = Date().addingTimeInterval(180) }
         }
         if alive, let notice = latest?.notice, notice.id != lastNoticeID {
             // A notice from before this window opened is old news.
@@ -215,6 +271,22 @@ struct EnginePanel: View {
                                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                         }
                     }
+                    Card(title: "Screen watch", systemImage: nil) {
+                        Toggle(isOn: $session.screenWatch) {
+                            OptionLabel(title: "Watch the screen", detail: "Closes pop-ups and spots a frozen game",
+                                        systemImage: "eye.fill", school: .storm)
+                        }
+                        Toggle(isOn: $session.flags.restartFrozenGame) {
+                            Text("Restart the game if it freezes or dies").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
+                        }
+                        .disabled(!session.screenWatch || !session.autoLogin).padding(.leading, 38)
+                        .help("Needs automatic login. After three minutes of a still screen and no progress, or when the game has died but left its window, the game is closed and started again.")
+                        if !session.screenLine.isEmpty {
+                            Label(session.screenLine, systemImage: "eye")
+                                .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.inkSoft)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                     Card(title: "Gear", systemImage: nil) {
                         Toggle(isOn: $session.flags.autoEquip) {
                             OptionLabel(title: "Wear the best gear", detail: "Damage first, from what is in the backpack",
@@ -253,6 +325,7 @@ struct EnginePanel: View {
         .frame(minWidth: 920, minHeight: 640)
         .task { await session.poll() }
         .task { await activity.run() }
+        .task { await session.watchScreen() }
     }
 
     private var header: some View {

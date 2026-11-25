@@ -10,6 +10,9 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     public var potions: Bool
     /// Not in Deimos: below 70% health, stop questing, collect wisps and rest until back at 95%.
     public var healthGuard: Bool
+    /// Not in Deimos: with automatic login, close and restart a game whose screen has stood still
+    /// for three minutes while the engine also saw no progress. Off unless turned on.
+    public var restartFrozenGame: Bool
     /// Not in Deimos, off by default: after a lost duel, enter the next sigil on that objective through Team Up.
     public var teamUpAfterLoss: Bool
     /// Not in Deimos: learn the school's free spells from its trainer in Ravenwood when the level allows.
@@ -28,11 +31,13 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     public static let combatModes = ["auto", "fast", "safe", "boss"]
 
     public init(questing: Bool = true, combat: Bool = true, dialogue: Bool = true, sideQuests: Bool = true,
-                potions: Bool = true, healthGuard: Bool = true, teamUpAfterLoss: Bool = false,
+                potions: Bool = true, healthGuard: Bool = true, restartFrozenGame: Bool = false,
+                teamUpAfterLoss: Bool = false,
                 spellTraining: Bool = false, spellTrainingDryRun: Bool = true,
                 autoEquip: Bool = false, autoEquipDryRun: Bool = true, smartCombat: Bool = true, combatMode: String = "auto") {
         self.questing = questing; self.combat = combat; self.dialogue = dialogue; self.sideQuests = sideQuests
-        self.potions = potions; self.healthGuard = healthGuard; self.teamUpAfterLoss = teamUpAfterLoss
+        self.potions = potions; self.healthGuard = healthGuard; self.restartFrozenGame = restartFrozenGame
+        self.teamUpAfterLoss = teamUpAfterLoss
         self.spellTraining = spellTraining; self.spellTrainingDryRun = spellTrainingDryRun
         self.autoEquip = autoEquip; self.autoEquipDryRun = autoEquipDryRun
         self.smartCombat = smartCombat
@@ -47,6 +52,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
         sideQuests = try values.decodeIfPresent(Bool.self, forKey: .sideQuests) ?? true
         potions = try values.decodeIfPresent(Bool.self, forKey: .potions) ?? true
         healthGuard = try values.decodeIfPresent(Bool.self, forKey: .healthGuard) ?? true
+        restartFrozenGame = try values.decodeIfPresent(Bool.self, forKey: .restartFrozenGame) ?? false
         teamUpAfterLoss = try values.decodeIfPresent(Bool.self, forKey: .teamUpAfterLoss) ?? false
         spellTraining = try values.decodeIfPresent(Bool.self, forKey: .spellTraining) ?? false
         spellTrainingDryRun = try values.decodeIfPresent(Bool.self, forKey: .spellTrainingDryRun) ?? true
@@ -61,7 +67,8 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     public var launchArguments: [String] {
         (questing ? ["--questing"] : []) + (combat ? ["--combat"] : []) + (dialogue ? ["--dialogue"] : [])
             + (sideQuests ? [] : ["--no-side-quests"]) + (potions ? [] : ["--no-potions"])
-            + (healthGuard ? [] : ["--no-health-guard"]) + (teamUpAfterLoss ? ["--team-up-after-loss"] : [])
+            + (healthGuard ? [] : ["--no-health-guard"]) + (restartFrozenGame ? ["--restart-frozen-game"] : [])
+            + (teamUpAfterLoss ? ["--team-up-after-loss"] : [])
             + (spellTraining ? ["--spell-training"] : []) + (spellTrainingDryRun ? [] : ["--spell-training-live"])
             + (autoEquip ? ["--auto-equip"] : []) + (autoEquipDryRun ? [] : ["--auto-equip-live"])
             + (smartCombat ? [] : ["--no-smart-combat"]) + (combatMode == "auto" ? [] : ["--combat-mode", combatMode])
@@ -93,6 +100,7 @@ public struct EngineStatus: Codable, Equatable, Sendable {
     public var sideQuests: Bool?
     public var potions: Bool?
     public var healthGuard: Bool?
+    public var restartFrozenGame: Bool?
     public var teamUpAfterLoss: Bool?
     /// Set while the wizard is waiting in a Team Up queue.
     public var teamUp: String?
@@ -118,7 +126,8 @@ public struct EngineStatus: Codable, Equatable, Sendable {
     public func flags(over base: EngineFlags) -> EngineFlags {
         EngineFlags(questing: questing ?? base.questing, combat: combat ?? base.combat, dialogue: dialogue ?? base.dialogue,
                     sideQuests: sideQuests ?? base.sideQuests, potions: potions ?? base.potions,
-                    healthGuard: healthGuard ?? base.healthGuard, teamUpAfterLoss: teamUpAfterLoss ?? base.teamUpAfterLoss,
+                    healthGuard: healthGuard ?? base.healthGuard, restartFrozenGame: restartFrozenGame ?? base.restartFrozenGame,
+                    teamUpAfterLoss: teamUpAfterLoss ?? base.teamUpAfterLoss,
                     spellTraining: spellTraining ?? base.spellTraining,
                     spellTrainingDryRun: spellTrainingDryRun ?? base.spellTrainingDryRun,
                     autoEquip: autoEquip ?? base.autoEquip, autoEquipDryRun: autoEquipDryRun ?? base.autoEquipDryRun,
@@ -270,12 +279,15 @@ public final class DeimosEngine: @unchecked Sendable {
     public var stopFile: URL { runDirectory.appendingPathComponent("stop") }
     public var eventsFile: URL { runDirectory.appendingPathComponent("events.jsonl") }
     public var logFile: URL { runDirectory.appendingPathComponent("engine.log") }
+    /// Written by `ScreenWatchdog`, read by the engine.
+    public var screenReportFile: URL { runDirectory.appendingPathComponent("watchdog.json") }
 
     /// `withLogin` only says that a login will arrive on stdin. The login itself is never an argument.
     public func arguments(flags: EngineFlags, withLogin: Bool = false) -> [String] {
         [layout.runner.path, layout.script.path,
          "--events", eventsFile.path, "--stop", stopFile.path,
          "--control", controlFile.path, "--status", statusFile.path,
+         "--screen-report", screenReportFile.path,
          "--max-minutes", "0"] + flags.launchArguments + (withLogin ? ["--credentials-stdin"] : [])
     }
 

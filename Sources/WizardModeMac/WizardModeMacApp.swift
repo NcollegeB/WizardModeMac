@@ -34,6 +34,29 @@ struct WizardModeMain {
             } catch { print("Observation unavailable: \(error.localizedDescription)") }
             return
         }
+        if let index = CommandLine.arguments.firstIndex(of: "--watch-screen") {
+            // Read-only: looks at the game window and prints what the watchdog would report.
+            // `--watch-screen <folder> [minutes] [--every-seconds N]`. Sends no input and attaches nothing.
+            // With --every-seconds it also keeps a plain picture that often in <folder>/watchdog/periodic.
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            let rest = CommandLine.arguments.dropFirst(index + 1)
+            let folder = URL(fileURLWithPath: rest.first ?? NSTemporaryDirectory() + "wizardmode-watch", isDirectory: true)
+            let minutes = rest.dropFirst().first.flatMap(Double.init) ?? 10
+            let watchdog = ScreenWatchdog(runDirectory: folder)
+            if let flag = CommandLine.arguments.firstIndex(of: "--every-seconds"), flag + 1 < CommandLine.arguments.count {
+                watchdog.periodicEvery = Double(CommandLine.arguments[flag + 1])
+            }
+            let end = Date().addingTimeInterval(minutes * 60)
+            let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+            while Date() < end {
+                let report = await watchdog.tick()
+                let line = (try? encoder.encode(report)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                print(ISO8601DateFormatter().string(from: Date()), report.summary, line)
+                fflush(stdout)
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+            }
+            return
+        }
         if let command = CommandLine.arguments.first(where: { $0.hasPrefix("--engine-") }) {
             NSApplication.shared.setActivationPolicy(.prohibited)
             exit(await EngineCommand.run(command, arguments: CommandLine.arguments))
@@ -49,7 +72,7 @@ struct WizardModeMain {
 }
 
 /// The same engine control as the window, for a terminal:
-/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off teamUpAfterLoss=on spellTraining=on spellTrainingDryRun=off autoEquip=on autoEquipDryRun=off smartCombat=off combatMode=auto|fast|safe|boss autoLogin=on]`,
+/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off restartFrozenGame=on teamUpAfterLoss=on spellTraining=on spellTrainingDryRun=off autoEquip=on autoEquipDryRun=off smartCombat=off combatMode=auto|fast|safe|boss autoLogin=on]`,
 /// `--engine-set <name>=on|off ...`,
 /// `--engine-status`, `--engine-stop`.
 enum EngineCommand {
@@ -69,6 +92,7 @@ enum EngineCommand {
             case "sideQuests": flags.sideQuests = value
             case "potions": flags.potions = value
             case "healthGuard": flags.healthGuard = value
+            case "restartFrozenGame": flags.restartFrozenGame = value
             case "teamUpAfterLoss": flags.teamUpAfterLoss = value
             case "spellTraining": flags.spellTraining = value
             case "spellTrainingDryRun": flags.spellTrainingDryRun = value
