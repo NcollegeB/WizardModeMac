@@ -91,6 +91,8 @@ parser.add_argument("--dialogue", action="store_true")
 parser.add_argument("--no-side-quests", action="store_true")
 parser.add_argument("--no-potions", action="store_true")
 parser.add_argument("--no-health-guard", action="store_true")
+parser.add_argument("--no-smart-combat", action="store_true")
+parser.add_argument("--combat-mode", default="auto", choices=["auto", "fast", "safe", "boss"])
 parser.add_argument("--team-up-after-loss", action="store_true")
 parser.add_argument("--team-up-lost-to", metavar="OBJECTIVE",
                     help="count a loss on this objective that happened before the engine attached")
@@ -115,6 +117,7 @@ mac_adapter.set_trail_file(os.path.join(os.path.dirname(os.path.abspath(args.eve
 state = {"stop": None, "phase": "starting"}
 flags = {"questing": args.questing, "combat": args.combat, "dialogue": args.dialogue, "sideQuests": not args.no_side_quests,
          "potions": not args.no_potions, "healthGuard": not args.no_health_guard,
+         "smartCombat": not args.no_smart_combat,
          "teamUpAfterLoss": args.team_up_after_loss}
 # Spell training at the school's trainer (spell_training.py). Off unless asked for, and a dry
 # run that buys nothing unless --spell-training-live is given or the control file says so.
@@ -122,6 +125,7 @@ flags.update(spellTraining=args.spell_training, spellTrainingDryRun=not args.spe
 # Auto equip (auto_equip.py). Off unless asked for, and a dry run that only reports unless
 # --auto-equip-live is given or the control file says so.
 flags.update(autoEquip=args.auto_equip, autoEquipDryRun=not args.auto_equip_live)
+settings = {"combatMode": args.combat_mode}   # non-toggle choices from the front end
 
 
 def emit(kind, **data):
@@ -140,6 +144,7 @@ def write_status(**fields):
             "stuck": stuck["text"], "notice": state.get("notice"),
             "teamUp": team_up["status"]}
     body.update(flags)
+    body.update(settings)
     body.update(spell_training.status())
     body.update(auto_equip.status())
     body.update(fields)
@@ -167,6 +172,10 @@ def read_control(client):
     except (OSError, ValueError):
         state["control_stamp"] = None  # half-written; read it again next time
         return
+    mode = wanted.get("combatMode")
+    if isinstance(mode, str) and mode in ("auto", "fast", "safe", "boss") and mode != settings["combatMode"]:
+        settings["combatMode"] = mode
+        emit("combat_mode", mode=mode)
     changed = {k: bool(wanted[k]) for k in flags if k in wanted and bool(wanted[k]) != flags[k]}
     if changed:
         flags.update(changed)
@@ -1575,6 +1584,20 @@ async def in_combat_loop(client):
         await asyncio.sleep(0.1)
 
 
+def make_battle(client):
+    """Stock Deimos combat, or the damage-aware layer on top of it (smart_combat.py)."""
+    if flags.get("smartCombat"):
+        try:
+            import smart_combat
+            config = smart_combat.smart_config(client.combat_config, default_config)
+            return smart_combat.SmartCombat(client, StrCombatConfigProvider(config), True,
+                                            on_decision=lambda event, **data: emit(event, **data),
+                                            mode=settings["combatMode"])
+        except Exception as exc:
+            emit("smart_combat_unavailable", error=repr(exc))
+    return SprintyCombat(client, StrCombatConfigProvider(client.combat_config), True)
+
+
 async def report_combat_reads(client):
     """Once per duel, at the first planning phase: what the engine can read of the hand and the
     members. A new client build can move what these reads depend on (2026-11-25: every card
@@ -1723,7 +1746,7 @@ async def combat_loop(client):
             logger.debug(f"Client {client.title} in combat, handling combat.")
             before = {"zone": await client.zone_name(), "objective": state.get("quest_objective")}
             emit("combat_start", health=await client.stats.current_hitpoints(), position=str(await client.body.position()))
-            battle = SprintyCombat(client, StrCombatConfigProvider(client.combat_config), True)
+            battle = make_battle(client)
             report = asyncio.create_task(report_combat_reads(client))
             try:
                 await battle.wait_for_combat()

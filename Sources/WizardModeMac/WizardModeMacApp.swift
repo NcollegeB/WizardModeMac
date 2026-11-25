@@ -49,7 +49,7 @@ struct WizardModeMain {
 }
 
 /// The same engine control as the window, for a terminal:
-/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off teamUpAfterLoss=on spellTraining=on spellTrainingDryRun=off autoEquip=on autoEquipDryRun=off autoLogin=on]`,
+/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off teamUpAfterLoss=on spellTraining=on spellTrainingDryRun=off autoEquip=on autoEquipDryRun=off smartCombat=off combatMode=auto|fast|safe|boss autoLogin=on]`,
 /// `--engine-set <name>=on|off ...`,
 /// `--engine-status`, `--engine-stop`.
 enum EngineCommand {
@@ -57,6 +57,9 @@ enum EngineCommand {
         var flags = base
         for argument in arguments {
             let parts = argument.split(separator: "=").map(String.init)
+            if parts.count == 2, parts[0] == "combatMode", EngineFlags.combatModes.contains(parts[1]) {
+                flags.combatMode = parts[1]; continue
+            }
             guard parts.count == 2, ["on", "off"].contains(parts[1]) else { continue }
             let value = parts[1] == "on"
             switch parts[0] {
@@ -71,6 +74,7 @@ enum EngineCommand {
             case "spellTrainingDryRun": flags.spellTrainingDryRun = value
             case "autoEquip": flags.autoEquip = value
             case "autoEquipDryRun": flags.autoEquipDryRun = value
+            case "smartCombat": flags.smartCombat = value
             default: break
             }
         }
