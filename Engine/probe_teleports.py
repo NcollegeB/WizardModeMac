@@ -104,6 +104,8 @@ async def main():
             outcome = "client_died"
         elif counters["duel"]:
             outcome = "pulled_into_duel"
+        elif counters.get("left_zone"):
+            outcome = "left_zone"
     finally:
         jumps, refused, snapped = counters["jumps"], counters["refused"], counters["snapped"]
         seconds = round(time.time() - started) if started else 0
@@ -131,6 +133,9 @@ async def jump_loop(c, vertices, started):
             return
         if await c.in_battle():
             counters["duel"] = True
+            return
+        if await c.zone_name() != counters.setdefault("zone", await c.zone_name()):
+            counters["left_zone"] = True  # a jump landed on a door; the rest would aim at the wrong map
             return
         here = await c.body.position()
         choices = [v for v in vertices if far <= here.distance(v) <= 9000] or vertices
