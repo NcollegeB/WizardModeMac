@@ -396,6 +396,10 @@ async def _wait_until_settled(client):
         if not await client.is_loading():
             break
         await asyncio.sleep(0.25)
+    else:
+        # Still loading after 30 s. Moving him now, by any method, is how a zone change got
+        # stuck on its loading screen for good (2026-11-25, Ravenwood's door).
+        return False
     zone = await client.zone_name()
     if zone != _settle["zone"]:
         _settle.update(zone=zone, since=time.time())
@@ -407,6 +411,7 @@ async def _wait_until_settled(client):
     if wait > 0:
         await asyncio.sleep(wait)
     _settle["last"] = time.time()
+    return not await client.is_loading()
 
 
 # A jump the server pulled back, or one that could not be made, must not simply be asked
@@ -441,8 +446,12 @@ async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
             return
         if count and time.time() - when >= SNAP_BACK_BLOCK_SECONDS:
             _refused_targets.pop(_target_key(xyz), None)
+    settled = True
     with contextlib.suppress(Exception):
-        await _wait_until_settled(self)
+        settled = await _wait_until_settled(self)
+    if not settled:
+        trail("teleport_skipped", reason="still loading")
+        return
     with contextlib.suppress(Exception):
         if await self.in_battle():
             trail("teleport_skipped", reason="in a duel")
