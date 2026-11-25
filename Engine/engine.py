@@ -1564,6 +1564,12 @@ async def approach_sigil_for_team_up(client, original_teleport, original_send_ke
 
 
 ENTRANCE_WORDS = ("sigil", "door", "portal", "entrance", "dungeon", "tower", "gate")
+# Team Up entrances the navigator's map does not reach, from earlier runs' quest markers.
+# Lord Nightshade (2026-11-25): Triton Avenue's door to the Haunted Cave, then the sigil.
+TEAM_UP_ENTRANCES = {
+    "haunted cave": {"via": "triton avenue", "door": (-37005, 3289, 59),
+                     "zone": "WizardCity/WC_Streets/WC_HauntedCave", "sigil": (9156, 11552, -134)},
+}
 
 
 async def entrances_in_zone(client):
@@ -1612,10 +1618,26 @@ async def team_up_test(client, place):
     emit("team_up_test", place=place, zone=await client.zone_name(), travel=travel.mode())
     from wizwalker.extensions.wizsprinter.wiz_navigator import toZoneDisplayName
     # The way questing's transit goes: on foot in walk mode, else short of each door and walking in.
+    entrance = TEAM_UP_ENTRANCES.get(place.lower())
     previous_teleport = client.__dict__.get("teleport")
     client.teleport = walking_teleport(client)
     try:
-        result = await asyncio.wait_for(toZoneDisplayName([client], "WC " + place.lower()), 600)
+        if not entrance or await client.zone_name() != entrance["zone"]:
+            result = await asyncio.wait_for(toZoneDisplayName([client], "WC " + (entrance or {}).get("via", place).lower()), 600)
+            if entrance:
+                # The last door by hand: walked or jumped up to the way the travel mode says.
+                for _ in range(3):
+                    if await client.zone_name() == entrance["zone"]:
+                        break
+                    while await client.in_battle():
+                        await asyncio.sleep(1)
+                    await client.teleport(XYZ(*entrance["door"]))
+                    for _ in range(60):
+                        if await client.zone_name() == entrance["zone"] and not await client.is_loading():
+                            break
+                        await asyncio.sleep(0.5)
+        else:
+            result = "already there"
     except Exception as exc:  # noqa: BLE001
         result = type(exc).__name__
     finally:
@@ -1625,6 +1647,8 @@ async def team_up_test(client, place):
             client.teleport = previous_teleport
     zone = await client.zone_name()
     sigils = await sigils_near(client, await client.body.position(), radius=1e6)
+    if entrance and zone == entrance["zone"]:
+        sigils = [(place, XYZ(*entrance["sigil"]))] + sigils
     if not sigils:
         # Some entrances are doors rather than "sigil" objects (Bastilla's in Firecat Alley,
         # 2026-11-23): try what is named like an entrance, nearest first.
