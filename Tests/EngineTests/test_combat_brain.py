@@ -406,5 +406,58 @@ class HoldTrapsAnySchool(unittest.TestCase):
         self.assertEqual(said(p), ("attack", "Fire Cat", "Golem"))
 
 
+class HoldTrapsHighPipSpells(unittest.TestCase):
+    """User: 'this should also work with a 6 pip spell and etc'."""
+
+    def big(self, pips, dmg):
+        return b.Card("x", f"{pips}-pip spell", "damage", dmg, dmg, "Death", pips=pips, accuracy=.85, ready=False)
+
+    def trapped_boss(self, hp=1500):
+        return foe("Boss", hp, hp, boss=True, mods=[DEATH_TRAP, b.Modifier(102, "modify_incoming_damage", 40, "Death")])
+
+    def test_waits_for_a_six_pip_spell_when_healthy(self):
+        h = me(2, hp=2000, max_hp=2000)
+        h.incoming = 150
+        p = plan(h, [self.trapped_boss()], [sprite(), self.big(6, 700)])
+        self.assertNotEqual(said(p)[:2], ("attack", "Dark Sprite"))
+
+    def test_seven_pip_spell_works_too(self):
+        h = me(3, hp=3000, max_hp=3000)
+        h.incoming = 200
+        p = plan(h, [self.trapped_boss(2000)], [sprite(), self.big(7, 1100)])
+        self.assertNotEqual(said(p)[:2], ("attack", "Dark Sprite"))
+
+    def test_does_not_wait_longer_than_health_allows(self):
+        h = me(1, hp=500, max_hp=2000)
+        h.incoming = 200
+        p = plan(h, [self.trapped_boss()], [sprite(), self.big(5, 700)])
+        self.assertNotIn("keeping the traps", p.reason)
+
+    def test_four_pip_spell_cast_when_affordable(self):
+        big = b.Card("v", "Vampire", "damage", 335, 335, "Death", pips=4, accuracy=.85, drain=.5)
+        p = plan(me(4, hp=900, max_hp=900), [self.trapped_boss(600)], [sprite(), big])
+        self.assertEqual(said(p), ("attack", "Vampire", "Boss"))
+
+
+class MostDamageNoOverkill(unittest.TestCase):
+    """User: 'use the most damage possible without overkilling it'."""
+
+    def test_cheapest_hit_that_kills_not_the_biggest(self):
+        p = plan(me(3), [foe("Imp", 60, 300)], [sprite(), ghoul(), banshee()])
+        self.assertEqual(said(p), ("attack", "Dark Sprite", "Imp"))
+
+    def test_mid_hit_when_the_small_one_cannot_kill(self):
+        p = plan(me(3), [foe("Ogre", 150, 300)], [sprite(), ghoul(), banshee()])
+        self.assertEqual(said(p), ("attack", "Ghoul", "Ogre"))
+
+    def test_saves_for_a_six_pip_spell_on_a_1000_health_enemy(self):
+        h = me(2, hp=2000, max_hp=2000)
+        h.incoming = 120
+        six = b.Card("x", "Big Six", "damage", 700, 650, "Death", pips=6, accuracy=.85, ready=False)
+        target = foe("Brute", 1000, 1000, boss=True, mods=[DEATH_TRAP, b.Modifier(102, "modify_incoming_damage", 40, "Death")])
+        p = plan(h, [target], [sprite(), six])
+        self.assertNotEqual(said(p)[:2], ("attack", "Dark Sprite"))
+
+
 if __name__ == "__main__":
     unittest.main()

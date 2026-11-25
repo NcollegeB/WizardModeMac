@@ -391,11 +391,19 @@ def _free_cycle(cards: Sequence[Card], foes: Sequence[Member], alive: Sequence[M
     return (c, target) if c.kind == "trap" else (c, None)
 
 
-def _hold_traps_for(action, cards: Sequence[Card], me: Member, foes: Sequence[Member], pips: int, in_danger: bool):
+MAX_ROUNDS_TO_SAVE = 6   # never wait longer than this for a bigger spell's pips
+
+
+def _hold_traps_for(action, cards: Sequence[Card], me: Member, foes: Sequence[Member], pips: int, in_danger: bool,
+                    threat: float = 0.0):
     """The user's rule (2026-11-25): look at the health of the enemy about to be hit. If a
     cheap attack would use up the traps on it without killing it, while a bigger attack in
-    hand (affordable within two rounds) kills it through those same traps, hold the traps
-    for the bigger one. Returns (bigger card, target) when the planned hit should wait."""
+    hand kills it through those same traps (or gains more from them than the cheap hit is
+    worth), hold the traps for the bigger one, for any
+    school and any pip cost (a 6-pip spell too). How long it may wait is set by how long
+    Wizard can last: the rounds until the bigger spell is affordable (a pip a round) must
+    be fewer than the rounds of incoming damage his health can take, and at most
+    MAX_ROUNDS_TO_SAVE. Returns (bigger card, target) when the planned hit should wait."""
     kind, pos, tgt = action
     if kind != "attack" or in_danger or tgt is None:
         return None
@@ -405,9 +413,20 @@ def _hold_traps_for(action, cards: Sequence[Card], me: Member, foes: Sequence[Me
     traps = [m for m in target.traps() if applies(m, card.school)]
     if not traps:
         return None
+    hit_per_round = max(me.incoming, threat, 1.0)
+    can_last = int(me.health // hit_per_round) - 1          # rounds he can wait and still act
     for big in cards:
-        if (big.kind == "damage" and not big.aoe and big.damage and big.damage > (card.damage or 0)
-                and _cost(big) <= pips + 2 and kills(big, me, target)):
+        if not (big.kind == "damage" and not big.aoe and big.damage and big.damage > (card.damage or 0)):
+            continue
+        # Worth holding if the big hit kills through the traps, or if the traps add more on
+        # the big hit than the cheap hit is worth: casting cheap now gives cheap*M + big later,
+        # holding gives big*M later, so hold when big*(M-1) > cheap*M.
+        mult = _scale(1.0, big.school, [], target.modifiers)[0]
+        worth = big.damage * (mult - 1) > (card.damage or 0) * _scale(1.0, card.school, [], target.modifiers)[0]
+        if not (kills(big, me, target) or worth):
+            continue
+        wait = max(0, _cost(big) - pips)
+        if wait <= min(can_last, MAX_ROUNDS_TO_SAVE):
             return big, target
     return None
 
@@ -509,7 +528,8 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
         return " ".join(x for x in (kind, name, "->" if who else "", who) if x)
 
     kind, pos, tgt = best
-    held = _hold_traps_for(best, plannable, me, foes, pips, in_danger)
+    held = _hold_traps_for(best, plannable, me, foes, pips, in_danger,
+                           threat=state.threat * len(alive))
     if held is not None:
         bigger, target = held
         keep = [(t, a) for t, a in scored
