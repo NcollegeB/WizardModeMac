@@ -16,8 +16,8 @@ left in while the engine still counts as running:
   game is restarted, otherwise the user is told.
 """
 
-CHARACTER_GRACE_SECONDS = 15   # a login passing through the character screen presses Play itself
-PLAY_RETRY_SECONDS = 20
+CHARACTER_GRACE_SECONDS = 8    # a login passing through the character screen presses Play itself
+PLAY_RETRY_SECONDS = 30
 PLAY_ATTEMPTS = 3
 LOGIN_GRACE_SECONDS = 20
 MENU_GRACE_SECONDS = 45        # a potion trip or a quest menu is shorter than this

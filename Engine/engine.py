@@ -2453,23 +2453,6 @@ async def read_objective(client):
     return None
 
 
-async def press_play_if_at_character_screen(client):
-    """Back at the character screen while attached: press Play, as the login does.
-
-    2026-11-25 23:29Z: after "Unable to find your zone on server" the Reconnect button led to
-    the character screen, and he sat there with every loop waiting for a world that did not
-    come; the user found him there."""
-    if not await is_visible_by_path(client, play_button_path):
-        state.pop("at_character_screen", None)
-        return
-    first = state.setdefault("at_character_screen", time.time())
-    if time.time() - first < 8 or time.time() - state.get("play_pressed_again", 0) < 30:
-        return
-    state["play_pressed_again"] = time.time()
-    emit("pressing_play", again=True, waited=round(time.time() - first))
-    await click_window_by_path(client, play_button_path, True)
-
-
 async def watchdog(client):
     last = {}
     first_objective = None
@@ -2479,8 +2462,6 @@ async def watchdog(client):
             request_stop("stop file")
             break
         read_control(client)
-        with contextlib.suppress(Exception):
-            await press_play_if_at_character_screen(client)
         with contextlib.suppress(Exception):
             await world_state.sample(client)  # scenes, popups, dialogue: for the waits before teleports and side tasks
         released = mac_adapter.release_stuck_modifiers(client.is_foreground)
@@ -2605,8 +2586,11 @@ async def check_where_he_is(client, now):
     emit("out_of_world_action", place=where, action=action, seconds=seconds, attempt=away["attempts"],
          menu=menu[-2] if menu else None)
     if action == "press_play":
+        # 2026-11-25 23:29Z: after "Unable to find your zone on server" the Reconnect button led
+        # to the character screen, and he sat there with every loop waiting (found by the user).
         if away["attempts"] == 1:
             notify("Your wizard was sent back to the character screen. Pressing Play.")
+        emit("pressing_play", again=True, waited=seconds)
         await click_window_by_path(client, play_button_path, True)
     elif action == "close_menus":
         await asyncio.wait_for(exit_menus(client, MENU_EXITS), 15)
