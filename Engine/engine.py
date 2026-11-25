@@ -289,6 +289,7 @@ async def go_to_dorm(client, health):
 
 _auto_quest_solo = Quester.auto_quest_solo
 WALK_IN_TRANSIT = os.environ.get("ENGINE_WALK_IN_TRANSIT", "1") == "1"
+TRANSIT_MODE = os.environ.get("ENGINE_TRANSIT", "jump")  # "jump": land short of doors and walk in; "walk": the nav graph
 
 
 DORM = "WizardCity/Interiors/WC_Housing_Dorm_Interior"
@@ -696,6 +697,16 @@ def walking_teleport(client):
 
     async def walk(xyz, *_args, **_kwargs):
         zone = await client.zone_name()
+        if TRANSIT_MODE == "jump":
+            # The user's choice (2026-11-25): teleporting is far faster than walking without a
+            # mount. The jump lands short of the door it aims at and walks the last steps in,
+            # which is what made the Ravenwood door safe on 11-24.
+            mac_adapter.walk_last_stretch = True
+            try:
+                await type(client).teleport(client, xyz)
+            finally:
+                mac_adapter.walk_last_stretch = False
+            return
         try:
             if zone not in walkers:
                 walkers[zone] = await NavWalker.for_zone(client)

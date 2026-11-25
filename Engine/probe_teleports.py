@@ -69,12 +69,19 @@ async def main():
         return
     c = Client(handles[0])
     started = None
-    jumps = refused = snapped = 0
     outcome = "error"
+    mac_adapter.set_trail_file(r"Z:\Users\me\Documents\wm-live-shots\probe-actions.log")
     try:
         await c.activate_hooks(wait_for_ready=False)
-        await c.mouse_handler.activate_mouseless()
-        await asyncio.sleep(3)
+        await c.mouse_handler.__aenter__()  # held for the whole run, as the engine does
+        for _ in range(60):  # the window tree is readable once the hooks have seen a frame
+            await asyncio.sleep(0.5)
+            try:
+                if await c.root_window.children() and await c.zone_name():
+                    break
+            except Exception:
+                pass
+        await asyncio.sleep(2)
         await mac_adapter.seed_ground_height(c)
         zone = await to_safe_zone(c)
         if zone not in SAFE:
@@ -87,38 +94,25 @@ async def main():
         print("attached", zone, "vertices", len(vertices), "mode", mode, flush=True)
         started = time.time()
         outcome = "alive"
-        while time.time() - started < minutes * 60:
-            if not alive(c):
-                outcome = "client_died"
-                print("\n".join(mac_adapter.last_actions(8)), flush=True)
-                break
-            if await c.in_battle():
-                outcome = "pulled_into_duel"
-                break
-            here = await c.body.position()
-            choices = [v for v in vertices if far <= here.distance(v) <= 9000] or vertices
-            target = random.choice(choices)
-            await c.teleport(target)
-            jumps += 1
-            await asyncio.sleep(1.0)
-            if not alive(c):
-                continue
-            landed = await c.body.position()
-            if landed.distance(target) > 400:
-                refused += 1
-            elif jumps % 5 == 0:
-                await asyncio.sleep(5)
-                later = await c.body.position()
-                if later.distance(target) > 400:
-                    snapped += 1
-                    print(f"jump {jumps}: pulled back to ({later.x:.0f},{later.y:.0f},{later.z:.0f})", flush=True)
-            await asyncio.sleep(gap)
+        try:
+            await jump_loop(c, vertices, started)
+        except Exception as exc:
+            import traceback
+            outcome = f"error:{type(exc).__name__}"
+            print(traceback.format_exc()[-1500:], flush=True)
+        if counters["died"]:
+            outcome = "client_died"
+        elif counters["duel"]:
+            outcome = "pulled_into_duel"
+        elif counters.get("left_zone"):
+            outcome = "left_zone"
     finally:
+        jumps, refused, snapped = counters["jumps"], counters["refused"], counters["snapped"]
         seconds = round(time.time() - started) if started else 0
         print(f"RESULT mode={mode} outcome={outcome} seconds={seconds} jumps={jumps} refused={refused} pulled_back={snapped}", flush=True)
         if alive(c):
             try:
-                await c.mouse_handler.deactivate_mouseless()
+                await c.mouse_handler.__aexit__(None, None, None)
             except Exception:
                 pass
             try:
@@ -126,5 +120,40 @@ async def main():
                 print("detached", flush=True)
             except Exception as exc:
                 print("close failed", repr(exc)[:100], flush=True)
+
+
+counters = {"jumps": 0, "refused": 0, "snapped": 0, "died": False, "duel": False}
+
+
+async def jump_loop(c, vertices, started):
+    while time.time() - started < minutes * 60:
+        if not alive(c):
+            counters["died"] = True
+            print("\n".join(mac_adapter.last_actions(8)), flush=True)
+            return
+        if await c.in_battle():
+            counters["duel"] = True
+            return
+        if await c.zone_name() != counters.setdefault("zone", await c.zone_name()):
+            counters["left_zone"] = True  # a jump landed on a door; the rest would aim at the wrong map
+            return
+        here = await c.body.position()
+        choices = [v for v in vertices if far <= here.distance(v) <= 9000] or vertices
+        target = random.choice(choices)
+        await c.teleport(target)
+        counters["jumps"] += 1
+        await asyncio.sleep(1.0)
+        if not alive(c):
+            continue
+        landed = await c.body.position()
+        if landed.distance(target) > 400:
+            counters["refused"] += 1
+        elif counters["jumps"] % 5 == 0:
+            await asyncio.sleep(5)
+            later = await c.body.position()
+            if later.distance(target) > 400:
+                counters["snapped"] += 1
+                print(f"jump {counters['jumps']}: pulled back to ({later.x:.0f},{later.y:.0f},{later.z:.0f})", flush=True)
+        await asyncio.sleep(gap)
 
 asyncio.run(main())
