@@ -1,0 +1,119 @@
+"""Offline tests for Engine/travel.py with a stand-in zone and wizard.
+
+Run: python3 -m unittest discover -s Tests/EngineTests
+"""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "Engine"))
+import travel  # noqa: E402
+
+
+class P:
+    def __init__(self, x, y, z=0.0):
+        self.x, self.y, self.z = x, y, z
+
+
+class Wizard:
+    """Walks in straight lines; a wall between x=WALL-50 and x=WALL+50 stops him at its face."""
+
+    def __init__(self, at, zone="WizardCity/WC_Hub", wall=None, duel_after=None):
+        self.at, self.zone, self.wall, self.duel_after = at, zone, wall, duel_after
+        self.walks = 0
+        self.body = self
+
+    async def position(self):
+        return self.at
+
+    async def zone_name(self):
+        return self.zone
+
+    async def in_battle(self):
+        return self.duel_after is not None and self.walks >= self.duel_after
+
+    async def is_loading(self):
+        return False
+
+    async def goto(self, x, y):
+        self.walks += 1
+        if self.wall is not None and (self.at.x - self.wall) * (x - self.wall) < 0:
+            self.at = P(self.wall - 60 if self.at.x < self.wall else self.wall + 60, self.at.y)
+            return
+        self.at = P(x, y)
+
+
+def line_graph(count=10, spacing=500):
+    vertices = [P(i * spacing, 0) for i in range(count)]
+    edges = [(i, i + 1) for i in range(count - 1)]
+    return travel.Graph(vertices, edges)
+
+
+class Modes(unittest.TestCase):
+    def tearDown(self):
+        travel.current["mode"] = travel.DEFAULT
+
+    def test_switching(self):
+        self.assertTrue(travel.set_mode("walk"))
+        self.assertFalse(travel.set_mode("walk"), "already walking")
+        self.assertFalse(travel.set_mode("fly"))
+        self.assertEqual(travel.mode(), "walk")
+
+    def test_hop_limit(self):
+        travel.set_mode("jump")
+        self.assertEqual(travel.hop_limit(), travel.FARTHEST_JUMP)
+        travel.set_mode("hops")
+        self.assertEqual(travel.hop_limit(), travel.HOP_UNITS)
+        travel.set_mode("walk")
+        self.assertEqual(travel.hop_limit(), travel.FARTHEST_JUMP, "what walking cannot reach is one jump, not a run of hops")
+
+
+class Routes(unittest.TestCase):
+    def test_route_follows_the_links(self):
+        graph = line_graph()
+        self.assertEqual(graph.route(0, 4), [0, 1, 2, 3, 4])
+        self.assertEqual(graph.route(3, 3), [3])
+
+    def test_unconnected_points_have_no_route(self):
+        graph = travel.Graph([P(0, 0), P(500, 0), P(5000, 0)], [(0, 1)])
+        self.assertIsNone(graph.route(0, 2))
+
+
+class Walking(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        travel._graphs.clear()
+
+    def graph(self, zone, graph):
+        travel._graphs[zone] = graph
+
+    async def test_walks_the_graph_to_the_target(self):
+        wizard = Wizard(P(0, 0))
+        self.graph(wizard.zone, line_graph())
+        self.assertEqual(await travel.walk(wizard, P(4100, 50)), "arrived")
+        self.assertLess(travel.flat(wizard.at, P(4100, 50)), travel.ARRIVED)
+        self.assertGreaterEqual(wizard.walks, 8, "point to point, not one straight line")
+
+    async def test_a_wall_stops_the_walk(self):
+        wizard = Wizard(P(0, 0), wall=1750)
+        self.graph(wizard.zone, line_graph())
+        self.assertEqual(await travel.walk(wizard, P(4000, 0)), "blocked")
+
+    async def test_far_off_the_graph_is_not_walked(self):
+        wizard = Wizard(P(0, 9000))
+        self.graph(wizard.zone, line_graph())
+        self.assertEqual(await travel.walk(wizard, P(4000, 0)), "off the graph")
+        self.assertEqual(wizard.walks, 0)
+
+    async def test_a_duel_on_the_way_ends_the_walk(self):
+        wizard = Wizard(P(0, 0), duel_after=3)
+        self.graph(wizard.zone, line_graph())
+        self.assertEqual(await travel.walk(wizard, P(4000, 0)), "interrupted")
+
+    async def test_no_graph(self):
+        wizard = Wizard(P(0, 0))
+        self.graph(wizard.zone, travel.Graph([], []))
+        self.assertEqual(await travel.walk(wizard, P(4000, 0)), "off the graph")
+
+
+if __name__ == "__main__":
+    unittest.main()

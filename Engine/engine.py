@@ -63,6 +63,7 @@ import auto_equip  # noqa: E402
 import deck_update  # noqa: E402
 import spell_training  # noqa: E402
 import world_state  # noqa: E402
+import travel  # noqa: E402
 
 from loguru import logger  # noqa: E402
 from wizwalker import XYZ, Keycode, utils  # noqa: E402
@@ -102,6 +103,8 @@ parser.add_argument("--combat-mode", default="auto", choices=["auto", "fast", "s
 parser.add_argument("--team-up-after-loss", action="store_true")
 parser.add_argument("--team-up-lost-to", metavar="OBJECTIVE",
                     help="count a loss on this objective that happened before the engine attached")
+parser.add_argument("--travel-mode", choices=travel.MODES, default=travel.DEFAULT,
+                    help="how he moves inside a zone: one jump, short hops, or on foot (travel.py)")
 parser.add_argument("--team-up-test", metavar="PLACE",
                     help="test aid: go to PLACE (a Wizard City street with a Team Up sigil), queue there and fight with the team")
 parser.add_argument("--until-objective-changes", action="store_true")
@@ -136,7 +139,18 @@ flags.update(spellTraining=args.spell_training, spellTrainingDryRun=not args.spe
 # Auto equip (auto_equip.py). Off unless asked for, and a dry run that only reports unless
 # --auto-equip-live is given or the control file says so.
 flags.update(autoEquip=args.auto_equip, autoEquipDryRun=not args.auto_equip_live)
-settings = {"combatMode": args.combat_mode}   # non-toggle choices from the front end
+settings = {"combatMode": args.combat_mode, "travelMode": args.travel_mode}   # non-toggle choices from the front end
+
+
+def apply_travel_mode(name) -> bool:
+    """Jump, hops or walk (travel.py): the longest single teleport follows the choice."""
+    changed = travel.set_mode(name)
+    mac_adapter.MAX_TELEPORT_HOP = travel.hop_limit()
+    settings["travelMode"] = travel.mode()
+    return changed
+
+
+apply_travel_mode(args.travel_mode)
 
 
 def emit(kind, **data):
@@ -187,6 +201,10 @@ def read_control(client):
     if isinstance(mode, str) and mode in ("auto", "fast", "safe", "boss") and mode != settings["combatMode"]:
         settings["combatMode"] = mode
         emit("combat_mode", mode=mode)
+    way = wanted.get("travelMode")
+    if isinstance(way, str) and way in travel.MODES and way != settings["travelMode"]:
+        apply_travel_mode(way)
+        emit("travel_mode", mode=way)
     changed = {k: bool(wanted[k]) for k in flags if k in wanted and bool(wanted[k]) != flags[k]}
     if changed:
         flags.update(changed)
@@ -292,7 +310,8 @@ async def go_to_dorm(client, health):
 
 _auto_quest_solo = Quester.auto_quest_solo
 WALK_IN_TRANSIT = os.environ.get("ENGINE_WALK_IN_TRANSIT", "1") == "1"
-TRANSIT_MODE = os.environ.get("ENGINE_TRANSIT", "jump")  # "jump": land short of doors and walk in; "walk": the nav graph
+# Passing through a zone: "jump" lands short of each door and walks in; "walk" follows the nav
+# graph. It follows the travel mode (travel.py) unless ENGINE_TRANSIT says otherwise.
 
 
 DORM = "WizardCity/Interiors/WC_Housing_Dorm_Interior"
@@ -705,7 +724,9 @@ def walking_teleport(client):
 
     async def walk(xyz, *_args, **_kwargs):
         zone = await client.zone_name()
-        if TRANSIT_MODE == "jump":
+        # ENGINE_TRANSIT overrides; otherwise transit follows the travel mode the user picked.
+        transit = os.environ.get("ENGINE_TRANSIT") or ("walk" if travel.mode() == "walk" else "jump")
+        if transit == "jump":
             # The user's choice (2026-11-25): teleporting is far faster than walking without a
             # mount. The jump lands short of the door it aims at and walks the last steps in,
             # which is what made the Ravenwood door safe on 11-24.
