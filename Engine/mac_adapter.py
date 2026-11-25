@@ -414,6 +414,14 @@ async def _wait_until_settled(client):
     return not await client.is_loading()
 
 
+async def _prompt_visible(client):
+    try:
+        from src.utils import is_visible_by_path
+        return await is_visible_by_path(client, ["WorldView", "NPCRangeWin"])
+    except Exception:
+        return False
+
+
 # A jump the server pulled back, or one that could not be made, must not simply be asked
 # for again: the same target is refused for a while after two failures.
 SNAP_BACK_BLOCK_SECONDS = 120.0
@@ -888,7 +896,15 @@ async def _teleport_recorded(self, xyz, *args, **kwargs):
         # mid-teleport lost the client three times at the same door (Ravenwood's exit,
         # 2026-11-24). Land short of it and walk in, as a player does.
         result = None
+        count, when = _refused_targets.get(_target_key(xyz), (0, 0.0))
+        if count >= 2 and time.time() - when < SNAP_BACK_BLOCK_SECONDS:
+            # This door did not let him in twice running. Jumping at it again every few
+            # seconds is how the client was lost at the Nightside gate (2026-11-25).
+            trail("door_blocked", to=_short(xyz), failures=count)
+            await asyncio.sleep(3)
+            return None
         with contextlib.suppress(Exception):
+            zone = await self.zone_name()
             here = await self.body.position()
             span = here.distance(xyz)
             if span > LAST_STRETCH + 200:
@@ -896,8 +912,25 @@ async def _teleport_recorded(self, xyz, *args, **kwargs):
                 short = XYZ(here.x + (xyz.x - here.x) * part, here.y + (xyz.y - here.y) * part, xyz.z)
                 result = await _hop_teleport(self, short, *args, **kwargs)
                 await asyncio.sleep(1.0)
+                landed = await self.body.position()
+                if landed.distance(short) > 400:
+                    trail("walk_in_skipped", reason="the jump did not land", to=_short(xyz))
+                    _note_refusal(xyz)
+                    return result
             trail("walk_in", to=_short(xyz))
             await self.goto(xyz.x, xyz.y)
+            await asyncio.sleep(0.5)
+            if await self.zone_name() == zone and not await self.is_loading():
+                # Not through yet: some doors want X pressed (a "Press X to enter" prompt).
+                if await _prompt_visible(self):
+                    trail("door_press_x", to=_short(xyz))
+                    await self.send_key(Keycode.X, 0.1)
+                    await asyncio.sleep(2)
+                if await self.zone_name() == zone and not await self.is_loading():
+                    now = await self.body.position()
+                    if now.distance(xyz) > 250:
+                        _note_refusal(xyz)  # the door kept him out; two of these block it for a while
+                        trail("walk_in_failed", to=_short(xyz), left=round(now.distance(xyz)))
     else:
         result = await _hop_teleport(self, xyz, *args, **kwargs)
     with contextlib.suppress(Exception):
