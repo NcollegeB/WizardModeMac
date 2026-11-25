@@ -1617,7 +1617,37 @@ async def report_combat_reads(client):
         except Exception as exc:
             emit("combat_reads_failed", error=repr(exc)[:200], scans=mac_adapter.scan_reports[-6:])
             return
-    emit("combat_reads", hand=[], members=[], scans=mac_adapter.scan_reports[-6:], note="no card windows in 60 s")
+    emit("combat_reads", hand=[], members=[], scans=mac_adapter.scan_reports[-6:], note="no card windows in 60 s",
+         tree=await describe_duel_windows(client))
+
+
+async def describe_duel_windows(client):
+    """What the window tree holds when no card can be read: where the hand went."""
+    from wizwalker.constants import Primitive
+    summary = {"root": None, "windows": 0, "card_windows": [], "named": {}}
+    try:
+        summary["root"] = hex(await client.root_window.read_base_address())
+        everything = []
+        await mac_adapter._windows_below(client.root_window, lambda w: _always(), everything)
+        summary["windows"] = len(everything)
+        for window in everything:
+            try:
+                name = await window.name()
+                kind = await window.maybe_read_type_name()
+            except Exception:
+                continue
+            if name in ("Hand", "PlanningPhase", "SpellSelection", "CombatantControl") or kind == "CombatPlanningPhaseWindow":
+                summary["named"].setdefault(name, []).append([kind, int(await window.flags())])
+            if kind == "SpellCheckBox" and len(summary["card_windows"]) < 10:
+                summary["card_windows"].append([name, int(await window.flags()),
+                                                hex(await window.read_value_from_offset(1104, Primitive.int64))])
+    except Exception as exc:
+        summary["error"] = repr(exc)[:160]
+    return summary
+
+
+async def _always():
+    return True
 
 
 async def combat_loop(client):

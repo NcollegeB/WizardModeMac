@@ -1033,14 +1033,56 @@ async def _card_spell_grayed(self, *, check_type: bool = False):
 
 
 async def _cards_holding_spells(self):
-    """CombatHandler.get_cards, counting only card windows that hold a spell."""
+    """CombatHandler.get_cards, counting only card windows that hold a spell.
+
+    wizwalker keeps the card windows it found for the rest of the duel. If they were
+    replaced (a team duel in a dungeon showed no cards at all for a whole fight on
+    2026-11-25), the kept ones never hold a spell again, so with nothing found they are
+    looked up afresh, at most every two seconds.
+    """
     cards = []
-    for box in (await self._get_card_windows())[::-1]:  # windows run right to left
-        if _WindowFlags.visible in await box.flags() and await box.maybe_graphical_spell() is not None:
-            cards.append(_CombatCard(self, box))
+    for attempt in range(2):
+        for box in (await self._get_card_windows())[::-1]:  # windows run right to left
+            with contextlib.suppress(Exception):
+                if _WindowFlags.visible in await box.flags() and await box.maybe_graphical_spell() is not None:
+                    cards.append(_CombatCard(self, box))
+        if cards or attempt or time.time() - getattr(self, "_cards_refreshed", 0.0) < 2.0:
+            break
+        self._cards_refreshed = time.time()
+        self._spell_check_boxes = None
     return cards
+
+
+async def _windows_below(window, predicate, found, depth=0):
+    if depth > 64:
+        return
+    try:
+        children = await window.children()
+    except Exception:
+        return
+    for child in children:
+        try:
+            if await predicate(child):
+                found.append(child)
+        except Exception:
+            pass  # one unreadable window must not hide its siblings
+        await _windows_below(child, predicate, found, depth + 1)
+
+
+async def _windows_with_predicate(self, predicate):
+    """Window.get_windows_with_predicate without giving up on a whole branch.
+
+    wizwalker stops reading a window's remaining children at the first one that fails to
+    read, and the top level has no guard at all. A busy screen (a team duel: four players,
+    their windows coming and going) can hold such a window, and everything after it, the
+    hand included, was never looked at.
+    """
+    found = []
+    await _windows_below(self, predicate, found)
+    return found
 
 
 _DuelWindow.maybe_graphical_spell = _card_graphical_spell
 _DuelWindow.maybe_spell_grayed = _card_spell_grayed
 _CombatHandler.get_cards = _cards_holding_spells
+_DuelWindow.get_windows_with_predicate = _windows_with_predicate
