@@ -329,11 +329,71 @@ async def health_guard(client) -> bool:
             await asyncio.sleep(0.4)
         recovery["last_gain"] = now - 3  # give the wisps a moment before trying anything else
         return True
+    if health / maximum >= RECOVER_UNTIL and max_mana > 0 and mana / max_mana < MANA_RECOVER_UNTIL:
+        # Health is back but mana is not, and mana does not come back by resting (2026-11-25:
+        # 0 of 100 for minutes in the Commons while health refilled). With no potion and no gold
+        # for one, mana wisps are the way: go where they are.
+        if now - recovery["last_gain"] > 20 and now - recovery.get("mana_run_at", 0) > MANA_RUN_RETRY_SECONDS:
+            recovery["mana_run_at"] = now
+            if not await mana_run(client):
+                notify("Your wizard is out of mana and found no mana wisps to take. He is resting and will look again.")
+            recovery["last_gain"] = time.time()
+        return True
     if now - recovery["last_gain"] > 20 and now - recovery["dorm_tried"] > 180:
         # Nothing heals here. The dorm is a Wizard City zone where health comes back.
         await go_to_dorm(client, health)
         recovery["last_gain"] = time.time()
     return True
+
+
+# Streets next to the Commons with mana wisps lying about, nearest first.
+MANA_STREETS = ("unicorn way", "firecat alley", "triton avenue")
+MANA_RUN_RETRY_SECONDS = 180
+MANA_STREET_SECONDS = 180
+
+
+async def mana_run(client) -> bool:
+    """Go to a street with mana wisps and take the safe ones (2,000 units from any mob)
+    until mana is back to MANA_RECOVER_UNTIL. True when it is."""
+    from wizwalker.extensions.wizsprinter.wiz_navigator import toZoneDisplayName
+    health, maximum, mana, max_mana = await vitals(client)
+    emit("mana_run", mana=mana, max_mana=max_mana, zone=await client.zone_name())
+    sprinter = SprintyClient(client)
+    for street in MANA_STREETS:
+        if state["stop"] is not None or not flags["questing"]:
+            return False
+        previous_teleport = client.__dict__.get("teleport")
+        client.teleport = walking_teleport(client)
+        try:
+            await asyncio.wait_for(toZoneDisplayName([client], "WC " + street), 300)
+        except Exception as exc:  # noqa: BLE001
+            emit("mana_run_travel_failed", street=street, error=type(exc).__name__)
+        finally:
+            if previous_teleport is None:
+                client.__dict__.pop("teleport", None)
+            else:
+                client.teleport = previous_teleport
+        deadline = time.time() + MANA_STREET_SECONDS
+        taken = 0
+        while time.time() < deadline and state["stop"] is None:
+            health, maximum, mana, max_mana = await vitals(client)
+            if max_mana <= 0 or mana / max_mana >= MANA_RECOVER_UNTIL:
+                emit("mana_run_done", mana=mana, max_mana=max_mana, wisps=taken, zone=await client.zone_name())
+                return True
+            if not await is_free(client):
+                await asyncio.sleep(1)  # a duel on the way: the combat loop has it
+                continue
+            here = await client.body.position()
+            wisps = await sprinter.find_safe_entities_from(await sprinter.get_mana_wisps())
+            if not wisps:
+                await asyncio.sleep(10)  # wisps come back after a while
+                continue
+            spots = sorted([await wisp.location() for wisp in wisps], key=lambda w: w.distance(here))
+            await client.teleport(spots[0])
+            taken += 1
+            await asyncio.sleep(1.5)
+        emit("mana_run_street_done", street=street, mana=mana, wisps=taken)
+    return False
 
 
 async def safe_wisps(sprinter, health, maximum, mana, max_mana):
