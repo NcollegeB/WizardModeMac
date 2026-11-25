@@ -726,6 +726,25 @@ def _nearby_vertices(vertices, xyz, radius):
     return [v for v in vertices if (v.x - xyz.x) ** 2 + (v.y - xyz.y) ** 2 <= radius * radius]
 
 
+OFF_MAP_DISTANCE = 900.0
+
+
+async def off_the_map(client):
+    """True when the wizard stands far from every walkable point of his zone.
+
+    2026-11-25: walking the last steps toward the Nightside gate carried him off the edge of
+    the Commons into the clouds. He logged back in there, every teleport from that spot was
+    refused, and the client hung. Buildings are left out: their navigation points are not
+    the floor (see rescue_if_underground).
+    """
+    zone, vertices = await _zone_vertices(client)
+    if not vertices or "/Interiors/" in (zone or ""):
+        return False
+    here = await client.body.position()
+    nearest = min((v.x - here.x) ** 2 + (v.y - here.y) ** 2 for v in vertices) ** 0.5
+    return nearest > OFF_MAP_DISTANCE
+
+
 async def remember_ground_near(client, xyz, radius: float = 2500.0) -> bool:
     """Set the fallback ground height to that of the navigation point nearest to xyz."""
     hook = client.hook_handler._active_hooks.get(MovementTeleportHook)

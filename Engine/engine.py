@@ -2092,6 +2092,12 @@ async def watchdog(client):
                     lifted = await mac_adapter.rescue_if_underground(client)
                     if lifted is not None:
                         emit("lifted_from_under_the_map", to_height=round(lifted.z, 1))
+                    elif await mac_adapter.off_the_map(client) and time.time() - state.get("off_map_rescue", 0) > 60:
+                        # Off the edge of the map: no teleport works from there, the game's own
+                        # dorm teleport does.
+                        state["off_map_rescue"] = time.time()
+                        emit("off_the_map", zone=await client.zone_name(), at=str(await client.body.position()))
+                        await go_to_dorm(client, await client.stats.current_hitpoints())
         if time.time() > deadline:
             request_stop("time limit")
             break
@@ -2310,6 +2316,13 @@ async def session(credentials) -> str:
             with contextlib.suppress(Exception):
                 await asyncio.sleep(5)
                 await asyncio.wait_for(go_to_quiet_realm(client), 90)
+        with contextlib.suppress(Exception):
+            # Logged in somewhere off the map (a run that ended there): out through the dorm
+            # before anything else moves him.
+            if await is_free(client) and await mac_adapter.off_the_map(client):
+                state["off_map_rescue"] = time.time()
+                emit("off_the_map", zone=await client.zone_name(), at=str(await client.body.position()), at_start=True)
+                await go_to_dorm(client, await client.stats.current_hitpoints())
         tasks = start_loops(client)
         guard = asyncio.create_task(contained(watchdog(client)), name="watchdog")
         failures = []
