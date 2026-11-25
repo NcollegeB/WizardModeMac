@@ -1592,16 +1592,21 @@ async def team_up_test(client, place):
     team_up["test"] = True
     flags["teamUpAfterLoss"] = True
     started = time.time()
-    await asyncio.sleep(3)
-    emit("team_up_test", place=place, zone=await client.zone_name())
+    await asyncio.sleep(8)  # time for a travel mode written to control.json just after the start
+    emit("team_up_test", place=place, zone=await client.zone_name(), travel=travel.mode())
     from wizwalker.extensions.wizsprinter.wiz_navigator import toZoneDisplayName
-    mac_adapter.walk_last_stretch = True  # jump short of each door and walk in, as transit does
+    # The way questing's transit goes: on foot in walk mode, else short of each door and walking in.
+    previous_teleport = client.__dict__.get("teleport")
+    client.teleport = walking_teleport(client)
     try:
         result = await asyncio.wait_for(toZoneDisplayName([client], "WC " + place.lower()), 600)
     except Exception as exc:  # noqa: BLE001
         result = type(exc).__name__
     finally:
-        mac_adapter.walk_last_stretch = False
+        if previous_teleport is None:
+            client.__dict__.pop("teleport", None)
+        else:
+            client.teleport = previous_teleport
     zone = await client.zone_name()
     sigils = await sigils_near(client, await client.body.position(), radius=1e6)
     emit("team_up_test_arrived", zone=zone, result=str(result)[:80],
