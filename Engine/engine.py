@@ -1621,6 +1621,9 @@ async def team_up_test(client, place):
     entrance = TEAM_UP_ENTRANCES.get(place.lower())
     previous_teleport = client.__dict__.get("teleport")
     client.teleport = walking_teleport(client)
+    # The walk leaves for the health guard below 70% (it hands over to questing, which is off
+    # here), so the guard stands aside for the trip; duels on the way still use potions.
+    guard_before, flags["healthGuard"] = flags["healthGuard"], False
     try:
         if not entrance or await client.zone_name() != entrance["zone"]:
             result = await asyncio.wait_for(toZoneDisplayName([client], "WC " + (entrance or {}).get("via", place).lower()), 600)
@@ -1641,6 +1644,7 @@ async def team_up_test(client, place):
     except Exception as exc:  # noqa: BLE001
         result = type(exc).__name__
     finally:
+        flags["healthGuard"] = guard_before
         if previous_teleport is None:
             client.__dict__.pop("teleport", None)
         else:
