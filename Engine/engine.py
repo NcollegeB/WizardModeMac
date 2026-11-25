@@ -735,7 +735,17 @@ def walking_teleport(client):
                 await type(client).teleport(client, xyz)
             finally:
                 mac_adapter.walk_last_stretch = False
-            return
+            # The landing short of a door can fail: twice on 2026-11-25 at the Commons' gate to
+            # the Shopping District he ended up against a wall and stayed there. Then the rest
+            # of the way is walked along the graph.
+            try:
+                stranded = (await client.zone_name() == zone and not await client.is_loading()
+                            and not await client.in_battle() and (await client.body.position()).distance(xyz) > 600)
+            except Exception:
+                stranded = False
+            if not stranded:
+                return
+            mac_adapter.trail("transit_walks_the_rest", zone=zone, to=f"({xyz.x:.0f},{xyz.y:.0f})")
         try:
             if zone not in walkers:
                 walkers[zone] = await NavWalker.for_zone(client)
@@ -1625,6 +1635,20 @@ async def team_up_test(client, place):
     # here), so the guard stands aside for the trip; duels on the way still use potions.
     guard_before, flags["healthGuard"] = flags["healthGuard"], False
     try:
+        if (not entrance or await client.zone_name() != entrance["zone"]) and await client.zone_name() not in known_travel_zones():
+            # The navigator's map does not know this zone (a cave, a dungeon street): start from
+            # the dorm, as travel_to_quest_zone does.
+            await go_to_dorm(client, await client.stats.current_hitpoints())
+            for _ in range(80):
+                if await client.zone_name() == DORM and not await client.is_loading():
+                    break
+                await asyncio.sleep(0.5)
+            await asyncio.sleep(3)
+            await leave_dorm(client)
+            for _ in range(80):
+                if await client.zone_name() not in (DORM, None) and not await client.is_loading():
+                    break
+                await asyncio.sleep(0.5)
         if not entrance or await client.zone_name() != entrance["zone"]:
             result = await asyncio.wait_for(toZoneDisplayName([client], "WC " + (entrance or {}).get("via", place).lower()), 600)
             if entrance:
