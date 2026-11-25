@@ -961,3 +961,89 @@ async def _maybe_text_with_inline(self, *, check_type: bool = False) -> str:
 
 
 _Window.maybe_text = _maybe_text_with_inline
+
+
+# --- 12. pointers inside duel windows on newer client builds --------------------------------
+#
+# r815378 (2026-11-25): every duel was passed from the first round. The card windows
+# (SpellCheckBox) are still found, but the hand read came back empty: the spell on each
+# card is reached through a pointer at a fixed place in the window (1104), and a new build
+# can move it. Rather than guess the new place, it is found on the first card on screen:
+# the pointer, near the old place, whose target says it is a GraphicalSpell. The duel
+# members (CombatantDataControl, pointer to the CombatParticipant at 1888) get the same
+# treatment. Fields after the spell pointer (greyed out at 1208) move with it.
+from wizwalker.memory.memory_objects.window import Window as _DuelWindow
+from wizwalker.memory.memory_objects.spell import DynamicGraphicalSpell as _GraphicalSpell
+from wizwalker.memory.memory_objects.combat_participant import DynamicCombatParticipant as _Participant
+
+_CARD_SPELL_OFFSET = 1104
+_CARD_GRAYED_OFFSET = 1208
+_PARTICIPANT_OFFSET = 1888
+_window_shift = {"card": None, "participant": None}
+_next_scan = {"card": 0.0, "participant": 0.0}
+scan_reports = []  # read by the engine for its combat report
+
+
+async def _typed_pointer(window, address, wanted):
+    try:
+        target = await window.read_typed(address, Primitive.int64)
+    except Exception:
+        return 0, None
+    if not 0x10000 < target < 0x7FFFFFFFFFFF:
+        return 0, None
+    try:
+        name = await _GraphicalSpell(window.hook_handler, target).read_type_name()
+    except Exception:
+        return 0, None
+    return (target if wanted in name else 0), name
+
+
+async def _find_shift(window, kind, offset, wanted):
+    if time.time() < _next_scan[kind]:
+        return None
+    base = await window.read_base_address()
+    seen = []
+    for delta in sorted(range(-256, 264, 8), key=abs):
+        target, name = await _typed_pointer(window, base + offset + delta, wanted)
+        if target:
+            _window_shift[kind] = delta
+            trail("window_pointer_found", kind=kind, offset=offset + delta, shift=delta)
+            scan_reports.append({"kind": kind, "offset": offset + delta, "shift": delta})
+            return delta
+        if name:
+            seen.append((offset + delta, name[:40]))
+    _next_scan[kind] = time.time() + 1.0  # nothing there yet (no card on this window); look again later
+    if seen and len(scan_reports) < 20:
+        scan_reports.append({"kind": kind, "not_found": True, "pointers_seen": seen[:12]})
+    return None
+
+
+async def _card_graphical_spell(self, *, check_type: bool = False):
+    if check_type and await self.maybe_read_type_name() != "SpellCheckBox":
+        raise ValueError("This object is not a SpellCheckBox.")
+    shift = _window_shift["card"]
+    if shift is None:
+        shift = await _find_shift(self, "card", _CARD_SPELL_OFFSET, "GraphicalSpell")
+    address = await self.read_value_from_offset(_CARD_SPELL_OFFSET + (shift or 0), Primitive.int64)
+    return _GraphicalSpell(self.hook_handler, address) if address else None
+
+
+async def _card_spell_grayed(self, *, check_type: bool = False):
+    if check_type and await self.maybe_read_type_name() != "SpellCheckBox":
+        raise ValueError("This object is not a SpellCheckBox.")
+    return await self.read_value_from_offset(_CARD_GRAYED_OFFSET + (_window_shift["card"] or 0), Primitive.bool)
+
+
+async def _combat_participant(self, *, check_type: bool = False):
+    if check_type and await self.maybe_read_type_name() != "CombatantDataControl":
+        raise ValueError("This object is not a CombatantDataControl.")
+    shift = _window_shift["participant"]
+    if shift is None:
+        shift = await _find_shift(self, "participant", _PARTICIPANT_OFFSET, "CombatParticipant")
+    address = await self.read_value_from_offset(_PARTICIPANT_OFFSET + (shift or 0), Primitive.int64)
+    return _Participant(self.hook_handler, address) if address else None
+
+
+_DuelWindow.maybe_graphical_spell = _card_graphical_spell
+_DuelWindow.maybe_spell_grayed = _card_spell_grayed
+_DuelWindow.maybe_combat_participant = _combat_participant

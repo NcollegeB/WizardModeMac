@@ -1500,6 +1500,51 @@ async def in_combat_loop(client):
         await asyncio.sleep(0.1)
 
 
+async def report_combat_reads(client):
+    """Once per duel, at the first planning phase: what the engine can read of the hand and the
+    members. A new client build can move what these reads depend on (2026-11-25: every card
+    read empty on r815378), and this is where it shows first."""
+    from wizwalker.combat import CombatHandler
+    reader = CombatHandler(client)
+    for _ in range(120):
+        await asyncio.sleep(0.5)
+        try:
+            cards = await reader.get_cards()
+            if not cards:
+                continue
+            hand = []
+            for card in cards:
+                entry = {}
+                for key, read in (("name", card.name), ("castable", card.is_castable), ("enchanted", card.is_enchanted)):
+                    try:
+                        entry[key] = await asyncio.wait_for(read(), 3)
+                    except BaseException as exc:  # noqa: BLE001
+                        if isinstance(exc, asyncio.CancelledError):
+                            raise
+                        entry[key] = f"error: {type(exc).__name__}"
+                hand.append(entry)
+            members = []
+            for member in await reader.get_members():
+                entry = {}
+                for key, read in (("name", member.name), ("health", member.health), ("max", member.max_health),
+                                  ("pips", member.normal_pips), ("power", member.power_pips), ("client", member.is_client)):
+                    try:
+                        entry[key] = await asyncio.wait_for(read(), 3)
+                    except BaseException as exc:  # noqa: BLE001
+                        if isinstance(exc, asyncio.CancelledError):
+                            raise
+                        entry[key] = f"error: {type(exc).__name__}"
+                members.append(entry)
+            emit("combat_reads", hand=hand, members=members, scans=mac_adapter.scan_reports[-6:])
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            emit("combat_reads_failed", error=repr(exc)[:200], scans=mac_adapter.scan_reports[-6:])
+            return
+    emit("combat_reads", hand=[], members=[], scans=mac_adapter.scan_reports[-6:], note="no card windows in 60 s")
+
+
 async def combat_loop(client):
     while True:
         await asyncio.sleep(1)
@@ -1510,7 +1555,11 @@ async def combat_loop(client):
             before = {"zone": await client.zone_name(), "objective": state.get("quest_objective")}
             emit("combat_start", health=await client.stats.current_hitpoints(), position=str(await client.body.position()))
             battle = SprintyCombat(client, StrCombatConfigProvider(client.combat_config), True)
-            await battle.wait_for_combat()
+            report = asyncio.create_task(report_combat_reads(client))
+            try:
+                await battle.wait_for_combat()
+            finally:
+                report.cancel()
             emit("combat_end", health=await client.stats.current_hitpoints())
             with contextlib.suppress(Exception):
                 await note_duel_outcome(client, before)
