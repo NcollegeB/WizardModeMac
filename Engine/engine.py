@@ -103,6 +103,8 @@ parser.add_argument("--combat-mode", default="auto", choices=["auto", "fast", "s
 parser.add_argument("--team-up-after-loss", action="store_true")
 parser.add_argument("--team-up-lost-to", metavar="OBJECTIVE",
                     help="count a loss on this objective that happened before the engine attached")
+parser.add_argument("--team-up-test", metavar="PLACE",
+                    help="test aid: go to PLACE (a Wizard City street with a Team Up sigil), queue there and fight with the team")
 parser.add_argument("--until-objective-changes", action="store_true")
 parser.add_argument("--max-minutes", type=float, default=30)
 parser.add_argument("--control")
@@ -377,11 +379,16 @@ async def guarded_auto_quest_solo(self, *args_, **kwargs):
     objective = await read_objective(self.client) or ""
     if WALK_IN_TRANSIT and " in " in objective and not in_objective_zone(await self.client.zone_name(), objective):
         # Only passing through this zone: walk to its doors instead of jumping onto them.
+        # Team Up's wrapper may sit on the client: put it back afterwards, not drop it.
+        previous_teleport = self.client.__dict__.get("teleport")
         self.client.teleport = walking_teleport(self.client)
         try:
             return await _auto_quest_solo(self, *args_, **kwargs)
         finally:
-            self.client.__dict__.pop("teleport", None)
+            if previous_teleport is None:
+                self.client.__dict__.pop("teleport", None)
+            else:
+                self.client.teleport = previous_teleport
     return await _auto_quest_solo(self, *args_, **kwargs)
 
 
@@ -765,6 +772,7 @@ async def travel_to_quest_zone(client, objective):
     emit("travel_to_quest_zone", place=place, start=await client.zone_name())
     from wizwalker.extensions.wizsprinter.wiz_navigator import toZoneDisplayName
     result = None
+    previous_teleport = client.__dict__.get("teleport")  # Team Up's wrapper, if installed
     client.teleport = walking_teleport(client)
     try:
         result = await asyncio.wait_for(toZoneDisplayName([client], "WC " + place), 600)
@@ -775,7 +783,10 @@ async def travel_to_quest_zone(client, objective):
     finally:
         # Also on a cancellation (a stall restart or a stop): left on, every later
         # teleport of the run would walk.
-        client.__dict__.pop("teleport", None)
+        if previous_teleport is None:
+            client.__dict__.pop("teleport", None)
+        else:
+            client.teleport = previous_teleport
     emit("travel_to_quest_zone_done", place=place, result=result, zone=await client.zone_name())
 
 
@@ -1191,7 +1202,7 @@ async def join_team_fight(client, teammates):
     team_up["status"] = "Walking to the Team Up fight" if teammates else "Going to the fight"
     started = time.time()
     attempt = 0
-    while time.time() - started < TEAM_UP_JOIN_FIGHT_FOR and state["stop"] is None and flags["questing"]:
+    while time.time() - started < TEAM_UP_JOIN_FIGHT_FOR and state["stop"] is None and (flags["questing"] or team_up.get("test")):
         if await client.in_battle():
             emit("team_up_fight_joined", seconds=round(time.time() - started), attempts=attempt)
             return True
@@ -1358,7 +1369,10 @@ async def _start_team_up(client, original_send_key) -> bool:
         await click_window_by_path(client, TEAM_UP_CONFIRM, True)
     team_up["armed"] = None  # one try per loss: if it fails he enters alone, and a second loss arms it again
     team_up.update(waiting=True, status="Waiting for a Team Up")
-    notify("Your wizard lost to this boss, so he joined Team Up for the rematch. He goes in alone if no team forms in 5 minutes.")
+    if team_up.get("test"):
+        notify("Team Up test: your wizard is waiting for a team.")
+    else:
+        notify("Your wizard lost to this boss, so he joined Team Up for the rematch. He goes in alone if no team forms in 5 minutes.")
     emit("team_up_queue", zone=zone, objective=objective, windows=await team_up_windows(client))
     team_up["task"] = asyncio.create_task(contained(team_up_wait(client, zone, original_send_key)), name="team_up_wait")
     return True
@@ -1369,8 +1383,9 @@ async def team_up_wait(client, zone, original_send_key):
     started = time.time()
     last_count, texts_logged = None, False
     team_up["largest_team"] = None
+    limit = TEAM_UP_WAIT * (2 if team_up.get("test") else 1)
     try:
-        while time.time() - started < TEAM_UP_WAIT:
+        while time.time() - started < limit:
             # The tracker in the app shows how full the team is (user, 2026-11-23: "1/4").
             count = await team_up_count(client)
             if count:
@@ -1384,7 +1399,7 @@ async def team_up_wait(client, zone, original_send_key):
             left_s = int(TEAM_UP_WAIT - (time.time() - started))
             team_up["status"] = (f"Team Up: {count[0]}/{count[1]} wizards" if count else "Waiting for a Team Up") + \
                 f" · going in alone in {left_s // 60}:{left_s % 60:02d}"
-            if state["stop"] is not None or not flags["questing"] or not flags["teamUpAfterLoss"]:
+            if state["stop"] is not None or not (flags["questing"] or team_up.get("test")) or not flags["teamUpAfterLoss"]:
                 left = await leave_team_up_queue(client)
                 emit("team_up_cancelled", waited=round(time.time() - started), left_with=left)
                 return
@@ -1409,6 +1424,8 @@ async def team_up_wait(client, zone, original_send_key):
         left = await leave_team_up_queue(client)
         emit("team_up_gave_up", waited=round(time.time() - started), left_with=left,
              windows=await team_up_windows(client))
+        if team_up.get("test"):
+            return  # a test only wants a team fight; no solo run
         notify("No Team Up formed, so your wizard is going in alone.")
         await asyncio.sleep(1)
         if await client.zone_name() == zone and await is_free(client):
@@ -1523,6 +1540,101 @@ async def approach_sigil_for_team_up(client, original_teleport, original_send_ke
     else:
         team_up["armed"] = None  # this sigil has no Team Up: go in alone rather than walk up again
     return False
+
+
+TEAM_UP_TEST_FIGHTS = 3
+TEAM_UP_TEST_MINUTES = 30
+TEAM_UP_TEST_FILE = os.path.join(os.path.dirname(os.path.abspath(args.events)), "team_up_test")
+
+
+def take_team_up_test_request():
+    """The place written in run/team_up_test, if any; the file is used up (one test per request)."""
+    try:
+        with open(TEAM_UP_TEST_FILE, encoding="utf-8") as f:
+            place = f.read().strip()
+        os.remove(TEAM_UP_TEST_FILE)
+        return place or None
+    except OSError:
+        return None
+
+
+async def team_up_test(client, place):
+    """Test aid (--team-up-test PLACE): queue for Team Up at a sigil in PLACE, fight with the team.
+
+    Checks team fights on a new client build without waiting for a loss. On r815378 the hand
+    read empty in the Team Up fight at Lord Nightshade (2026-11-25 09:40Z), so Wizard passed
+    every round. Questing stays off; the queue, the walk to the team's fight and the duels
+    are the code that runs after a loss. If no team forms he does not go in alone. Ends
+    after TEAM_UP_TEST_FIGHTS team fights, when he leaves the instance, or after
+    TEAM_UP_TEST_MINUTES.
+    """
+    team_up["test"] = True
+    flags["teamUpAfterLoss"] = True
+    started = time.time()
+    await asyncio.sleep(3)
+    emit("team_up_test", place=place, zone=await client.zone_name())
+    from wizwalker.extensions.wizsprinter.wiz_navigator import toZoneDisplayName
+    mac_adapter.walk_last_stretch = True  # jump short of each door and walk in, as transit does
+    try:
+        result = await asyncio.wait_for(toZoneDisplayName([client], "WC " + place.lower()), 600)
+    except Exception as exc:  # noqa: BLE001
+        result = type(exc).__name__
+    finally:
+        mac_adapter.walk_last_stretch = False
+    zone = await client.zone_name()
+    sigils = await sigils_near(client, await client.body.position(), radius=1e6)
+    emit("team_up_test_arrived", zone=zone, result=str(result)[:80],
+         sigils=[[name, round(where.x), round(where.y), round(where.z)] for name, where in sigils[:8]])
+    queued = False
+    for name, where in sigils[:4]:
+        for _ in range(3):  # a mob can pull him into a duel on the way up
+            while await client.in_battle() or await client.is_loading():
+                await asyncio.sleep(1)
+            team_up["armed"] = {"objective": await read_objective(client) or "test", "at": time.time(), "zone": zone}
+            team_up["sigil"] = where
+            outcome = await approach_sigil_for_team_up(client, lambda xyz: type(client).teleport(client, xyz),
+                                                      client._team_up_original_send_key, name, where)
+            if outcome is True:
+                queued = True
+                break
+            if not await client.in_battle():
+                break  # no button at this one: try the next sigil
+        if queued:
+            break
+    if not queued:
+        emit("team_up_test_done", result="no Team Up button at any sigil here")
+        return
+    fights, was_in_battle = 0, False
+    while time.time() - started < TEAM_UP_TEST_MINUTES * 60 and state["stop"] is None:
+        await asyncio.sleep(1)
+        battle = await client.in_battle()
+        if battle and not was_in_battle:
+            fights += 1
+            emit("team_up_test_fight", number=fights)
+        was_in_battle = battle
+        if battle or team_up["waiting"]:
+            continue  # in the queue or walking to the first fight: team_up_wait has it
+        if not team_up.get("instance"):
+            emit("team_up_test_done", result="no team formed", fights=fights)
+            return
+        if await client.zone_name() != team_up["instance"]:
+            emit("team_up_test_done", result="left the instance", fights=fights)
+            return
+        if fights >= TEAM_UP_TEST_FIGHTS:
+            emit("team_up_test_done", result=f"fought {fights} team fights", fights=fights)
+            return
+        if not await is_free(client):
+            continue
+        await asyncio.sleep(3)  # the team gathers after a fight
+        team_up["joining"] = True
+        try:
+            joined = await join_team_fight(client, True)
+        finally:
+            team_up["joining"] = False
+        if not joined and not await client.in_battle():
+            emit("team_up_test_done", result="no next fight found", fights=fights)
+            return
+    emit("team_up_test_done", result="time limit", fights=fights)
 
 
 def marker_key(zone, where):
@@ -2376,6 +2488,9 @@ async def session(credentials) -> str:
                 await go_to_dorm(client, await client.stats.current_hitpoints())
         tasks = start_loops(client)
         guard = asyncio.create_task(contained(watchdog(client)), name="watchdog")
+        place = args.team_up_test or take_team_up_test_request()
+        if place and not state.get("team_up_test"):
+            state["team_up_test"] = asyncio.create_task(contained(team_up_test(client, place)), name="team_up_test")
         failures = []
         gone_since = None
         while not guard.done():
