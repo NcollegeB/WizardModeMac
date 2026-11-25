@@ -1563,6 +1563,22 @@ async def approach_sigil_for_team_up(client, original_teleport, original_send_ke
     return False
 
 
+ENTRANCE_WORDS = ("sigil", "door", "portal", "entrance", "dungeon", "tower", "gate")
+
+
+async def entrances_in_zone(client):
+    """Objects named like an entrance, nearest first (sigils_near looks for "sigil" only)."""
+    here = await client.body.position()
+    found = []
+    for entity in await client.get_base_entity_list():
+        with contextlib.suppress(Exception):
+            name = await (await entity.object_template()).object_name()
+            if any(word in name.lower() for word in ENTRANCE_WORDS):
+                where = await entity.location()
+                found.append((where.distance(here), name, where))
+    return [(name, where) for _, name, where in sorted(found, key=lambda f: f[0])]
+
+
 TEAM_UP_TEST_FIGHTS = 3
 TEAM_UP_TEST_MINUTES = 30
 TEAM_UP_TEST_FILE = os.path.join(os.path.dirname(os.path.abspath(args.events)), "team_up_test")
@@ -1609,10 +1625,14 @@ async def team_up_test(client, place):
             client.teleport = previous_teleport
     zone = await client.zone_name()
     sigils = await sigils_near(client, await client.body.position(), radius=1e6)
+    if not sigils:
+        # Some entrances are doors rather than "sigil" objects (Bastilla's in Firecat Alley,
+        # 2026-11-23): try what is named like an entrance, nearest first.
+        sigils = await entrances_in_zone(client)
     emit("team_up_test_arrived", zone=zone, result=str(result)[:80],
-         sigils=[[name, round(where.x), round(where.y), round(where.z)] for name, where in sigils[:8]])
+         sigils=[[name, round(where.x), round(where.y), round(where.z)] for name, where in sigils[:12]])
     queued = False
-    for name, where in sigils[:4]:
+    for name, where in sigils[:8]:
         for _ in range(3):  # a mob can pull him into a duel on the way up
             while await client.in_battle() or await client.is_loading():
                 await asyncio.sleep(1)
