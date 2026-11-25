@@ -27,14 +27,20 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     public var smartCombat: Bool
     /// How the combat planner weighs speed against safety: "auto", "fast", "safe" or "boss".
     public var combatMode: String
+    /// How he moves inside a zone: "jump" (one teleport), "hops" (short teleports that never
+    /// overshoot) or "walk" (on foot along the zone's paths, one jump where walking cannot get there).
+    public var travelMode: String
 
     public static let combatModes = ["auto", "fast", "safe", "boss"]
+    public static let travelModes = ["jump", "hops", "walk"]
+    public static let defaultTravelMode = "hops"
 
     public init(questing: Bool = true, combat: Bool = true, dialogue: Bool = true, sideQuests: Bool = true,
                 potions: Bool = true, healthGuard: Bool = true, restartFrozenGame: Bool = false,
                 teamUpAfterLoss: Bool = false,
                 spellTraining: Bool = false, spellTrainingDryRun: Bool = true,
-                autoEquip: Bool = false, autoEquipDryRun: Bool = true, smartCombat: Bool = true, combatMode: String = "auto") {
+                autoEquip: Bool = false, autoEquipDryRun: Bool = true, smartCombat: Bool = true, combatMode: String = "auto",
+                travelMode: String = EngineFlags.defaultTravelMode) {
         self.questing = questing; self.combat = combat; self.dialogue = dialogue; self.sideQuests = sideQuests
         self.potions = potions; self.healthGuard = healthGuard; self.restartFrozenGame = restartFrozenGame
         self.teamUpAfterLoss = teamUpAfterLoss
@@ -42,6 +48,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
         self.autoEquip = autoEquip; self.autoEquipDryRun = autoEquipDryRun
         self.smartCombat = smartCombat
         self.combatMode = EngineFlags.combatModes.contains(combatMode) ? combatMode : "auto"
+        self.travelMode = EngineFlags.travelModes.contains(travelMode) ? travelMode : EngineFlags.defaultTravelMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -61,6 +68,8 @@ public struct EngineFlags: Codable, Equatable, Sendable {
         smartCombat = try values.decodeIfPresent(Bool.self, forKey: .smartCombat) ?? true
         let mode = try values.decodeIfPresent(String.self, forKey: .combatMode) ?? "auto"
         combatMode = EngineFlags.combatModes.contains(mode) ? mode : "auto"
+        let travel = try values.decodeIfPresent(String.self, forKey: .travelMode) ?? EngineFlags.defaultTravelMode
+        travelMode = EngineFlags.travelModes.contains(travel) ? travel : EngineFlags.defaultTravelMode
     }
 
     /// Starting values for `Engine/engine.py`. The control file carries later changes.
@@ -72,6 +81,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
             + (spellTraining ? ["--spell-training"] : []) + (spellTrainingDryRun ? [] : ["--spell-training-live"])
             + (autoEquip ? ["--auto-equip"] : []) + (autoEquipDryRun ? [] : ["--auto-equip-live"])
             + (smartCombat ? [] : ["--no-smart-combat"]) + (combatMode == "auto" ? [] : ["--combat-mode", combatMode])
+            + (travelMode == EngineFlags.defaultTravelMode ? [] : ["--travel-mode", travelMode])
     }
 }
 
@@ -121,6 +131,7 @@ public struct EngineStatus: Codable, Equatable, Sendable {
     public var autoEquipNote: String?
     public var smartCombat: Bool?
     public var combatMode: String?
+    public var travelMode: String?
 
     /// The toggles a running engine reports, over `base` for any it does not report.
     public func flags(over base: EngineFlags) -> EngineFlags {
@@ -131,7 +142,8 @@ public struct EngineStatus: Codable, Equatable, Sendable {
                     spellTraining: spellTraining ?? base.spellTraining,
                     spellTrainingDryRun: spellTrainingDryRun ?? base.spellTrainingDryRun,
                     autoEquip: autoEquip ?? base.autoEquip, autoEquipDryRun: autoEquipDryRun ?? base.autoEquipDryRun,
-                    smartCombat: smartCombat ?? base.smartCombat, combatMode: combatMode ?? base.combatMode)
+                    smartCombat: smartCombat ?? base.smartCombat, combatMode: combatMode ?? base.combatMode,
+                    travelMode: travelMode ?? base.travelMode)
     }
 
     /// A status file left behind by an engine that has exited or died is not "running".

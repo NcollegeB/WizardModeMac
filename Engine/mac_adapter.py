@@ -358,8 +358,11 @@ import contextlib
 
 from wizwalker.client import Client
 
-MAX_TELEPORT_HOP = 10000.0
-_HOP_SETTLE_SECONDS = 1.0
+MAX_TELEPORT_HOP = 10000.0   # the longest single jump; the engine sets it from the travel mode (travel.py)
+FARTHEST_JUMP = 10000.0      # the server undoes jumps much longer than this
+# 3 s between hops, not 1. The 2026-11-25 trial in the Commons: hops 1 s apart lost the client
+# three times in 31 hops; hops 3 s apart, 131 hops without a loss (probe_travel.py).
+_HOP_SETTLE_SECONDS = 3.0
 _nav_vertices = {}
 _direct_teleport = Client.teleport
 
@@ -382,7 +385,7 @@ async def _zone_vertices(client):
 # hangs or dies (2026-11-24 05:32Z: door of Ravenwood 8 s after arriving).
 ZONE_SETTLE_SECONDS = 20.0
 REFUSED_HOLD_SECONDS = 8.0
-TELEPORT_GAP_SECONDS = 0.5
+TELEPORT_GAP_SECONDS = 3.0  # rapid teleports in a row are what costs clients (see _HOP_SETTLE_SECONDS)
 _settle = {"zone": None, "since": 0.0, "last": 0.0}
 
 
@@ -527,10 +530,11 @@ async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
         pass  # any trouble planning hops falls back to the plain teleport
     with contextlib.suppress(Exception):
         here = await self.body.position()
-        if here.distance(xyz) > MAX_TELEPORT_HOP * 1.2:
+        if here.distance(xyz) > max(MAX_TELEPORT_HOP, FARTHEST_JUMP) * 1.2:
             # No chain of hops reached within range. The server undoes a jump this long, and
             # the caller retrying it is how the client froze (2026-11-24, 36,000 units in
-            # Triton Avenue, three times in a row). Better not to move at all.
+            # Triton Avenue, three times in a row). Better not to move at all. (Hops that
+            # could not be chained end in one jump, as long as that is within the server's reach.)
             trail("teleport_too_far", distance=round(here.distance(xyz)), to=_short(xyz))
             _note_refusal(xyz)
             return
@@ -953,10 +957,41 @@ Client.send_key = _send_key_recorded
 _hop_teleport = Client.teleport
 
 
+_walking = {"on": False}
+
+
+async def _walk_instead(self, xyz):
+    """Travel mode "walk" (travel.py): walk there along the zone's paths. True when nothing
+    is left for a teleport to do (he arrived, or a duel, a loading screen or a door took over)."""
+    import travel
+    if travel.mode() != "walk" or walk_last_stretch or _walking["on"]:
+        return False
+    try:
+        here = await self.body.position()
+        if travel.flat(here, xyz) <= travel.WALK_FROM:
+            return False  # a lift out of the ground or a step onto an NPC: a teleport
+        import world_state
+        if await world_state.wait_out_scene(self):
+            trail("walk_skipped", reason="a scene is playing")
+            return True
+        _walking["on"] = True
+        try:
+            outcome = await travel.walk(self, xyz, trail)
+        finally:
+            _walking["on"] = False
+        trail("walked", outcome=outcome, at=_short(await self.body.position()), to=_short(xyz))
+        return outcome in ("arrived", "interrupted")
+    except Exception as exc:  # noqa: BLE001
+        trail("walk_failed", error=type(exc).__name__)
+        return False
+
+
 async def _teleport_recorded(self, xyz, *args, **kwargs):
     with contextlib.suppress(Exception):
         here = await self.body.position()
         trail("teleport", zone=await self.zone_name(), start=_short(here), to=_short(xyz), distance=round(here.distance(xyz)))
+    if await _walk_instead(self, xyz):
+        return None  # walked; what walking could not reach is left to the hops below
     if walk_last_stretch:
         # The navigator teleports straight onto zone doors. Landing on the door's trigger
         # mid-teleport lost the client three times at the same door (Ravenwood's exit,

@@ -219,6 +219,13 @@ struct EnginePanel: View {
                         Toggle(isOn: $session.flags.questing) {
                             OptionLabel(title: "Questing", detail: "Teleports to each quest goal", systemImage: "map.fill", school: .myth)
                         }
+                        Picker("Getting around", selection: $session.flags.travelMode) {
+                            Text("Teleport").tag("jump")
+                            Text("Short hops").tag("hops")
+                            Text("Walk").tag("walk")
+                        }
+                        .pickerStyle(.segmented).padding(.leading, 38)
+                        .help("Teleport: one jump straight to the goal. Short hops: teleports of at most 1,500 units that never overshoot. Walk: on foot along the zone's paths, with one jump where walking can't get there. Changes apply at once.")
                         Toggle(isOn: $session.flags.combat) {
                             OptionLabel(title: "Combat", detail: "Plays every duel by itself", systemImage: "flame.fill", school: .fire)
                         }

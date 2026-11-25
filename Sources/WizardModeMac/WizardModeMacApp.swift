@@ -72,7 +72,7 @@ struct WizardModeMain {
 }
 
 /// The same engine control as the window, for a terminal:
-/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off restartFrozenGame=on teamUpAfterLoss=on spellTraining=on spellTrainingDryRun=off autoEquip=on autoEquipDryRun=off smartCombat=off combatMode=auto|fast|safe|boss autoLogin=on]`,
+/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off restartFrozenGame=on teamUpAfterLoss=on spellTraining=on spellTrainingDryRun=off autoEquip=on autoEquipDryRun=off smartCombat=off combatMode=auto|fast|safe|boss travelMode=jump|hops|walk autoLogin=on]`,
 /// `--engine-set <name>=on|off ...`,
 /// `--engine-status`, `--engine-stop`.
 enum EngineCommand {
@@ -82,6 +82,9 @@ enum EngineCommand {
             let parts = argument.split(separator: "=").map(String.init)
             if parts.count == 2, parts[0] == "combatMode", EngineFlags.combatModes.contains(parts[1]) {
                 flags.combatMode = parts[1]; continue
+            }
+            if parts.count == 2, parts[0] == "travelMode", EngineFlags.travelModes.contains(parts[1]) {
+                flags.travelMode = parts[1]; continue
             }
             guard parts.count == 2, ["on", "off"].contains(parts[1]) else { continue }
             let value = parts[1] == "on"

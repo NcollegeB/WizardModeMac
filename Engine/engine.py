@@ -64,6 +64,7 @@ import auto_equip  # noqa: E402
 import deck_update  # noqa: E402
 import spell_training  # noqa: E402
 import world_state  # noqa: E402
+import travel  # noqa: E402
 
 from loguru import logger  # noqa: E402
 from wizwalker import XYZ, Keycode, utils  # noqa: E402
@@ -103,6 +104,8 @@ parser.add_argument("--combat-mode", default="auto", choices=["auto", "fast", "s
 parser.add_argument("--team-up-after-loss", action="store_true")
 parser.add_argument("--team-up-lost-to", metavar="OBJECTIVE",
                     help="count a loss on this objective that happened before the engine attached")
+parser.add_argument("--travel-mode", choices=travel.MODES, default=travel.DEFAULT,
+                    help="how he moves inside a zone: one jump, short hops, or on foot (travel.py)")
 parser.add_argument("--team-up-test", metavar="PLACE",
                     help="test aid: go to PLACE (a Wizard City street with a Team Up sigil), queue there and fight with the team")
 parser.add_argument("--until-objective-changes", action="store_true")
@@ -137,7 +140,18 @@ flags.update(spellTraining=args.spell_training, spellTrainingDryRun=not args.spe
 # Auto equip (auto_equip.py). Off unless asked for, and a dry run that only reports unless
 # --auto-equip-live is given or the control file says so.
 flags.update(autoEquip=args.auto_equip, autoEquipDryRun=not args.auto_equip_live)
-settings = {"combatMode": args.combat_mode}   # non-toggle choices from the front end
+settings = {"combatMode": args.combat_mode, "travelMode": args.travel_mode}   # non-toggle choices from the front end
+
+
+def apply_travel_mode(name) -> bool:
+    """Jump, hops or walk (travel.py): the longest single teleport follows the choice."""
+    changed = travel.set_mode(name)
+    mac_adapter.MAX_TELEPORT_HOP = travel.hop_limit()
+    settings["travelMode"] = travel.mode()
+    return changed
+
+
+apply_travel_mode(args.travel_mode)
 
 
 def emit(kind, **data):
@@ -188,6 +202,10 @@ def read_control(client):
     if isinstance(mode, str) and mode in ("auto", "fast", "safe", "boss") and mode != settings["combatMode"]:
         settings["combatMode"] = mode
         emit("combat_mode", mode=mode)
+    way = wanted.get("travelMode")
+    if isinstance(way, str) and way in travel.MODES and way != settings["travelMode"]:
+        apply_travel_mode(way)
+        emit("travel_mode", mode=way)
     changed = {k: bool(wanted[k]) for k in flags if k in wanted and bool(wanted[k]) != flags[k]}
     if changed:
         flags.update(changed)
@@ -293,7 +311,8 @@ async def go_to_dorm(client, health):
 
 _auto_quest_solo = Quester.auto_quest_solo
 WALK_IN_TRANSIT = os.environ.get("ENGINE_WALK_IN_TRANSIT", "1") == "1"
-TRANSIT_MODE = os.environ.get("ENGINE_TRANSIT", "jump")  # "jump": land short of doors and walk in; "walk": the nav graph
+# Passing through a zone: "jump" lands short of each door and walks in; "walk" follows the nav
+# graph. It follows the travel mode (travel.py) unless ENGINE_TRANSIT says otherwise.
 
 
 DORM = "WizardCity/Interiors/WC_Housing_Dorm_Interior"
@@ -706,7 +725,9 @@ def walking_teleport(client):
 
     async def walk(xyz, *_args, **_kwargs):
         zone = await client.zone_name()
-        if TRANSIT_MODE == "jump":
+        # ENGINE_TRANSIT overrides; otherwise transit follows the travel mode the user picked.
+        transit = os.environ.get("ENGINE_TRANSIT") or ("walk" if travel.mode() == "walk" else "jump")
+        if transit == "jump":
             # The user's choice (2026-11-25): teleporting is far faster than walking without a
             # mount. The jump lands short of the door it aims at and walks the last steps in,
             # which is what made the Ravenwood door safe on 11-24.
@@ -715,7 +736,17 @@ def walking_teleport(client):
                 await type(client).teleport(client, xyz)
             finally:
                 mac_adapter.walk_last_stretch = False
-            return
+            # The landing short of a door can fail: twice on 2026-11-25 at the Commons' gate to
+            # the Shopping District he ended up against a wall and stayed there. Then the rest
+            # of the way is walked along the graph.
+            try:
+                stranded = (await client.zone_name() == zone and not await client.is_loading()
+                            and not await client.in_battle() and (await client.body.position()).distance(xyz) > 600)
+            except Exception:
+                stranded = False
+            if not stranded:
+                return
+            mac_adapter.trail("transit_walks_the_rest", zone=zone, to=f"({xyz.x:.0f},{xyz.y:.0f})")
         try:
             if zone not in walkers:
                 walkers[zone] = await NavWalker.for_zone(client)
@@ -1542,6 +1573,28 @@ async def approach_sigil_for_team_up(client, original_teleport, original_send_ke
     return False
 
 
+ENTRANCE_WORDS = ("sigil", "door", "portal", "entrance", "dungeon", "tower", "gate")
+# Team Up entrances the navigator's map does not reach, from earlier runs' quest markers.
+# Lord Nightshade (2026-11-25): Triton Avenue's door to the Haunted Cave, then the sigil.
+TEAM_UP_ENTRANCES = {
+    "haunted cave": {"via": "triton avenue", "door": (-37005, 3289, 59),
+                     "zone": "WizardCity/WC_Streets/WC_HauntedCave", "sigil": (9156, 11552, -134)},
+}
+
+
+async def entrances_in_zone(client):
+    """Objects named like an entrance, nearest first (sigils_near looks for "sigil" only)."""
+    here = await client.body.position()
+    found = []
+    for entity in await client.get_base_entity_list():
+        with contextlib.suppress(Exception):
+            name = await (await entity.object_template()).object_name()
+            if any(word in name.lower() for word in ENTRANCE_WORDS):
+                where = await entity.location()
+                found.append((where.distance(here), name, where))
+    return [(name, where) for _, name, where in sorted(found, key=lambda f: f[0])]
+
+
 TEAM_UP_TEST_FIGHTS = 3
 TEAM_UP_TEST_MINUTES = 30
 TEAM_UP_TEST_FILE = os.path.join(os.path.dirname(os.path.abspath(args.events)), "team_up_test")
@@ -1571,22 +1624,67 @@ async def team_up_test(client, place):
     team_up["test"] = True
     flags["teamUpAfterLoss"] = True
     started = time.time()
-    await asyncio.sleep(3)
-    emit("team_up_test", place=place, zone=await client.zone_name())
+    await asyncio.sleep(8)  # time for a travel mode written to control.json just after the start
+    emit("team_up_test", place=place, zone=await client.zone_name(), travel=travel.mode())
     from wizwalker.extensions.wizsprinter.wiz_navigator import toZoneDisplayName
-    mac_adapter.walk_last_stretch = True  # jump short of each door and walk in, as transit does
+    # The way questing's transit goes: on foot in walk mode, else short of each door and walking in.
+    entrance = TEAM_UP_ENTRANCES.get(place.lower())
+    previous_teleport = client.__dict__.get("teleport")
+    client.teleport = walking_teleport(client)
+    # The walk leaves for the health guard below 70% (it hands over to questing, which is off
+    # here), so the guard stands aside for the trip; duels on the way still use potions.
+    guard_before, flags["healthGuard"] = flags["healthGuard"], False
     try:
-        result = await asyncio.wait_for(toZoneDisplayName([client], "WC " + place.lower()), 600)
+        if (not entrance or await client.zone_name() != entrance["zone"]) and await client.zone_name() not in known_travel_zones():
+            # The navigator's map does not know this zone (a cave, a dungeon street): start from
+            # the dorm, as travel_to_quest_zone does.
+            await go_to_dorm(client, await client.stats.current_hitpoints())
+            for _ in range(80):
+                if await client.zone_name() == DORM and not await client.is_loading():
+                    break
+                await asyncio.sleep(0.5)
+            await asyncio.sleep(3)
+            await leave_dorm(client)
+            for _ in range(80):
+                if await client.zone_name() not in (DORM, None) and not await client.is_loading():
+                    break
+                await asyncio.sleep(0.5)
+        if not entrance or await client.zone_name() != entrance["zone"]:
+            result = await asyncio.wait_for(toZoneDisplayName([client], "WC " + (entrance or {}).get("via", place).lower()), 600)
+            if entrance:
+                # The last door by hand: walked or jumped up to the way the travel mode says.
+                for _ in range(3):
+                    if await client.zone_name() == entrance["zone"]:
+                        break
+                    while await client.in_battle():
+                        await asyncio.sleep(1)
+                    await client.teleport(XYZ(*entrance["door"]))
+                    for _ in range(60):
+                        if await client.zone_name() == entrance["zone"] and not await client.is_loading():
+                            break
+                        await asyncio.sleep(0.5)
+        else:
+            result = "already there"
     except Exception as exc:  # noqa: BLE001
         result = type(exc).__name__
     finally:
-        mac_adapter.walk_last_stretch = False
+        flags["healthGuard"] = guard_before
+        if previous_teleport is None:
+            client.__dict__.pop("teleport", None)
+        else:
+            client.teleport = previous_teleport
     zone = await client.zone_name()
     sigils = await sigils_near(client, await client.body.position(), radius=1e6)
+    if entrance and zone == entrance["zone"]:
+        sigils = [(place, XYZ(*entrance["sigil"]))] + sigils
+    if not sigils:
+        # Some entrances are doors rather than "sigil" objects (Bastilla's in Firecat Alley,
+        # 2026-11-23): try what is named like an entrance, nearest first.
+        sigils = await entrances_in_zone(client)
     emit("team_up_test_arrived", zone=zone, result=str(result)[:80],
-         sigils=[[name, round(where.x), round(where.y), round(where.z)] for name, where in sigils[:8]])
+         sigils=[[name, round(where.x), round(where.y), round(where.z)] for name, where in sigils[:12]])
     queued = False
-    for name, where in sigils[:4]:
+    for name, where in sigils[:8]:
         for _ in range(3):  # a mob can pull him into a duel on the way up
             while await client.in_battle() or await client.is_loading():
                 await asyncio.sleep(1)
