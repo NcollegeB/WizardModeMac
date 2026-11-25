@@ -1013,16 +1013,24 @@ async def _card_graphical_spell(self, *, check_type: bool = False):
     shift = _card_shift["value"]
     pointer = await self.read_value_from_offset(_CARD_SPELL_OFFSET + (shift or 0), Primitive.int64)
     if shift is None and pointer:
-        # The first card seen settles where the field is.
+        # A card whose spell reads by name settles that the field is where it was. Only
+        # when three different cards fail that, and two agree on another place, is the
+        # field taken to have moved; a single odd window must not move it.
         if await _spell_name_at(self, pointer):
             _card_shift["value"] = 0
         else:
-            found = await _find_card_shift(self)
-            if found is not None:
-                _card_shift["value"] = found
-                trail("card_spell_offset_moved", offset=_CARD_SPELL_OFFSET + found)
-                scan_reports.append({"card_spell_offset": _CARD_SPELL_OFFSET + found})
-                pointer = await self.read_value_from_offset(_CARD_SPELL_OFFSET + found, Primitive.int64)
+            failed = _card_shift.setdefault("failed", set())
+            failed.add(await self.read_base_address())
+            if len(failed) >= 3:
+                found = await _find_card_shift(self)
+                votes = _card_shift.setdefault("votes", {})
+                if found is not None:
+                    votes[found] = votes.get(found, 0) + 1
+                    scan_reports.append({"card_spell_offset_candidate": _CARD_SPELL_OFFSET + found, "votes": votes[found]})
+                    if votes[found] >= 2:
+                        _card_shift["value"] = found
+                        trail("card_spell_offset_moved", offset=_CARD_SPELL_OFFSET + found)
+                        pointer = await self.read_value_from_offset(_CARD_SPELL_OFFSET + found, Primitive.int64)
     return _GraphicalSpell(self.hook_handler, pointer) if pointer else None
 
 
