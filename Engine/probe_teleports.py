@@ -6,6 +6,7 @@ between walkable points of the zone that are at least `min_distance` apart, one 
 five seconds later whether the server pulled him back.
 
 modes: "hook"  - the engine's teleport (the movement hook), as questing uses it
+       "hop"   - the same, in jumps of at most 1,500 units
        "place" - the engine's teleport with direct placement (write the position, then a
                  normal walk step; no hook involved)
 usage: probe_teleports.py [minutes] [gap_seconds] [min_distance] [mode]
@@ -80,6 +81,8 @@ async def main():
             print(f"RESULT mode={mode} outcome=not_in_safe_zone zone={zone}", flush=True)
             return
         mac_adapter.PLACE_DIRECTLY = mode == "place"
+        if mode == "hop":
+            mac_adapter.MAX_TELEPORT_HOP = 1500.0  # the user's idea: many short jumps instead of one long one
         zone, vertices = await mac_adapter._zone_vertices(c)
         print("attached", zone, "vertices", len(vertices), "mode", mode, flush=True)
         started = time.time()

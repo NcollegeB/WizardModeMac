@@ -11,7 +11,7 @@ main() {
     mkdir -p "$(dirname "$RESULTS")"
     i=0
     while [ "$i" -lt "$ROUNDS" ]; do
-        for mode in hook place; do
+        for mode in hook place hop; do
             log_in
             echo "$(date -u +%H:%M:%S) start mode=$mode" >> "$RESULTS"
             out="$("$ROOT/Tools/DeimosRuntime/run-engine.sh" Engine/probe_teleports.py "$MINUTES" 2.5 3000 "$mode" 2>&1 \
