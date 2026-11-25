@@ -22,7 +22,10 @@ import contextlib
 import heapq
 
 MODES = ("jump", "hops", "walk")
-DEFAULT = "walk"  # the only mode with no client lost so far (trial and live, 2026-11-25)
+# The user prefers teleporting ("the teleporting works much better"). Hops 3 s apart, counted
+# from the last jump, lost 1 client in about 170 jumps on 2026-11-25; walking lost none and
+# stays one click away in the app.
+DEFAULT = "hops"
 HOP_UNITS = 1500.0
 FARTHEST_JUMP = 10000.0
 WALK_FROM = 300.0      # nearer than this a move is always a teleport

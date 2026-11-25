@@ -33,7 +33,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
 
     public static let combatModes = ["auto", "fast", "safe", "boss"]
     public static let travelModes = ["jump", "hops", "walk"]
-    public static let defaultTravelMode = "walk"
+    public static let defaultTravelMode = "hops"
 
     public init(questing: Bool = true, combat: Bool = true, dialogue: Bool = true, sideQuests: Bool = true,
                 potions: Bool = true, healthGuard: Bool = true, restartFrozenGame: Bool = false,
