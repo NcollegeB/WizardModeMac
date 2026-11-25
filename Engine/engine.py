@@ -650,8 +650,18 @@ def _squash(text):
 
 
 def in_objective_zone(zone, objective):
-    """True when the objective's place ("... in Haunted Cave") is the zone he stands in."""
-    place = _squash((zone or "").split("/")[-1].replace("WC_", ""))
+    """True when the objective's place ("... in Haunted Cave") is the zone he stands in.
+
+    Inside a building the zone is a numbered part of the street ("WC_HauntedCave_T1"), and
+    a building is never only passed through, so every interior counts as the objective's.
+    (2026-11-25: Lord Nightshade's cave counted as a street to pass through, and he walked
+    into its wall for minutes instead of teleporting to the boss.)
+    """
+    if "/Interiors/" in (zone or ""):
+        return True
+    stem = (zone or "").split("/")[-1].replace("WC_", "")
+    stem = re.sub(r"_T\d+$", "", stem)
+    place = _squash(stem)
     return bool(place) and place in _squash(objective)
 
 
