@@ -62,7 +62,11 @@ async def to_safe_zone(c):
 
 
 async def main():
-    c = Client(utils.get_all_wizard_handles()[0])
+    handles = utils.get_all_wizard_handles()
+    if not handles:
+        print(f"RESULT mode={mode} outcome=no_client", flush=True)
+        return
+    c = Client(handles[0])
     started = None
     jumps = refused = snapped = 0
     outcome = "error"
