@@ -73,8 +73,15 @@ async def main():
     outcome = "error"
     try:
         await c.activate_hooks(wait_for_ready=False)
-        await c.mouse_handler.activate_mouseless()
-        await asyncio.sleep(3)
+        await c.mouse_handler.__aenter__()  # held for the whole run, as the engine does
+        for _ in range(60):  # the window tree is readable once the hooks have seen a frame
+            await asyncio.sleep(0.5)
+            try:
+                if await c.root_window.children() and await c.zone_name():
+                    break
+            except Exception:
+                pass
+        await asyncio.sleep(2)
         await mac_adapter.seed_ground_height(c)
         zone = await to_safe_zone(c)
         if zone not in SAFE:
@@ -118,7 +125,7 @@ async def main():
         print(f"RESULT mode={mode} outcome={outcome} seconds={seconds} jumps={jumps} refused={refused} pulled_back={snapped}", flush=True)
         if alive(c):
             try:
-                await c.mouse_handler.deactivate_mouseless()
+                await c.mouse_handler.__aexit__(None, None, None)
             except Exception:
                 pass
             try:

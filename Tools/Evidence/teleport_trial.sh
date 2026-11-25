@@ -17,9 +17,9 @@ main() {
             out="$("$ROOT/Tools/DeimosRuntime/run-engine.sh" Engine/probe_teleports.py "$MINUTES" 2.5 3000 "$mode" 2>&1 \
                 | grep -E "^RESULT|pulled back|attached")"
             echo "$out" | sed "s/^/$(date -u +%H:%M:%S) /" >> "$RESULTS"
-            # Anything but a clean run means the game is gone, frozen or not in the world:
-            # close it, so the next run starts from a fresh login.
-            echo "$out" | grep -q "outcome=alive" || { pkill -f WizardGraphicalClient.exe; sleep 5; }
+            # A lost or frozen game is closed, so the next run starts from a fresh login.
+            echo "$out" | grep -q -E "outcome=(client_died|no_client)" && { pkill -f WizardGraphicalClient.exe; sleep 5; }
+            echo "$out" | grep -q "^RESULT" || { pkill -f WizardGraphicalClient.exe; sleep 5; }
             sleep 10
         done
         i=$((i + 1))
