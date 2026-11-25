@@ -1686,7 +1686,7 @@ ENTRANCE_WORDS = ("sigil", "door", "portal", "entrance", "dungeon", "tower", "ga
 # Team Up entrances the navigator's map does not reach, from earlier runs' quest markers.
 # Lord Nightshade (2026-11-25): Triton Avenue's door to the Haunted Cave, then the sigil.
 TEAM_UP_ENTRANCES = {
-    "haunted cave": {"via": "triton avenue", "door": (-37005, 3289, 59),
+    "haunted cave": {"via": "triton avenue", "via_zone": "WizardCity/WC_Streets/WC_Triton", "door": (-37005, 3289, 59),
                      "zone": "WizardCity/WC_Streets/WC_HauntedCave", "sigil": (9156, 11552, -134)},
 }
 
@@ -1765,6 +1765,11 @@ async def team_up_test(client, place):
                 await asyncio.sleep(0.5)
         if not entrance or await client.zone_name() != entrance["zone"]:
             result = await asyncio.wait_for(toZoneDisplayName([client], "WC " + (entrance or {}).get("via", place).lower()), 600)
+            if entrance and await client.zone_name() != entrance["via_zone"]:
+                # The navigator did not get him to the street with the door: its coordinates mean
+                # nothing anywhere else (live 2026-11-25: a 32,840-unit "door" in the Shopping District).
+                emit("team_up_test_done", result=f"did not reach {entrance['via']}", zone=await client.zone_name())
+                return
             if entrance:
                 # The last door by hand: walked or jumped up to the way the travel mode says.
                 for _ in range(3):
