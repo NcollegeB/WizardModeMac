@@ -23,17 +23,25 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     public var autoEquip: Bool
     /// While on, auto equip only reports what it would put on and never opens the backpack.
     public var autoEquipDryRun: Bool
+    /// Not in Deimos: plan each round by enemy health, card damage and pips; skip traps and blades already up.
+    public var smartCombat: Bool
+    /// How the combat planner weighs speed against safety: "auto", "fast", "safe" or "boss".
+    public var combatMode: String
+
+    public static let combatModes = ["auto", "fast", "safe", "boss"]
 
     public init(questing: Bool = true, combat: Bool = true, dialogue: Bool = true, sideQuests: Bool = true,
                 potions: Bool = true, healthGuard: Bool = true, restartFrozenGame: Bool = false,
                 teamUpAfterLoss: Bool = false,
                 spellTraining: Bool = false, spellTrainingDryRun: Bool = true,
-                autoEquip: Bool = false, autoEquipDryRun: Bool = true) {
+                autoEquip: Bool = false, autoEquipDryRun: Bool = true, smartCombat: Bool = true, combatMode: String = "auto") {
         self.questing = questing; self.combat = combat; self.dialogue = dialogue; self.sideQuests = sideQuests
         self.potions = potions; self.healthGuard = healthGuard; self.restartFrozenGame = restartFrozenGame
         self.teamUpAfterLoss = teamUpAfterLoss
         self.spellTraining = spellTraining; self.spellTrainingDryRun = spellTrainingDryRun
         self.autoEquip = autoEquip; self.autoEquipDryRun = autoEquipDryRun
+        self.smartCombat = smartCombat
+        self.combatMode = EngineFlags.combatModes.contains(combatMode) ? combatMode : "auto"
     }
 
     public init(from decoder: Decoder) throws {
@@ -50,6 +58,9 @@ public struct EngineFlags: Codable, Equatable, Sendable {
         spellTrainingDryRun = try values.decodeIfPresent(Bool.self, forKey: .spellTrainingDryRun) ?? true
         autoEquip = try values.decodeIfPresent(Bool.self, forKey: .autoEquip) ?? false
         autoEquipDryRun = try values.decodeIfPresent(Bool.self, forKey: .autoEquipDryRun) ?? true
+        smartCombat = try values.decodeIfPresent(Bool.self, forKey: .smartCombat) ?? true
+        let mode = try values.decodeIfPresent(String.self, forKey: .combatMode) ?? "auto"
+        combatMode = EngineFlags.combatModes.contains(mode) ? mode : "auto"
     }
 
     /// Starting values for `Engine/engine.py`. The control file carries later changes.
@@ -60,6 +71,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
             + (teamUpAfterLoss ? ["--team-up-after-loss"] : [])
             + (spellTraining ? ["--spell-training"] : []) + (spellTrainingDryRun ? [] : ["--spell-training-live"])
             + (autoEquip ? ["--auto-equip"] : []) + (autoEquipDryRun ? [] : ["--auto-equip-live"])
+            + (smartCombat ? [] : ["--no-smart-combat"]) + (combatMode == "auto" ? [] : ["--combat-mode", combatMode])
     }
 }
 
@@ -107,6 +119,8 @@ public struct EngineStatus: Codable, Equatable, Sendable {
     public var autoEquipDryRun: Bool?
     /// The last thing auto equip did or found, for display.
     public var autoEquipNote: String?
+    public var smartCombat: Bool?
+    public var combatMode: String?
 
     /// The toggles a running engine reports, over `base` for any it does not report.
     public func flags(over base: EngineFlags) -> EngineFlags {
@@ -116,7 +130,8 @@ public struct EngineStatus: Codable, Equatable, Sendable {
                     teamUpAfterLoss: teamUpAfterLoss ?? base.teamUpAfterLoss,
                     spellTraining: spellTraining ?? base.spellTraining,
                     spellTrainingDryRun: spellTrainingDryRun ?? base.spellTrainingDryRun,
-                    autoEquip: autoEquip ?? base.autoEquip, autoEquipDryRun: autoEquipDryRun ?? base.autoEquipDryRun)
+                    autoEquip: autoEquip ?? base.autoEquip, autoEquipDryRun: autoEquipDryRun ?? base.autoEquipDryRun,
+                    smartCombat: smartCombat ?? base.smartCombat, combatMode: combatMode ?? base.combatMode)
     }
 
     /// A status file left behind by an engine that has exited or died is not "running".

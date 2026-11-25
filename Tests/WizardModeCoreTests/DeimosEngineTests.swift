@@ -32,6 +32,9 @@ final class DeimosEngineTests: XCTestCase {
                        "auto equip starts as a dry run")
         XCTAssertEqual(EngineFlags(autoEquip: true, autoEquipDryRun: false).launchArguments,
                        ["--questing", "--combat", "--dialogue", "--auto-equip", "--auto-equip-live"])
+        XCTAssertEqual(EngineFlags(smartCombat: false).launchArguments, ["--questing", "--combat", "--dialogue", "--no-smart-combat"])
+        XCTAssertEqual(EngineFlags(combatMode: "boss").launchArguments, ["--questing", "--combat", "--dialogue", "--combat-mode", "boss"])
+        XCTAssertEqual(EngineFlags(combatMode: "nonsense").combatMode, "auto")
     }
 
     func testAutoEquipIsOffAndDryByDefault() throws {
@@ -62,10 +65,12 @@ final class DeimosEngineTests: XCTestCase {
         let root = try temporaryDirectory()
         let engine = DeimosEngine(layout: .checkout(root), runDirectory: root.appendingPathComponent("run"))
         try engine.setFlags(EngineFlags(questing: true, combat: false, dialogue: true, sideQuests: false))
-        let object = try JSONSerialization.jsonObject(with: Data(contentsOf: engine.controlFile)) as? [String: Bool]
-        XCTAssertEqual(object, ["questing": true, "combat": false, "dialogue": true, "sideQuests": false, "potions": true, "healthGuard": true,
-                                "restartFrozenGame": false, "teamUpAfterLoss": false, "spellTraining": false, "spellTrainingDryRun": true,
-                                "autoEquip": false, "autoEquipDryRun": true])
+        let object = try JSONSerialization.jsonObject(with: Data(contentsOf: engine.controlFile)) as? [String: Any]
+        XCTAssertEqual(object?.filter { $0.key != "combatMode" } as? [String: Bool],
+                       ["questing": true, "combat": false, "dialogue": true, "sideQuests": false, "potions": true, "healthGuard": true,
+                        "restartFrozenGame": false, "teamUpAfterLoss": false, "spellTraining": false, "spellTrainingDryRun": true,
+                        "autoEquip": false, "autoEquipDryRun": true, "smartCombat": true])
+        XCTAssertEqual(object?["combatMode"] as? String, "auto")
         let older = try JSONDecoder().decode(EngineFlags.self, from: Data(#"{"questing": false, "combat": true, "dialogue": true, "sideQuests": true}"#.utf8))
         XCTAssertEqual(older, EngineFlags(questing: false), "settings saved before the potion toggle existed still load")
     }

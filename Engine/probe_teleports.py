@@ -1,62 +1,130 @@
-"""Experiment: do repeated long teleports alone kill the client?
+"""Experiment: how often does a teleport cost the client, by teleport method?
 
-Attaches, reads almost nothing, presses nothing but the teleport's own walk taps, and jumps
-between walkable points of the current zone that are far apart.
-usage: probe_teleports.py [minutes] [gap_seconds] [min_distance]
+Attaches, goes somewhere without mobs (Ravenwood, by the dorm), then for `minutes` jumps
+between walkable points of the zone that are at least `min_distance` apart, one jump every
+`gap` seconds, pressing nothing but the teleport's own walk taps. Every fifth jump checks
+five seconds later whether the server pulled him back.
+
+modes: "hook"  - the engine's teleport (the movement hook), as questing uses it
+       "hop"   - the same, in jumps of at most 1,500 units
+       "place" - the engine's teleport with direct placement (write the position, then a
+                 normal walk step; no hook involved)
+usage: probe_teleports.py [minutes] [gap_seconds] [min_distance] [mode]
+Prints one RESULT line at the end.
 """
 import asyncio, ctypes, os, random, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bootstrap  # noqa
 import mac_adapter
-from wizwalker import utils
+from wizwalker import XYZ, Keycode, utils
 from wizwalker.client import Client
+from src.utils import click_window_by_path
 
 minutes = float(sys.argv[1]) if len(sys.argv) > 1 else 4
 gap = float(sys.argv[2]) if len(sys.argv) > 2 else 2.5
 far = float(sys.argv[3]) if len(sys.argv) > 3 else 3000
-mode = sys.argv[4] if len(sys.argv) > 4 else "hook"  # "hook" = the engine's teleport, "body" = write the position, then a walk tap
+mode = sys.argv[4] if len(sys.argv) > 4 else "hook"
+SAFE = ("WizardCity/WC_Ravenwood", "WizardCity/WC_Hub")
+DORM = "WizardCity/Interiors/WC_Housing_Dorm_Interior"
+DORM_BUTTON = ["WorldView", "windowHUD", "compassAndTeleporterButtons", "GotoDormButton"]
+
+
+def alive(c):
+    return c.is_running() and bool(ctypes.windll.user32.IsWindow(c.window_handle))
+
+
+async def zone_change(c, before, seconds=40):
+    for _ in range(int(seconds * 4)):
+        await asyncio.sleep(0.25)
+        zone = await c.zone_name()
+        if zone not in (before, None) and not await c.is_loading():
+            await asyncio.sleep(20)  # the server refuses another zone change for a while
+            return zone
+    return await c.zone_name()
+
+
+async def to_safe_zone(c):
+    zone = await c.zone_name()
+    if zone in SAFE:
+        return zone
+    if zone != DORM:
+        await click_window_by_path(c, DORM_BUTTON, True)
+        zone = await zone_change(c, zone)
+    if zone == DORM:  # walk out of the dorm the way the engine does
+        await c.teleport(XYZ(29.56, 4.14, 0.0))
+        await asyncio.sleep(1)
+        await c.goto(70.15, 9.42)
+        await c.body.write_yaw(utils.calculate_perfect_yaw(XYZ(29.56, 4.14, 0.0), XYZ(70.15, 9.42, 0.0)))
+        started = time.time()
+        while not await c.is_loading() and await c.zone_name() == DORM and time.time() - started < 20:
+            await c.send_key(Keycode.S, 0.1)
+        zone = await zone_change(c, DORM)
+    return zone
 
 
 async def main():
-    c = Client(utils.get_all_wizard_handles()[0])
-    started = time.time()
-    jumps = refused = 0
+    handles = utils.get_all_wizard_handles()
+    if not handles:
+        print(f"RESULT mode={mode} outcome=no_client", flush=True)
+        return
+    c = Client(handles[0])
+    started = None
+    jumps = refused = snapped = 0
+    outcome = "error"
     try:
         await c.activate_hooks(wait_for_ready=False)
+        await c.mouse_handler.activate_mouseless()
         await asyncio.sleep(3)
         await mac_adapter.seed_ground_height(c)
+        zone = await to_safe_zone(c)
+        if zone not in SAFE:
+            print(f"RESULT mode={mode} outcome=not_in_safe_zone zone={zone}", flush=True)
+            return
+        mac_adapter.PLACE_DIRECTLY = mode == "place"
+        if mode == "hop":
+            mac_adapter.MAX_TELEPORT_HOP = 1500.0  # the user's idea: many short jumps instead of one long one
         zone, vertices = await mac_adapter._zone_vertices(c)
-        print("attached", zone, "vertices", len(vertices), flush=True)
+        print("attached", zone, "vertices", len(vertices), "mode", mode, flush=True)
+        started = time.time()
+        outcome = "alive"
         while time.time() - started < minutes * 60:
-            if not (c.is_running() and ctypes.windll.user32.IsWindow(c.window_handle)):
-                print(f"CLIENT DIED after {time.time() - started:.0f}s, jumps={jumps} refused={refused}", flush=True)
+            if not alive(c):
+                outcome = "client_died"
                 print("\n".join(mac_adapter.last_actions(8)), flush=True)
-                return
+                break
+            if await c.in_battle():
+                outcome = "pulled_into_duel"
+                break
             here = await c.body.position()
             choices = [v for v in vertices if far <= here.distance(v) <= 9000] or vertices
             target = random.choice(choices)
-            if mode == "body":
-                from wizwalker import Keycode
-                from wizwalker import utils as wu
-                await c.body.write_position(target)
-                await wu.timed_send_key(c.window_handle, Keycode.W, 0.05)
-                await asyncio.sleep(0.1)
-                await wu.timed_send_key(c.window_handle, Keycode.W, 0.05)
-            else:
-                await c.teleport(target)
+            await c.teleport(target)
             jumps += 1
             await asyncio.sleep(1.0)
+            if not alive(c):
+                continue
             landed = await c.body.position()
-            if jumps <= 5 or jumps % 20 == 0:
-                print(f"jump {jumps}: target ({target.x:.0f},{target.y:.0f},{target.z:.0f}) now ({landed.x:.0f},{landed.y:.0f},{landed.z:.0f})", flush=True)
             if landed.distance(target) > 400:
                 refused += 1
+            elif jumps % 5 == 0:
+                await asyncio.sleep(5)
+                later = await c.body.position()
+                if later.distance(target) > 400:
+                    snapped += 1
+                    print(f"jump {jumps}: pulled back to ({later.x:.0f},{later.y:.0f},{later.z:.0f})", flush=True)
             await asyncio.sleep(gap)
-        print(f"ALIVE after {minutes} min, jumps={jumps} refused={refused}", flush=True)
     finally:
-        try:
-            await c.close(); print("detached", flush=True)
-        except Exception as exc:
-            print("close failed", repr(exc)[:100], flush=True)
+        seconds = round(time.time() - started) if started else 0
+        print(f"RESULT mode={mode} outcome={outcome} seconds={seconds} jumps={jumps} refused={refused} pulled_back={snapped}", flush=True)
+        if alive(c):
+            try:
+                await c.mouse_handler.deactivate_mouseless()
+            except Exception:
+                pass
+            try:
+                await c.close()
+                print("detached", flush=True)
+            except Exception as exc:
+                print("close failed", repr(exc)[:100], flush=True)
 
 asyncio.run(main())

@@ -1,0 +1,328 @@
+"""Offline tests for Engine/combat_brain.py (the round planner).
+
+Card numbers are Wizard's real spells, read from the installed game's spell files.
+Run: python3 -m unittest discover -s Tests/EngineTests
+"""
+import os
+import sys
+import time
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "Engine"))
+import combat_brain as b  # noqa: E402
+
+DEATH_TRAP = b.Modifier(101, "modify_incoming_damage", 40, "Death")
+FEINT = b.Modifier(102, "modify_incoming_damage", 70, "All")
+FEINT_SELF = b.Modifier(102, "modify_incoming_damage", 30, "All")
+DEATHBLADE = b.Modifier(201, "modify_outgoing_damage", 35, "Death")
+
+
+def sprite(): return b.Card("ds", "Dark Sprite", "damage", 85, 65, "Death", pips=1, accuracy=.85)
+def ghoul(): return b.Card("g", "Ghoul", "damage", 160, 160, "Death", pips=2, accuracy=.85, drain=.5)
+def banshee(): return b.Card("bs", "Banshee", "damage", 275, 245, "Death", pips=3, accuracy=.85)
+def wave(dmg=100): return b.Card("w", "Wave", "damage", dmg, dmg, "Death", aoe=True, pips=1, accuracy=.85)
+def trap(): return b.Card("t", "Death Trap", "trap", places=DEATH_TRAP, pips=0)
+def feint(): return b.Card("f", "Feint", "trap", places=FEINT, self_mod=FEINT_SELF, pips=1)
+def blade(): return b.Card("bl", "Deathblade", "blade", places=DEATHBLADE, pips=0)
+def pixie(): return b.Card("p", "Pixie", "heal", pips=2)
+
+
+def me(pips=1, hp=500, max_hp=500, mods=()):
+    return b.Member("me", "Wizard", hp, max_hp, modifiers=list(mods), pips=pips)
+
+
+def foe(name, hp, max_hp=None, boss=False, mods=()):
+    return b.Member(name, name, hp, max_hp or max(hp, 300), boss, list(mods))
+
+
+def plan(m, foes, hand, mode="auto", **kw):
+    return b.plan_round(m, foes, hand, b.MODES[mode], **kw)
+
+
+def said(p):
+    return (p.action, p.card.name if p.card else None, p.target.name if p.target else None)
+
+
+class NoWastedBuffs(unittest.TestCase):
+    def test_reported_fight_never_retraps_the_same_enemy(self):
+        """One enemy already trapped, three traps in hand: the old code trapped it again and again."""
+        for pips in (0, 1, 2):
+            for mode in b.MODES:
+                p = plan(me(pips), [foe("Skeleton", 300, mods=[DEATH_TRAP]), foe("Wraith", 320)],
+                         [trap(), trap(), trap(), sprite()], mode)
+                self.assertNotEqual(said(p), ("trap", "Death Trap", "Skeleton"), (pips, mode, p.options))
+
+    def test_user_example_135_health_minion(self):
+        """A 135-health minion: trapping it three times wastes turns. Ghoul (160) finishes it outright."""
+        hand = [trap(), trap(), trap(), sprite(), ghoul()]
+        p = plan(me(2), [foe("Minion", 135), foe("Other", 300)], hand)
+        self.assertEqual(said(p), ("attack", "Ghoul", "Minion"))
+        self.assertEqual(p.reason, "finishes this enemy")
+        trapped = plan(me(1), [foe("Minion", 135, mods=[DEATH_TRAP]), foe("Other", 300)], hand)
+        self.assertNotEqual(said(trapped)[2:], ("Minion",) if trapped.action == "trap" else ("-",))
+        self.assertEqual(said(trapped), ("attack", "Dark Sprite", "Minion"))   # use the trap that is there
+
+    def test_user_example_spare_trap_goes_on_the_other_enemy(self):
+        """No pips for Ghoul yet: the free trap goes on the enemy that will still be
+        standing, not on the minion that dies to the next hit anyway."""
+        hand = [trap(), trap(), trap(), sprite(), sprite(), ghoul()]
+        for pips in (0, 1):
+            p = plan(me(pips), [foe("Minion", 135), foe("Other", 300)], hand)
+            self.assertEqual(said(p), ("trap", "Death Trap", "Other"), pips)
+        p = plan(me(0), [foe("Minion", 135, mods=[DEATH_TRAP]), foe("Other", 300)], hand)
+        self.assertEqual(said(p), ("trap", "Death Trap", "Other"))
+
+    def test_no_trap_on_an_enemy_the_next_hit_kills(self):
+        """Live fight: a Haunted Minion at 38 got a Death Trap while Ghoul waited for its pip."""
+        p = plan(me(1), [foe("Haunted Minion", 38, 135)], [trap(), ghoul()])
+        self.assertNotEqual(p.action, "trap")
+
+    def test_no_buff_when_the_plain_hit_kills(self):
+        p = plan(me(1), [foe("Skeleton", 300), foe("Wraith", 60)], [blade(), trap(), sprite()])
+        self.assertEqual(said(p), ("attack", "Dark Sprite", "Wraith"))
+
+    def test_blade_not_recast(self):
+        p = plan(me(0, mods=[DEATHBLADE]), [foe("A", 900)], [blade(), sprite()])
+        self.assertNotEqual(p.action, "blade")
+
+
+class DeadCards(unittest.TestCase):
+    """Live fight vs Foulgaze: seven traps and blades already in play, so it passed for six rounds."""
+
+    def test_traps_on_every_enemy_and_blades_already_up_are_discarded(self):
+        boss = foe("Foulgaze", 507, 550, boss=True, mods=[DEATH_TRAP])
+        h = me(5, mods=[DEATHBLADE])
+        hand = [trap(), trap(), trap(), blade(), blade(), feint(), trap()]
+        dead = b.dead_cards(h, [boss], hand)
+        self.assertEqual(sorted(c.name for c in dead), ["Death Trap"] * 4 + ["Deathblade"] * 2)
+        self.assertNotIn("Feint", [c.name for c in dead])
+
+    def test_extra_copies_go_only_when_no_attack_in_hand(self):
+        hand = [trap(), trap(), feint(), feint()]
+        self.assertEqual(sorted(c.name for c in b.dead_cards(me(), [foe("A", 400)], hand)), ["Death Trap", "Feint"])
+        self.assertEqual(b.dead_cards(me(), [foe("A", 400)], hand + [sprite()]), [])
+
+    def test_flee_only_with_no_attack_and_an_empty_deck(self):
+        self.assertTrue(b.out_of_attacks([trap(), blade()], 0))
+        self.assertFalse(b.out_of_attacks([trap(), sprite()], 0))
+        self.assertFalse(b.out_of_attacks([trap(), blade()], 3))
+        self.assertFalse(b.out_of_attacks([trap(), blade()], None))   # unreadable: don't flee
+        self.assertFalse(b.out_of_attacks([], 0))                     # empty read: don't flee
+
+    def test_attacks_and_heals_are_never_discarded(self):
+        hand = [sprite(), sprite(), pixie(), pixie(), ghoul()]
+        self.assertEqual(b.dead_cards(me(), [foe("A", 400)], hand), [])
+
+
+class PipsAndSetUp(unittest.TestCase):
+    def test_bank_a_pip_with_a_free_trap_when_ghoul_is_next(self):
+        """1 pip: Dark Sprite now leaves 1 pip next round (no Ghoul). A free trap now
+        means a trapped Ghoul next round: 160 x 1.4 beats 85 + 85."""
+        p = plan(me(1), [foe("A", 400)], [trap(), sprite(), ghoul()])
+        self.assertEqual(said(p), ("trap", "Death Trap", "A"))
+
+    def test_saves_pips_for_banshee_on_a_big_boss(self):
+        """User question, Foulgaze at 550: why Ghoul instead of saving for Banshee (3 pips)?
+        With 2 pips the free trap now banks the third pip; next round is a trapped Banshee."""
+        boss = foe("Foulgaze", 550, 550, boss=True)
+        boss.taken = {"death": 0.5}
+        p = plan(me(2), [boss], [ghoul(), banshee(), trap(), sprite()])
+        self.assertNotEqual(p.card.name if p.card else None, "Ghoul")
+        p = plan(me(3), [boss], [ghoul(), banshee(), sprite()])
+        self.assertEqual(said(p), ("attack", "Banshee", "Foulgaze"))
+
+    def test_boss_gets_set_up_for_a_big_hit(self):
+        p = plan(me(1), [foe("Boss", 1200, boss=True)], [trap(), blade(), sprite(), banshee()], "boss")
+        self.assertIn(p.action, ("trap", "blade"))
+
+    def test_fast_mode_hits_now(self):
+        p = plan(me(1), [foe("Boss", 1200, boss=True)], [trap(), blade(), sprite(), banshee()], "fast")
+        self.assertEqual(p.action, "attack")
+
+    def test_boss_mode_clears_a_killable_minion_first(self):
+        p = plan(me(2), [foe("Boss", 1500, boss=True), foe("Minion", 120)], [trap(), blade(), ghoul()], "boss")
+        self.assertEqual(said(p), ("attack", "Ghoul", "Minion"))
+
+
+class Targets(unittest.TestCase):
+    def test_focus_the_enemy_that_dies_sooner(self):
+        p = plan(me(1), [foe("Big", 500), foe("Hurt", 150)], [sprite()])
+        self.assertEqual(said(p), ("attack", "Dark Sprite", "Hurt"))
+
+    def test_kill_check_uses_the_lowest_roll(self):
+        # Dark Sprite averages 85 but can roll 65: an 80-health enemy is not a sure kill
+        self.assertFalse(b.kills(sprite(), me(), foe("A", 80)))
+        self.assertTrue(b.kills(sprite(), me(), foe("A", 60)))
+
+    def test_traps_and_blades_multiply(self):
+        dmg = b.estimate_damage(ghoul(), me(mods=[DEATHBLADE]), foe("A", 900, mods=[DEATH_TRAP]))
+        self.assertAlmostEqual(dmg, 160 * 1.35 * 1.4)
+
+    def test_other_school_trap_ignored_universal_counted(self):
+        storm = b.Modifier(9, "modify_incoming_damage", 25, "Storm")
+        self.assertAlmostEqual(b.estimate_damage(ghoul(), me(), foe("A", 900, mods=[storm, FEINT])), 160 * 1.7)
+
+    def test_identical_trap_matched_without_template_id(self):
+        self.assertTrue(b.has_same([b.Modifier(None, "modify_incoming_damage", 40, "death")], DEATH_TRAP))
+        self.assertFalse(b.has_same([FEINT], DEATH_TRAP))
+
+
+class LearnedResistance(unittest.TestCase):
+    """Live fight: a trapped Ghoul did 113 to Bastilla against about 224 expected."""
+
+    def test_learning_blends_and_clamps(self):
+        self.assertAlmostEqual(b.learn_taken(None, 224, 113), 113 / 224)
+        self.assertAlmostEqual(b.learn_taken(0.5, 100, 100), 0.75)
+        self.assertEqual(b.learn_taken(None, 100, 1000), 2.5)
+        self.assertEqual(b.learn_taken(0.6, 100, 0), 0.6)          # a miss teaches nothing
+        self.assertIsNone(b.learn_taken(None, 0, 50))
+
+    def test_resisting_enemy_is_not_a_sure_kill(self):
+        boss = foe("Bastilla", 150, 440, boss=True)
+        self.assertTrue(b.kills(ghoul(), me(), boss))
+        boss.taken = {"death": 0.5}
+        self.assertFalse(b.kills(ghoul(), me(), boss))
+        self.assertAlmostEqual(b.estimate_damage(ghoul(), me(), boss), 80)
+
+    def test_focus_shifts_to_the_enemy_that_takes_damage(self):
+        tough = foe("Tough", 200)
+        tough.taken = {"death": 0.4}
+        p = plan(me(1), [tough, foe("Soft", 260)], [sprite()])
+        self.assertEqual(said(p), ("attack", "Dark Sprite", "Soft"))
+
+
+class AreaAttacks(unittest.TestCase):
+    def test_area_attack_with_several_enemies(self):
+        p = plan(me(1), [foe("A", 300), foe("B", 300), foe("C", 300)], [wave(80), sprite()])
+        self.assertEqual(p.action, "aoe")
+
+    def test_single_hit_against_one_enemy(self):
+        p = plan(me(1), [foe("A", 300)], [wave(70), sprite()])
+        self.assertEqual(said(p), ("attack", "Dark Sprite", "A"))
+
+
+class HealingAndModes(unittest.TestCase):
+    def test_heal_under_the_mode_line(self):
+        hand = [pixie(), sprite()]
+        self.assertEqual(plan(me(2, hp=190), [foe("A", 500)], hand).action, "heal")            # 38% < 40%
+        self.assertEqual(plan(me(2, hp=240), [foe("A", 500)], hand).action, "attack")          # 48%
+        self.assertEqual(plan(me(2, hp=240), [foe("A", 500)], hand, "safe").action, "heal")    # safe heals at 55%
+        self.assertEqual(plan(me(2, hp=190), [foe("A", 500)], hand, "fast").action, "attack")  # fast waits to 30%
+
+    def test_heal_early_when_hits_are_big(self):
+        """Live fight: Bastilla hit for about 190 a round; waiting for 40% left Wizard dead."""
+        hand = [pixie(), sprite()]
+        hurt = me(2, hp=318, max_hp=621)
+        hurt.incoming = 190                    # 51% health, but two such hits would kill
+        self.assertEqual(plan(hurt, [foe("Bastilla", 327, 440, boss=True)], hand).action, "heal")
+        hurt.incoming = 100
+        self.assertEqual(plan(hurt, [foe("Bastilla", 327, 440, boss=True)], hand).action, "attack")
+
+    def test_potion_only_when_the_next_round_could_kill(self):
+        """The user's rule: drink only if Wizard would be one-shot."""
+        boss = [foe("Bastilla", 400, 440, boss=True)]
+        h = me(1, hp=180, max_hp=621)
+        h.potions, h.incoming = 2, 190
+        self.assertEqual(plan(h, boss, [sprite()]).action, "potion")
+        h.incoming = 150                                   # would survive: keep fighting
+        self.assertEqual(plan(h, boss, [sprite()]).action, "attack")
+        h.incoming, h.potions = 190, 0.5                   # flask not full
+        self.assertNotEqual(plan(h, boss, [sprite()]).action, "potion")
+
+    def test_heal_card_before_potion_and_kill_before_potion(self):
+        h = me(2, hp=180, max_hp=621)
+        h.potions, h.incoming = 2, 190
+        self.assertEqual(plan(h, [foe("A", 400)], [pixie(), sprite()]).action, "heal")
+        self.assertEqual(said(plan(h, [foe("A", 50)], [sprite()])), ("attack", "Dark Sprite", "A"))
+        self.assertEqual(plan(h, [foe("A", 50), foe("B", 400)], [sprite()]).action, "potion")
+
+    def test_finish_a_kill_before_healing_unless_critical(self):
+        hand = [pixie(), sprite()]
+        self.assertEqual(said(plan(me(2, hp=170), [foe("A", 50)], hand)), ("attack", "Dark Sprite", "A"))
+        self.assertEqual(plan(me(2, hp=100), [foe("A", 50)], hand).action, "heal")
+
+    def test_safe_mode_shields_without_a_heal(self):
+        shield = b.Card("ds", "Death Shield", "ward", places=b.Modifier(301, "modify_incoming_damage", -80, "Death"), pips=0)
+        self.assertEqual(plan(me(1, hp=200), [foe("A", 500)], [shield, sprite()], "safe").action, "ward")
+        self.assertNotEqual(plan(me(1, hp=200), [foe("A", 500)], [shield, sprite()]).action, "ward")
+
+    def test_safe_mode_avoids_feint(self):
+        p = plan(me(1), [foe("A", 900)], [feint(), sprite(), ghoul()], "safe")
+        self.assertNotEqual(p.card.name if p.card else None, "Feint")
+
+    def test_mode_lookup(self):
+        self.assertEqual(b.get_mode("BOSS").name, "boss")
+        self.assertEqual(b.get_mode("nonsense").name, "auto")
+        self.assertEqual(b.get_mode(None).name, "auto")
+
+
+class Limits(unittest.TestCase):
+    def test_only_actions_the_config_can_cast(self):
+        p = plan(me(1), [foe("A", 400)], [trap(), sprite(), ghoul()], allowed=frozenset({"attack"}))
+        self.assertEqual(p.action, "attack")
+
+    def test_unknown_damage_defers_to_stock(self):
+        odd = b.Card("x", "Odd", "damage", None)
+        self.assertEqual(plan(me(1), [foe("A", 400)], [odd, sprite()]).action, "defer")
+
+    def test_full_hand_four_enemies_three_rounds_is_quick(self):
+        hand = [trap(), blade(), sprite(), ghoul(), banshee(), feint(), wave()]
+        foes = [foe("A", 400), foe("B", 450), foe("C", 500), foe("Boss", 2000, boss=True)]
+        start = time.time()
+        p = plan(me(3), foes, hand, "boss")
+        self.assertLess(time.time() - start, 2.0)
+        self.assertNotEqual(p.action, "defer")
+
+
+class Situations(unittest.TestCase):
+    """A sweep of common fight situations (user: make sure it handles most of them)."""
+
+    def test_three_enemies_kills_the_one_it_can_and_never_retraps(self):
+        foes = [foe("A", 400, mods=[DEATH_TRAP]), foe("B", 60), foe("C", 350)]
+        p = plan(me(1), foes, [trap(), sprite(), sprite()])
+        self.assertEqual(said(p), ("attack", "Dark Sprite", "B"))
+
+    def test_enemy_shield_steers_the_hit_elsewhere(self):
+        shield = b.Modifier(301, "modify_incoming_damage", -80, "Death")
+        p = plan(me(2), [foe("Shielded", 200, mods=[shield]), foe("Open", 220)], [ghoul(), sprite()])
+        self.assertEqual(p.target.name, "Open")
+
+    def test_weak_to_death_enemy_becomes_a_kill(self):
+        weak = foe("Weak", 200)
+        weak.taken = {"death": 1.4}                     # 160 x 1.4 = 224
+        p = plan(me(2), [weak, foe("Other", 300)], [ghoul(), sprite()])
+        self.assertEqual(said(p), ("attack", "Ghoul", "Weak"))
+        self.assertEqual(p.reason, "finishes this enemy")
+
+    def test_power_pips_make_banshee_affordable(self):
+        # 1 normal + 1 power pip = 3 for a school spell: Banshee now
+        p = plan(me(3), [foe("Boss", 900, boss=True)], [banshee(), ghoul(), sprite()])
+        self.assertEqual(p.card.name, "Banshee")
+
+    def test_low_health_heals_before_anything_with_two_enemies(self):
+        h = me(2, hp=200, max_hp=702)
+        h.incoming = 150
+        p = plan(h, [foe("A", 300), foe("B", 300)], [pixie(), banshee(), ghoul(), trap()])
+        self.assertEqual(p.action, "heal")
+
+    def test_kill_shot_beats_saving_pips(self):
+        p = plan(me(2), [foe("Hurt", 150, 500)], [ghoul(), banshee(), trap()])
+        self.assertEqual(said(p), ("attack", "Ghoul", "Hurt"))
+
+    def test_saving_beats_a_chip_that_kills_nothing(self):
+        p = plan(me(2), [foe("Big", 700, boss=True)], [ghoul(), banshee(), trap(), sprite()], "boss")
+        self.assertNotEqual(p.card.name if p.card else None, "Dark Sprite")
+
+    def test_clogged_hand_recasts_a_free_trap_instead_of_passing(self):
+        """Live vs Lord Nightshade: Death Traps already on him, passed ten rounds, never drew Banshee."""
+        boss = foe("Lord Nightshade", 534, 690, boss=True, mods=[DEATH_TRAP])
+        p = plan(me(7, hp=600, max_hp=732), [boss], [trap(), trap(), trap()])
+        self.assertEqual(said(p), ("trap", "Death Trap", "Lord Nightshade"))
+        self.assertIn("draw", p.reason)
+
+    def test_empty_deck_dead_hand_flees(self):
+        self.assertTrue(b.out_of_attacks([trap(), blade(), feint()], 0))
+
+
+if __name__ == "__main__":
+    unittest.main()

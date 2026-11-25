@@ -961,3 +961,164 @@ async def _maybe_text_with_inline(self, *, check_type: bool = False) -> str:
 
 
 _Window.maybe_text = _maybe_text_with_inline
+
+
+# --- 12. the hand on newer client builds ------------------------------------------------
+#
+# r815378 (2026-11-25): every duel was passed from the first round. This build has an
+# eighth card window whose visible flag is set while it holds no spell. wizwalker counts
+# every visible card window as a card, and the combat code waits for each card's spell
+# with a time limit, so one empty slot made the whole hand read time out and come back
+# empty. Here a card window counts only when it holds a spell. The spell pointer itself is
+# still at 1104 on r815378; in case a later build moves it, a pointer that does not lead
+# to a readable spell name makes the engine look for the field nearby.
+from wizwalker.combat.handler import CombatHandler as _CombatHandler
+from wizwalker.combat.card import CombatCard as _CombatCard
+from wizwalker.memory.memory_objects.enums import WindowFlags as _WindowFlags
+from wizwalker.memory.memory_objects.window import Window as _DuelWindow
+from wizwalker.memory.memory_objects.spell import DynamicGraphicalSpell as _GraphicalSpell
+from wizwalker.memory.memory_objects.combat_participant import DynamicCombatParticipant as _Participant
+
+# Where a card window keeps the pointer to its spell. 1104 up to r814545; on r815378 the
+# spell sits 8 bytes further on (a duel timeline on 2026-11-25: 1104 held 0 while 1112 held
+# "Heartbeat" whenever the card was on screen), and the greyed-out flag with it.
+_CARD_SPELL_OFFSETS = (1104, 1112)
+_CARD_GRAYED_OFFSET = 1208
+_card_field = {"spell": None}
+scan_reports = []  # read by the engine for its combat report
+
+
+async def _spell_name_at(window, pointer):
+    """The spell's name if `pointer` leads to a spell, else None."""
+    if not 0x10000 < pointer < 0x7FFFFFFFFFFF:
+        return None
+    try:
+        template = await _GraphicalSpell(window.hook_handler, pointer).spell_template()
+        name = await template.name() if template else None
+    except Exception:
+        return None
+    if name and len(name) < 80 and name.isprintable():
+        return name
+    return None
+
+
+async def _card_graphical_spell(self, *, check_type: bool = False):
+    if check_type and await self.maybe_read_type_name() != "SpellCheckBox":
+        raise ValueError("This object is not a SpellCheckBox.")
+    learned = _card_field["spell"]
+    order = [learned] + [o for o in _CARD_SPELL_OFFSETS if o != learned] if learned else list(_CARD_SPELL_OFFSETS)
+    for offset in order:
+        pointer = await self.read_value_from_offset(offset, Primitive.int64)
+        if not pointer:
+            continue
+        if offset == learned:
+            return _GraphicalSpell(self.hook_handler, pointer)
+        name = await _spell_name_at(self, pointer)
+        if name:
+            _card_field["spell"] = offset
+            trail("card_spell_field", offset=offset, spell=name)
+            scan_reports.append({"card_spell_offset": offset, "spell": name})
+            return _GraphicalSpell(self.hook_handler, pointer)
+    return None
+
+
+async def _card_spell_grayed(self, *, check_type: bool = False):
+    if check_type and await self.maybe_read_type_name() != "SpellCheckBox":
+        raise ValueError("This object is not a SpellCheckBox.")
+    moved = (_card_field["spell"] or _CARD_SPELL_OFFSETS[0]) - _CARD_SPELL_OFFSETS[0]
+    return await self.read_value_from_offset(_CARD_GRAYED_OFFSET + moved, Primitive.bool)
+
+
+# The duel members' windows (CombatantDataControl) moved their pointer to the
+# CombatParticipant the same way: 1888 before, 8 bytes on in the same duels where the card
+# spell sat at 1112 (2026-11-25: every member's health and pips read as garbage). A pointer
+# is taken as a participant when its hand size (1 to 8, at either of its two known places)
+# reads sensibly.
+_PARTICIPANT_POINTER_OFFSETS = (1888, 1896)
+_participant_field = {"offset": None}
+
+
+async def _plausible_participant(window, pointer):
+    if not 0x10000 < pointer < 0x7FFFFFFFFFFF:
+        return False
+    try:
+        old = await window.read_typed(pointer + _OLD_MAX_HAND_SIZE, Primitive.int32)
+        new = await window.read_typed(pointer + _OLD_MAX_HAND_SIZE + _PARTICIPANT_SHIFT, Primitive.int32)
+    except Exception:
+        return False
+    return 1 <= old <= 8 or 1 <= new <= 8
+
+
+async def _combat_participant(self, *, check_type: bool = False):
+    if check_type and await self.maybe_read_type_name() != "CombatantDataControl":
+        raise ValueError("This object is not a CombatantDataControl.")
+    learned = _participant_field["offset"]
+    order = [learned] + [o for o in _PARTICIPANT_POINTER_OFFSETS if o != learned] if learned else list(_PARTICIPANT_POINTER_OFFSETS)
+    for offset in order:
+        pointer = await self.read_value_from_offset(offset, Primitive.int64)
+        if not pointer:
+            continue
+        if offset == learned or await _plausible_participant(self, pointer):
+            if offset != learned:
+                _participant_field["offset"] = offset
+                trail("participant_field", offset=offset)
+                scan_reports.append({"participant_offset": offset})
+            return _Participant(self.hook_handler, pointer)
+    return None
+
+
+async def _cards_holding_spells(self):
+    """CombatHandler.get_cards, counting only card windows that hold a spell.
+
+    wizwalker keeps the card windows it found for the rest of the duel. If they were
+    replaced (a team duel in a dungeon showed no cards at all for a whole fight on
+    2026-11-25), the kept ones never hold a spell again, so with nothing found they are
+    looked up afresh, at most every two seconds.
+    """
+    cards = []
+    for attempt in range(2):
+        for box in (await self._get_card_windows())[::-1]:  # windows run right to left
+            with contextlib.suppress(Exception):
+                if _WindowFlags.visible in await box.flags() and await box.maybe_graphical_spell() is not None:
+                    cards.append(_CombatCard(self, box))
+        if cards or attempt or time.time() - getattr(self, "_cards_refreshed", 0.0) < 2.0:
+            break
+        self._cards_refreshed = time.time()
+        self._spell_check_boxes = None
+    return cards
+
+
+async def _windows_below(window, predicate, found, depth=0):
+    if depth > 64:
+        return
+    try:
+        children = await window.children()
+    except Exception:
+        return
+    for child in children:
+        try:
+            if await predicate(child):
+                found.append(child)
+        except Exception:
+            pass  # one unreadable window must not hide its siblings
+        await _windows_below(child, predicate, found, depth + 1)
+
+
+async def _windows_with_predicate(self, predicate):
+    """Window.get_windows_with_predicate without giving up on a whole branch.
+
+    wizwalker stops reading a window's remaining children at the first one that fails to
+    read, and the top level has no guard at all. A busy screen (a team duel: four players,
+    their windows coming and going) can hold such a window, and everything after it, the
+    hand included, was never looked at.
+    """
+    found = []
+    await _windows_below(self, predicate, found)
+    return found
+
+
+_DuelWindow.maybe_graphical_spell = _card_graphical_spell
+_DuelWindow.maybe_combat_participant = _combat_participant
+_DuelWindow.maybe_spell_grayed = _card_spell_grayed
+_CombatHandler.get_cards = _cards_holding_spells
+_DuelWindow.get_windows_with_predicate = _windows_with_predicate
