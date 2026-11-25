@@ -35,7 +35,7 @@ final class DeimosEngineTests: XCTestCase {
         XCTAssertEqual(EngineFlags(smartCombat: false).launchArguments, ["--questing", "--combat", "--dialogue", "--no-smart-combat"])
         XCTAssertEqual(EngineFlags(combatMode: "boss").launchArguments, ["--questing", "--combat", "--dialogue", "--combat-mode", "boss"])
         XCTAssertEqual(EngineFlags(combatMode: "nonsense").combatMode, "auto")
-        XCTAssertEqual(EngineFlags(travelMode: "hops").launchArguments, ["--questing", "--combat", "--dialogue", "--travel-mode", "hops"])
+        XCTAssertEqual(EngineFlags(travelMode: "walk").launchArguments, ["--questing", "--combat", "--dialogue", "--travel-mode", "walk"])
         XCTAssertEqual(EngineFlags(travelMode: EngineFlags.defaultTravelMode).launchArguments, ["--questing", "--combat", "--dialogue"],
                        "the engine starts with the same default")
         XCTAssertEqual(EngineFlags(travelMode: "fly").travelMode, EngineFlags.defaultTravelMode)
