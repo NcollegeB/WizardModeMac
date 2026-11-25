@@ -459,5 +459,29 @@ class MostDamageNoOverkill(unittest.TestCase):
         self.assertNotEqual(said(p)[:2], ("attack", "Dark Sprite"))
 
 
+class LowHealthPrefersHealing(unittest.TestCase):
+    """User: at low health use an attack that heals (Ghoul) or a heal spell (Sacrifice) instead of saving."""
+
+    def trapped(self, hp=600):
+        return foe("Guard", hp, hp, mods=[DEATH_TRAP, b.Modifier(102, "modify_incoming_damage", 40, "Death")])
+
+    def test_drain_attack_goes_now_when_low(self):
+        from dataclasses import replace
+        h = me(2, hp=250, max_hp=732)
+        p = plan(h, [self.trapped()], [ghoul(), replace(banshee(), ready=False)])
+        self.assertEqual(said(p)[:2], ("attack", "Ghoul"))
+
+    def test_heal_spell_first_when_low(self):
+        from dataclasses import replace
+        sacrifice = b.Card("s", "Sacrifice", "heal", pips=2)
+        p = plan(me(2, hp=250, max_hp=732), [self.trapped()], [sprite(), sacrifice, replace(banshee(), ready=False)])
+        self.assertEqual(p.action, "heal")
+
+    def test_healthy_still_saves(self):
+        from dataclasses import replace
+        p = plan(me(2, hp=700, max_hp=732), [self.trapped()], [ghoul(), replace(banshee(), ready=False)])
+        self.assertNotEqual(said(p)[:2], ("attack", "Ghoul"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -395,7 +395,7 @@ MAX_ROUNDS_TO_SAVE = 6   # never wait longer than this for a bigger spell's pips
 
 
 def _hold_traps_for(action, cards: Sequence[Card], me: Member, foes: Sequence[Member], pips: int, in_danger: bool,
-                    threat: float = 0.0):
+                    threat: float = 0.0, low: bool = False):
     """The user's rule (2026-11-25): look at the health of the enemy about to be hit. If a
     cheap attack would use up the traps on it without killing it, while a bigger attack in
     hand kills it through those same traps (or gains more from them than the cheap hit is
@@ -410,6 +410,8 @@ def _hold_traps_for(action, cards: Sequence[Card], me: Member, foes: Sequence[Me
     card, target = cards[pos], foes[tgt]
     if kills(card, me, target):
         return None
+    if low and card.drain > 0:
+        return None   # user: with low health, an attack that heals (Ghoul) goes now
     traps = [m for m in target.traps() if applies(m, card.school)]
     if not traps:
         return None
@@ -528,8 +530,15 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
         return " ".join(x for x in (kind, name, "->" if who else "", who) if x)
 
     kind, pos, tgt = best
+    if share <= mode.heal_below and best[0] not in ("attack", "aoe"):
+        # user (2026-11-25): with low health and no heal to cast, an attack that heals
+        # (Ghoul and other drains, any school) beats waiting
+        drains = [(t, a) for t, a in scored if a[0] == "attack" and plannable[a[1]].drain > 0]
+        if drains:
+            best_total, best = drains[0]
+            kind, pos, tgt = best
     held = _hold_traps_for(best, plannable, me, foes, pips, in_danger,
-                           threat=state.threat * len(alive))
+                           threat=state.threat * len(alive), low=share <= mode.heal_below)
     if held is not None:
         bigger, target = held
         keep = [(t, a) for t, a in scored
