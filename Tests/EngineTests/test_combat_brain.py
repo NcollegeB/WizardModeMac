@@ -374,5 +374,37 @@ class HoldTrapsForTheBigHit(unittest.TestCase):
         self.assertNotIn("keeping the traps", p.reason)
 
 
+class HoldTrapsAnySchool(unittest.TestCase):
+    """The rule is generic (user, 2026-11-25: 'make it work for any class and any card')."""
+
+    def test_storm_wizard_waits_for_the_big_storm_hit(self):
+        snake = b.Card("ts", "Thunder Snake", "damage", 125, 105, "Storm", pips=1, accuracy=.7)
+        bolt = b.Card("sb", "Storm Bolt", "damage", 400, 360, "Storm", pips=3, accuracy=.7, ready=False)
+        storm_trap = b.Modifier(501, "modify_incoming_damage", 30, "Storm")
+        target = foe("Ogre", 500, 500, mods=[storm_trap, FEINT])
+        p = plan(me(2), [target], [snake, bolt])
+        self.assertNotEqual(said(p)[:2], ("attack", "Thunder Snake"))
+
+    def test_other_school_traps_are_not_held_for(self):
+        # Fire traps do nothing for a Storm hit, so there is nothing to keep: cast now
+        snake = b.Card("ts", "Thunder Snake", "damage", 125, 105, "Storm", pips=1, accuracy=.7)
+        bolt = b.Card("sb", "Storm Bolt", "damage", 400, 360, "Storm", pips=3, accuracy=.7, ready=False)
+        fire_trap = b.Modifier(601, "modify_incoming_damage", 40, "Fire")
+        p = plan(me(1), [foe("Ogre", 500, 500, mods=[fire_trap])], [snake, bolt])
+        self.assertNotIn("keeping the traps", p.reason)
+
+    def test_universal_trap_counts_for_any_school(self):
+        cat = b.Card("fc", "Fire Cat", "damage", 100, 80, "Fire", pips=1, accuracy=.75)
+        big = b.Card("fe", "Fire Elf", "damage", 300, 300, "Fire", pips=3, accuracy=.75, ready=False)
+        p = plan(me(2), [foe("Golem", 400, 400, mods=[FEINT])], [cat, big])
+        self.assertNotEqual(said(p)[:2], ("attack", "Fire Cat"))
+
+    def test_any_school_cheap_hit_that_kills_goes_now(self):
+        cat = b.Card("fc", "Fire Cat", "damage", 100, 80, "Fire", pips=1, accuracy=.75)
+        big = b.Card("fe", "Fire Elf", "damage", 300, 300, "Fire", pips=3, accuracy=.75, ready=False)
+        p = plan(me(1), [foe("Golem", 100, 400, mods=[FEINT])], [cat, big])
+        self.assertEqual(said(p), ("attack", "Fire Cat", "Golem"))
+
+
 if __name__ == "__main__":
     unittest.main()
