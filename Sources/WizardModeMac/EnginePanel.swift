@@ -254,7 +254,7 @@ struct EnginePanel: View {
                             OptionLabel(title: "Potions", detail: "Drinks and buys potions", systemImage: "drop.fill", school: .storm)
                         }
                         Toggle(isOn: $session.flags.healthGuard) {
-                            OptionLabel(title: "Recover before fights", detail: "Wisps and rest below 70% health",
+                            OptionLabel(title: "Recover before fights", detail: "Potion, wisps or rest below 70% health or 30% mana",
                                         systemImage: "heart.fill", school: .life)
                         }
                         Toggle(isOn: $session.flags.teamUpAfterLoss) {
