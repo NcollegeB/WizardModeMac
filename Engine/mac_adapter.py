@@ -414,6 +414,20 @@ async def _wait_until_settled(client):
     return not await client.is_loading()
 
 
+async def _walkable_near(client, xyz):
+    """The zone's navigation point nearest to LAST_STRETCH away from xyz (250 to 900 away)."""
+    with contextlib.suppress(Exception):
+        _zone, vertices = await _zone_vertices(client)
+        candidates = []
+        for v in vertices:
+            flat = ((v.x - xyz.x) ** 2 + (v.y - xyz.y) ** 2) ** 0.5
+            if 250 <= flat <= 900 and abs(v.z - xyz.z) < 300:
+                candidates.append((abs(flat - LAST_STRETCH), v))
+        if candidates:
+            return min(candidates, key=lambda c: c[0])[1]
+    return None
+
+
 async def _prompt_visible(client):
     try:
         from src.utils import is_visible_by_path
@@ -927,8 +941,13 @@ async def _teleport_recorded(self, xyz, *args, **kwargs):
             here = await self.body.position()
             span = here.distance(xyz)
             if span > LAST_STRETCH + 200:
-                part = (span - LAST_STRETCH) / span
-                short = XYZ(here.x + (xyz.x - here.x) * part, here.y + (xyz.y - here.y) * part, xyz.z)
+                # Land on a walkable point of the zone about LAST_STRETCH short of the door. A
+                # point on the straight line toward it can hang over nothing: near the
+                # Nightside gate that put him in the clouds off the edge of the Commons.
+                short = await _walkable_near(self, xyz)
+                if short is None:
+                    part = (span - LAST_STRETCH) / span
+                    short = XYZ(here.x + (xyz.x - here.x) * part, here.y + (xyz.y - here.y) * part, xyz.z)
                 result = await _hop_teleport(self, short, *args, **kwargs)
                 await asyncio.sleep(1.0)
                 landed = await self.body.position()
