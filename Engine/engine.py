@@ -1077,6 +1077,12 @@ async def go_to_named(client, objective) -> bool:
         before = await read_objective(client) or ""
         await client.teleport(short)
         await asyncio.sleep(1.5)
+        if (await client.body.position()).distance(short) > 400:
+            # The jump was undone (2026-11-26, The Commons' smith: landed back where it
+            # started). Walk there along the zone's paths instead.
+            emit("named_spot_walk", target=target)
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(travel.walk(client, short, mac_adapter.trail), 120)
         with contextlib.suppress(Exception):
             await client.goto(where.x, where.y)   # walked in, so the volume's Enter event fires
         await asyncio.sleep(3)
@@ -1121,7 +1127,7 @@ async def guarded_auto_collect_rewrite(self, client):
     if objective.startswith(ARROW_QUEST_PREFIXES) and in_quest_zone and await is_free(client):
         # This step has no arrow (the search only runs then); find what it names here.
         with contextlib.suppress(Exception):
-            if await asyncio.wait_for(go_to_named(client, objective), 60):
+            if await asyncio.wait_for(go_to_named(client, objective), 180):
                 await asyncio.sleep(2)
                 return
     if objective.startswith(ARROW_QUEST_PREFIXES) or plain_defeat or not ZONE_SEARCH or not in_quest_zone:
