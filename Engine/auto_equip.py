@@ -6,8 +6,21 @@ boots, wand, athame, amulet and ring he carries is compared with what he wears
 something he may wear is clearly better, the engine opens the backpack, selects it and
 presses Equip, then checks in the client's memory that it is now worn.
 
-It never buys, sells, trashes or feeds anything, never touches decks, pets or mounts, and
-only ever presses two things in the backpack: an item's row and the Equip button.
+It never buys, sells, trashes or feeds anything and never touches pets or mounts. In the
+backpack it only ever presses an item's row and the Equip button (and answers the game's
+own question when a deck goes on, see below).
+
+Decks (asked for on 2026-11-25) are compared by damage, then card room, then treasure card
+slots (gear_chooser), and swapped so that his cards are not lost:
+- before the swap, the cards in the deck he wears are read from memory;
+- a deck that is still empty makes the game ask "Would you like to copy the spells from your
+  old deck to your empty deck?" (GUI2.lang, "Equipping Empty Deck"); that is answered Yes;
+- afterwards the new deck's cards are read from memory. Every card of the old deck must be
+  there, as far as the new deck's own limits allow;
+- if they are not (the new deck was not empty, or the question did not come), the cards are
+  copied through the deck page (deck_update.copy_into_worn_deck), and if that fails too the
+  old deck goes back on. The old deck keeps its own cards all along, so nothing is lost;
+- then the deck update is asked to look again (it fills the extra room if it is on).
 
 What keeps the wrong thing from being worn:
 - an item is chosen only if its level and school requirements are understood and met;
@@ -19,6 +32,7 @@ What keeps the wrong thing from being worn:
   stays only if the totals are worth more afterwards; if they are worth less, or nothing
   moved though the item's stats said it should, the old item goes back on and the new one
   is not tried again;
+- any other box the game shows after Equip is answered No and logged;
 - nothing is pressed while a duel, a dialogue or a loading screen is up, or with a mob close by;
 - a plan that failed is not tried again until the backpack or the level changes.
 
@@ -36,6 +50,7 @@ import time
 import gear_chooser
 import gear_data
 from gear_chooser import Owned
+from gear_data import DECK
 
 CHECK_EVERY = 15.0       # seconds between looks at the backpack's contents
 RETRY_AFTER = 300.0      # after a visit that went wrong
@@ -45,6 +60,13 @@ MOB_DISTANCE = 1500.0
 ROWS_PER_PAGE = 8
 MAX_PAGES = 12
 RECORD_FILE = "auto-equip.json"
+DECK_COPY_FILE = "auto-equip-deck.json"   # a deck swap whose cards are still being copied
+DECK_PRESS_TICKS = 40    # a quarter second each: how long a deck press may take, the copy question included
+DECK_SETTLE_TICKS = 4    # after a deck is on, how long a question about its cards may take to come
+CARDS_SECONDS = 8.0      # how long the copied cards are given to show up in memory
+COPY_SECONDS = 75.0      # copying through the deck page
+COPY_TRIES = 3           # interrupted copies before the old deck goes back on
+COPY_QUESTION = "copy the spells from your old deck"
 CACHE_FILE = "gear-cache.json"
 SCHOOL_IDS = {2343174: "Fire", 72777: "Ice", 83375795: "Storm", 2448141: "Myth", 2330892: "Life",
               78318724: "Death", 1027491821: "Balance"}
@@ -52,7 +74,7 @@ SCHOOL_ORDER = ("Fire", "Ice", "Storm", "Myth", "Life", "Death", "Balance")   # 
 
 _engine = {"emit": lambda kind, **data: None, "state": {}, "flags": {}, "run_dir": None}
 _run = {"checked": 0.0, "note": "", "settled": None, "planned": None, "failures": {}, "left_open": False,
-        "library": None, "said": set(), "waiting_since": None, "rejected": {}}
+        "library": None, "said": set(), "waiting_since": None, "rejected": {}, "deck_copy": None, "boxes": []}
 STATS_SETTLE_SECONDS = 6.0   # how long the game's totals are given to follow a swap
 _sleep = asyncio.sleep
 _now = time.time
@@ -62,7 +84,7 @@ def configure(emit, state, flags, run_dir):
     """Called once by engine.py."""
     _engine.update(emit=emit, state=state, flags=flags, run_dir=run_dir)
     _run.update(checked=0.0, note="", settled=None, planned=None, failures={}, left_open=False, library=None,
-                said=set(), waiting_since=None, rejected={})
+                said=set(), waiting_since=None, rejected={}, deck_copy=_load_deck_copy(), boxes=[])
 
 
 def status() -> dict:
@@ -77,7 +99,8 @@ def _emit(kind, **data):
         _engine["emit"](kind, **data)
     except Exception:
         pass
-    if kind in ("auto_equip_start", "auto_equip_done", "gear_equipped", "gear_equip_failed", "gear_row", "gear_undone"):
+    if kind in ("auto_equip_start", "auto_equip_done", "gear_equipped", "gear_equip_failed", "gear_row", "gear_undone",
+                "gear_box", "gear_deck_copied", "gear_deck_restored"):
         with contextlib.suppress(Exception):
             import mac_adapter
             mac_adapter.trail(kind, **{key: data[key] for key in ("slot", "item", "row", "page", "why", "equipped") if data.get(key) is not None})
@@ -111,6 +134,53 @@ def _record(body):
         with open(path + ".tmp", "w", encoding="utf-8") as f:
             json.dump(body, f, indent=1, sort_keys=True, default=str)
         os.replace(path + ".tmp", path)
+
+
+def _load_deck_copy():
+    if not _engine["run_dir"]:
+        return None
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        with open(os.path.join(_engine["run_dir"], DECK_COPY_FILE), encoding="utf-8") as f:
+            body = json.load(f)
+        if isinstance(body, dict) and body.get("new"):
+            body["target"] = {int(k): v for k, v in (body.get("target") or {}).items()}
+            body["old_cards"] = {int(k): v for k, v in (body.get("old_cards") or {}).items()}
+            return body
+    return None
+
+
+def _store_deck_copy(pending):
+    """Kept in a file too, so an engine restart in the middle of a copy finishes it."""
+    _run["deck_copy"] = pending
+    if not _engine["run_dir"]:
+        return
+    path = os.path.join(_engine["run_dir"], DECK_COPY_FILE)
+    with contextlib.suppress(OSError, TypeError, ValueError):
+        if pending is None:
+            if os.path.exists(path):
+                os.remove(path)
+            return
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(pending, f, sort_keys=True, default=str)
+        os.replace(path + ".tmp", path)
+
+
+def _tell_deck(reason) -> bool:
+    """Ask the deck update to look at the deck again; it does nothing while it is switched off."""
+    try:
+        import deck_update
+        deck_update.request_rebuild(reason)
+        return True
+    except Exception:
+        return False
+
+
+def _deck_update_busy() -> bool:
+    try:
+        import deck_update
+        return bool(deck_update._run.get("busy"))
+    except Exception:
+        return False
 
 
 def signature(level, raw) -> tuple:
@@ -155,11 +225,21 @@ async def _step(game) -> bool:
         # wizard is stuck) before the backpack could be closed.
         with contextlib.suppress(Exception):
             _run["left_open"] = not await asyncio.wait_for(game.close_backpack(), 15)
-    if _engine["state"].get("side_task") or not await game.idle_in_world():
+    if _engine["state"].get("side_task") or _deck_update_busy() or not await game.idle_in_world():
         return False  # another side task has a window open, or a scene or popup is on
     zone = await game.zone()
     if not zone or not zone.startswith("WizardCity/"):
         return False
+    if _run["deck_copy"]:
+        # A deck went on and his cards are not all in it yet: that comes before anything else.
+        if await game.book_open() or await game.mobs_near(MOB_DISTANCE):
+            return False
+        _engine["state"]["side_task"] = "auto equip"
+        try:
+            await _finish_deck_copy(game)
+        finally:
+            _engine["state"]["side_task"] = None
+        return True
     level = await game.level()
     raw = await game.raw_items()
     if not raw:
@@ -236,6 +316,16 @@ async def _step(game) -> bool:
         finally:
             _engine["state"]["side_task"] = None
     _settle(mark, found, outcome)
+    if _run["deck_copy"] and not _run["left_open"]:
+        _engine["state"]["side_task"] = "auto equip"
+        try:
+            await _finish_deck_copy(game)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _emit("gear_deck_copy_error", error=repr(exc)[:300])
+        finally:
+            _engine["state"]["side_task"] = None
     return True
 
 
@@ -250,6 +340,11 @@ def _settle(mark, found, outcome):
     said = []
     if done:
         said.append("Equipped " + ", ".join(r["item"] for r in done) + (": " + ", ".join(changes) if changes else ""))
+        deck = next((r for r in done if r["slot"] == DECK), None)
+        if deck and deck.get("copiedBy") == "the game":
+            said.append(f"His cards were copied into {deck['item']}")
+        elif deck and deck.get("copiedBy") == "pending":
+            said.append(f"Copying his cards into {deck['item']}")
     if undone:
         said.append("Took off again (the game showed no gain): " + ", ".join(r["item"] for r in undone))
     if whole:
@@ -280,20 +375,26 @@ async def _visit(game, found) -> dict:
         return outcome
     outcome["opened"] = True
     try:
-        for swap in found.swaps:
+        # The deck last: its cards may still need copying through the deck page, which can
+        # only open once the backpack is closed.
+        for swap in sorted(found.swaps, key=lambda swap: swap.slot == DECK):
             if _engine["state"].get("stop") or not await game.free():
                 outcome["why"] = "interrupted"
                 break
             name = swap.new.owned.item.name
-            before = await game.wizard_stats()
-            result = await _equip_one(game, swap)
-            if result["result"] == "equipped":
-                await _check_gain(game, swap, found.school, before, result)
+            if swap.slot == DECK:
+                result = await _swap_deck(game, swap, found.school)
+            else:
+                before = await game.wizard_stats()
+                result = await _equip_one(game, swap)
+                if result["result"] == "equipped":
+                    await _check_gain(game, swap, found.school, before, result)
             outcome["results"].append(result)
             if result["result"] == "equipped":
                 _emit("gear_equipped", slot=swap.slot, item=name, replaced=swap.old.owned.item.name if swap.old else None,
                       gain=round(swap.gain, 2), row=result.get("row"), page=result.get("page"), presses=result.get("presses"),
-                      verdict=result.get("verdict"), changes=result.get("changes"))
+                      verdict=result.get("verdict"), changes=result.get("changes"),
+                      **({key: result.get(key) for key in ("cardsBefore", "cardsAfter", "copiedBy", "room")} if swap.slot == DECK else {}))
             elif result["result"] == "undone":
                 _emit("gear_undone", slot=swap.slot, item=name, why=result.get("why"), restored=result.get("restored"),
                       verdict=result.get("verdict"), changes=result.get("changes"))
@@ -306,6 +407,138 @@ async def _visit(game, found) -> dict:
         with contextlib.suppress(Exception):
             outcome["statsAfter"] = await game.wizard_stats()
     return outcome
+
+
+async def _deck_spells(cards) -> dict:
+    """{spell template id: {"name", "school"}} from the game's files, for the cards of a deck."""
+    books = library()
+    return await asyncio.to_thread(lambda: {template: books.spell(template) for template in cards or {}})
+
+
+async def _wait_for_cards(game, target, room):
+    """The worn deck's cards once they cover `target`, or as they are after CARDS_SECONDS."""
+    now, waited = await game.deck_cards(), 0.0
+    while copy_shortfall(target, room, now) and waited < CARDS_SECONDS:
+        await _sleep(0.5)
+        waited += 0.5
+        now = await game.deck_cards()
+    return now
+
+
+def _names(cards) -> dict:
+    """{template id: copies} -> {"Ghoul": 3, ...} for logs, with the ids the files do not name."""
+    books = library()
+    out = {}
+    for template, count in (cards or {}).items():
+        spell = books.spell(template) if books is not None else None
+        out[(spell or {}).get("name") or str(template)] = count
+    return out
+
+
+async def _swap_deck(game, swap, school) -> dict:
+    """Put a better deck on without losing his cards (see the module text)."""
+    name = swap.new.owned.item.name
+    old_cards = await game.deck_cards()
+    if old_cards is None:
+        return {"slot": DECK, "item": name, "result": "failed",
+                "why": "the cards in the deck he wears could not be read, so the deck was not changed"}
+    spells = await _deck_spells(old_cards)
+    target, room = copy_target(old_cards, swap.new.owned.item.deck, spells, school)
+    _run["boxes"] = []
+    result = await _equip_one(game, swap)
+    result["room"] = list(swap.new.room)
+    if result["result"] != "equipped":
+        return result
+    asked = [box for box in _run["boxes"] if box["slot"] == DECK and COPY_QUESTION in box["caption"]]
+    now = await _wait_for_cards(game, target, room)
+    result.update(cardsBefore=_names(old_cards), cardsAfter=_names(now), copyQuestion=[box["answer"] for box in asked])
+    if not copy_shortfall(target, room, now):
+        result["copiedBy"] = "the game" if any(box["answer"] == "yes" for box in asked) else "nothing needed"
+        _emit("gear_deck_copied", item=name, by=result["copiedBy"], cards=result["cardsAfter"])
+        _tell_deck(f"deck changed to {name}")
+        return result
+    # The deck is on but his cards are not all in it. They are copied through the deck page
+    # once the backpack is closed (_finish_deck_copy); the old deck still holds them.
+    pending = {"new": swap.new.owned.gid, "newName": name, "old": swap.old.owned.gid if swap.old else None,
+               "oldName": swap.old.owned.item.name if swap.old else None, "old_cards": old_cards, "target": target,
+               "room": room, "names": {spells[t]["name"]: n for t, n in target.items() if spells.get(t)},
+               "unnamed": [t for t in target if not spells.get(t)], "tries": 0}
+    _store_deck_copy(pending)
+    result["copiedBy"] = "pending"
+    return result
+
+
+async def _worn_deck(game):
+    """gid of the deck worn now, or None."""
+    for entry in await game.raw_items() or []:
+        item = library().item(entry["template"]) if entry["worn"] else None
+        if item is not None and item.slot == DECK:
+            return entry["gid"]
+    return None
+
+
+async def _finish_deck_copy(game) -> dict:
+    """The new deck is on and his cards are not all in it yet: copy them through the deck
+    page. If that cannot be done, the old deck, which still holds them, goes back on."""
+    pending = _run["deck_copy"]
+    if await _worn_deck(game) != pending["new"]:
+        # Someone changed decks since (by hand, between two runs of the engine): the copy
+        # belongs to a deck that is not worn, and the page would change the wrong deck.
+        _store_deck_copy(None)
+        _emit("gear_deck_copy_dropped", item=pending["newName"], why="another deck is worn now")
+        return {"copied": False, "why": "another deck is worn now"}
+    why, interrupted = None, False
+    if pending["unnamed"]:
+        why = "some of his cards could not be named from the game's files"
+    else:
+        try:
+            await asyncio.wait_for(game.copy_cards(pending["names"], f"deck changed to {pending['newName']}"), COPY_SECONDS)
+        except asyncio.TimeoutError:
+            why = "copying through the deck page took too long"
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            interrupted = type(exc).__name__ == "Interrupted"
+            why = str(exc)[:200] or type(exc).__name__
+    now = await _wait_for_cards(game, pending["target"], pending["room"])
+    if not copy_shortfall(pending["target"], pending["room"], now):
+        _store_deck_copy(None)
+        _emit("gear_deck_copied", item=pending["newName"], by="the deck page", cards=_names(now))
+        _note(f"Equipped {pending['newName']} and copied his cards into it")
+        _tell_deck(f"deck changed to {pending['newName']}")
+        return {"copied": True}
+    pending["tries"] += 1
+    if interrupted and pending["tries"] < COPY_TRIES:
+        _store_deck_copy(pending)
+        _note(f"{pending['newName']} is on; copying his cards into it was interrupted ({why}) and will go on")
+        return {"copied": False, "again": True, "why": why}
+    restored = await _restore_old_deck(game, pending)
+    _run["rejected"][pending["new"]] = "his cards could not be copied into it"
+    _store_deck_copy(None)
+    why = why or "his cards did not all arrive in the new deck"
+    _emit("gear_deck_restored", item=pending["newName"], back=pending["oldName"], restored=restored, why=why,
+          missing=[[str(t), want, have] for t, want, have in copy_shortfall(pending["target"], pending["room"], now)][:20])
+    _note(f"Put {pending['oldName']} back on: {why}" if restored else
+          f"{pending['newName']} is on without all his cards and {pending['oldName']} could not be put back: {why}")
+    return {"copied": False, "restored": restored, "why": why}
+
+
+async def _restore_old_deck(game, pending) -> bool:
+    """Put the old deck back on and check its cards are all still there."""
+    if pending["old"] is None:
+        return False
+    if not await game.open_backpack():
+        return False
+    try:
+        by_gid = await _slot_gids(game, DECK)
+        _run["boxes"] = []
+        worn, _row, _page, _presses, _why = await _put_on(game, DECK, pending["old"], pending["oldName"], by_gid)
+    finally:
+        await game.close_backpack()
+    if worn != pending["old"]:
+        return False
+    now = await _wait_for_cards(game, pending["old_cards"], 0)
+    return not copy_shortfall(pending["old_cards"], 0, now)
 
 
 async def _check_gain(game, swap, school, before, result):
@@ -373,15 +606,77 @@ async def _worn_in_slot(game, slot, by_gid):
 
 
 async def _press_and_read(game, slot, by_gid, before):
-    """Press Equip and wait for the worn item in this slot to change. Returns the gid worn after."""
+    """Press Equip and wait for the worn item in this slot to change. Returns the gid worn after.
+    A box the game shows meanwhile is answered (box_choice)."""
     await game.press_equip()
-    worn = before
-    for _ in range(12):
+    worn, settled = before, 0
+    for _ in range(DECK_PRESS_TICKS if slot == DECK else 12):
         await _sleep(0.25)
+        box = await game.read_box()
+        if box is not None:
+            await _answer_box(game, slot, box)
+            settled = 0
+            continue
         worn = await _worn_in_slot(game, slot, by_gid)
         if worn != before:
-            break
+            settled += 1
+            if slot != DECK or settled >= DECK_SETTLE_TICKS:  # a deck can ask about its cards right after it is on
+                break
     return worn
+
+
+async def _answer_box(game, slot, box):
+    button, answer, why = box_choice(slot, box)
+    _run["boxes"].append({"slot": slot, "caption": plain(box.get("caption")), "answer": answer})
+    _emit("gear_box", slot=slot, title=plain(box.get("title")), caption=plain(box.get("caption"))[:200],
+          buttons=[[name, plain(text), bool(visible)] for name, text, visible in box.get("buttons", [])],
+          pressing=button, answer=answer, why=why)
+    if button:
+        await game.press_box_button(button)
+    else:
+        await game.dismiss_box()
+    await _sleep(0.5)
+
+
+def copy_target(old_cards, deck, spells, school) -> tuple:
+    """({spell template id: copies}, room): what the new deck should hold after his old deck's
+    cards are copied into it, as far as its own limits allow, and how many cards it holds."""
+    own, other = gear_chooser.deck_copies(deck or {}, school)
+    target = {}
+    for template, count in (old_cards or {}).items():
+        spell_school = str((spells.get(template) or {}).get("school") or "")
+        if not spell_school:
+            cap = min(own, other)
+        elif spell_school.casefold() == str(school or "").casefold():
+            cap = own
+        else:
+            cap = other
+        target[template] = min(int(count), cap) if cap > 0 else int(count)
+    return target, int((deck or {}).get("maxSpells") or 0)
+
+
+def copy_shortfall(target, room, now) -> list:
+    """[(template id, wanted, held)] for every card of the old deck the new one holds fewer of
+    than it should; [] when nothing is missing. When the new deck cannot hold them all, it
+    must at least be full of them (which ones the game keeps is its own choice)."""
+    if now is None:
+        return [("unreadable", sum(target.values()), 0)]
+    if room and sum(target.values()) > room:
+        held = sum(min(now.get(template, 0), count) for template, count in target.items())
+        return [] if held >= room else [("total", room, held)]
+    return [(template, count, now.get(template, 0)) for template, count in sorted(target.items()) if now.get(template, 0) < count]
+
+
+def box_choice(slot, box) -> tuple:
+    """(button to press or None, "yes"/"no", why) for a box the game shows after Equip."""
+    shown = [(name, plain(text)) for name, text, visible in (box or {}).get("buttons", []) if visible]
+    yes = next((name for name, text in shown if text == "yes"), None)
+    no = next((name for name, text in shown if text in ("no", "cancel", "not now", "close")), None)
+    if slot == DECK and COPY_QUESTION in plain((box or {}).get("caption")):
+        if yes:
+            return yes, "yes", "the game offers to copy his cards into the empty deck"
+        return no, "no", "the copy question's Yes button could not be read"
+    return no, "no", "a box auto equip does not expect"
 
 
 def plain(text) -> str:
@@ -580,6 +875,95 @@ class Game:
             return out
         except Exception:
             return None
+
+    async def _pointers(self, behavior, offset, most) -> list:
+        """The objects of a shared linked list, with a limit on its length."""
+        from wizwalker.constants import Primitive
+        size = await behavior.read_value_from_offset(offset + 8, Primitive.int32)
+        if not 0 <= size <= most:
+            raise ValueError(f"list length reads {size}")
+        head = await behavior.read_value_from_offset(offset, Primitive.int64)
+        node = await behavior.read_typed(head, Primitive.int64)
+        out = []
+        for _ in range(size):
+            address = await behavior.read_typed(node + 16, Primitive.int64)
+            if address:
+                out.append(address)
+            node = await behavior.read_typed(node, Primitive.int64)
+        return out
+
+    async def deck_cards(self):
+        """{spell template id: copies} in the deck worn now, from memory: {} when no deck is worn
+        or it is empty, None when it cannot be read. A deck item carries a BasicDeckBehavior
+        whose spell list (+0x78) holds SpellData entries: template id +0x48, copies +0x50
+        (wizwalker's deck_behavior.py; read live on r814545 by the deck update's probe)."""
+        from wizwalker.constants import Primitive
+        try:
+            equipment = await self.client.client_object.try_get_equipment_behavior()
+            if equipment is None:
+                return None
+            for thing in await self._list(equipment, 120):
+                behavior = await thing.search_behavior_by_name(gear_data.DECK_BEHAVIOR)
+                if not behavior:
+                    continue
+                cards = {}
+                for address in await self._pointers(behavior, 120, 200):
+                    template = await behavior.read_typed(address + 72, Primitive.uint32)
+                    copies = await behavior.read_typed(address + 80, Primitive.uint32)
+                    if template and 0 < copies <= 64:
+                        cards[template] = cards.get(template, 0) + copies
+                return cards
+            return {}
+        except Exception:
+            return None
+
+    async def _box_window(self):
+        from src.utils import get_window_from_path
+        for path in ([MESSAGE_BOX], ["WorldView", MESSAGE_BOX]):
+            with contextlib.suppress(Exception):
+                box = await get_window_from_path(self.client.root_window, path)
+                if box and await box.is_visible():
+                    return box
+        return None
+
+    async def read_box(self):
+        """A message box on screen: {"title", "caption", "buttons": [(name, text, visible)]}, or None.
+        The names are the game's own (GUI/MessageBoxWindow.gui, as spell training found them)."""
+        window = await self._box_window()
+        if window is None:
+            return None
+
+        async def text(name):
+            with contextlib.suppress(Exception):
+                found = await _named(window, name)
+                return (await found.maybe_text() or "") if found else ""
+            return ""
+
+        buttons = []
+        for name in ("leftButton", "centerButton", "rightButton"):
+            with contextlib.suppress(Exception):
+                for button in await window.get_windows_with_name(name):
+                    label = ""
+                    with contextlib.suppress(Exception):
+                        label = await button.maybe_text() or ""
+                    buttons.append((name, label, bool(await button.is_visible())))
+        return {"title": await text("TitleText"), "caption": await text("CaptionText"), "buttons": buttons}
+
+    async def press_box_button(self, name):
+        window = await self._box_window()
+        button = await _named(window, name) if window else None
+        if button is not None:
+            await self._click(button)
+
+    async def dismiss_box(self):
+        """Esc, which cancels a box whose buttons cannot be read."""
+        from wizwalker import Keycode
+        await self._tap(Keycode.ESC)
+
+    async def copy_cards(self, names, reason):
+        """Make the worn deck hold `names` ({card name: copies}) through the deck page."""
+        import deck_update
+        return await deck_update.copy_into_worn_deck(self.client, names, reason)
 
     async def describe_items(self) -> list:
         """Everything the two lists hold, unfiltered and with the template's own name: for the probe."""

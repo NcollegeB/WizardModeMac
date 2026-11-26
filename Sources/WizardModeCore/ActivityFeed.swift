@@ -245,6 +245,18 @@ public enum ActivityText {
             return ActivityLine((event["complete"] as? Bool) == true ? .quest : .problem,
                                 (event["complete"] as? Bool) == true ? "Gear change finished" : "Gear change did not finish",
                                 join([changes.isEmpty ? nil : changes, text("why")]))
+        case "gear_box":
+            return ActivityLine((event["answer"] as? String) == "yes" ? .quest : .problem,
+                                "Answered \((event["answer"] as? String) == "yes" ? "Yes" : "No") to \u{201C}\(text("caption") ?? "a box")\u{201D}",
+                                text("why") ?? "")
+        case "gear_deck_copied":
+            let cards = (event["cards"] as? [String: Any])?.sorted { $0.key < $1.key }.map { "\($0.key) \(scalar($0.value) ?? "?")" } ?? []
+            return ActivityLine(.quest, "His cards are in \(text("item") ?? "the new deck")",
+                                join(["copied by \(text("by") ?? "?")", cards.isEmpty ? nil : cards.joined(separator: ", ")]))
+        case "gear_deck_restored":
+            return ActivityLine(.problem, (event["restored"] as? Bool) == true ? "Put \(text("back") ?? "the old deck") back on"
+                                                                                  : "Could not put \(text("back") ?? "the old deck") back on",
+                                text("why") ?? "")
         case "gear_stats", "gear_row":
             return nil  // the same swap is told by "Equipped ..." a moment later
         case "potion_trip":

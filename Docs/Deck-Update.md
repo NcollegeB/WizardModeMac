@@ -60,6 +60,7 @@ A card counts as an attack, blade, trap or heal by the same tests the combat cod
 
 - The trained spell list is read from memory every ten seconds. Nothing is opened for that. A change queues a rebuild.
 - Other engine code can queue one with `deck_update.request_rebuild("reason")`. Spell training calls this after a spell is learned.
+- Auto equip calls it after it puts on a different deck, so a roomier deck gets filled. It never starts while another side task (auto equip, spell training) has `state["side_task"]` set.
 - "Update deck now" in the app, or `--deck-now`, queues one even when automatic updating is off.
 - Changing a deck setting queues one.
 - If the spell list cannot be read from memory on some client build, a change of level queues the check instead.
@@ -77,6 +78,10 @@ A queued rebuild runs between two quest steps, when the wizard is free (no duel,
 7. It closes the spellbook. If the spellbook will not close, deck updates pause until "Update deck now" is pressed.
 
 A duel that starts in the middle closes the page and the rebuild is finished afterwards. Being postponed is not a failure. Three real failures in a row pause deck updates.
+
+## Copying a deck for auto equip
+
+`deck_update.copy_into_worn_deck(client, {"Ghoul": 3, ...})` makes the deck now worn hold exactly the given cards, as far as each card's limit on the deck page allows. Auto equip uses it when the old deck's cards did not arrive in a deck it just put on (normally the game copies them itself; see [Auto-Equip.md](Auto-Equip.md#decks)). It opens the deck page, removes and adds with the same checked clicks a rebuild uses (`_apply`, without topping the deck up), reads the deck back, closes the page and logs `deck_copied`. It works whether deck updates are on or off, refuses while a rebuild runs, and raises `Interrupted` when a duel or dialogue starts.
 
 ## Settings
 

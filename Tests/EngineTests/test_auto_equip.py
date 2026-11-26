@@ -195,6 +195,22 @@ class ReadingItems(unittest.TestCase):
             item = data.parse_item(data.load_object(item_file(9, "Thing", slot, [])))
             self.assertNotIn(item.slot, data.SLOTS)
 
+    def test_a_deck_file_becomes_a_deck(self):
+        behavior = Obj(0x0B0F551E, (data.P_BEHAVIOR_NAME, text("BasicDeckBehavior")), (data.P_DECK_DEFAULT, text("")),
+                       (data.P_DECK_SCHOOL, text("")), (data.P_DECK_OTHER_RANK, i32(-1)), (data.P_DECK_SCHOOL_RANK, i32(-1)),
+                       (data.P_DECK_OTHER_COPIES, i32(3)), (data.P_DECK_SCHOOL_COPIES, i32(4)), (data.P_DECK_MAX_SPELLS, i32(20)),
+                       (data.P_DECK_TREASURE_CARDS, i32(8)), (0x19A178DD, f32(5.0)))
+        raw = file_bytes(Obj(data.T_ITEM, (data.P_BEHAVIORS, [behavior]), (data.P_OBJECT_NAME, text("Deck-T1-009")),
+                             (data.P_TEMPLATE_ID, i32(4748)), (data.P_ADJECTIVES, texts("Deck-T1-009.AdjRef", "Deck")),
+                             (data.P_REQUIREMENTS, req_list(level_req(10), school_req("Death"))), (data.P_EFFECTS, []),
+                             (data.P_SCHOOL, text("Death"))))
+        item = data.parse_item(data.load_object(raw), "Novice Death Deck")
+        self.assertEqual((item.slot, item.name), ("Deck", "Novice Death Deck"))
+        self.assertEqual(item.deck, {"maxSpells": 20, "schoolCopies": 4, "otherCopies": 3, "treasureCards": 8, "schoolMaxRank": -1,
+                                     "otherMaxRank": -1, "school": "", "defaultDeck": ""})
+        self.assertIsNone(data.parse_item(data.load_object(item_file(7, "Ring-1", "Ring", []))).deck, "only decks have card limits")
+        self.assertEqual(Item.from_json(item.to_json()), item, "a deck survives the cache file")
+
     def test_unknown_requirements_are_kept_as_unknown(self):
         odd = Obj(0x387E3881, (data.P_REQ_NOT, False), (data.P_REQ_JOIN, text("ROP_AND")), (0x8319347D, text("FEMALE")))
         item = data.parse_item(data.load_object(item_file(9, "Hat-9", "Hat", [], req_list(level_req(1), odd))))
@@ -310,6 +326,23 @@ class TheInstalledGame(unittest.TestCase):
         self.assertEqual(by_name["Engraved Jade Ring"], {"MaxHealth": 18, "MaxMana": 14})
         self.assertEqual(by_name["Onyx Studded Boots"], {"MaxHealth": 14})
 
+    def test_decks_and_their_card_limits(self):
+        starter, novice = self.library.item(4740), self.library.item(4748)
+        self.assertEqual((starter.name, starter.slot), ("Starter Deck", "Deck"))
+        self.assertEqual(chooser.deck_room(starter, "Death"), (14, 3, 3, 5))
+        self.assertEqual((novice.name, chooser.deck_room(novice, "Death")), ("Novice Death Deck", (20, 3, 3, 8)))
+        self.assertEqual(chooser.eligible(novice, 10, "Death"), (True, ""))
+        self.assertFalse(chooser.eligible(novice, 9, "Death")[0])
+        self.assertFalse(chooser.eligible(novice, 10, "Fire")[0])
+        self.assertEqual(chooser.describe_stats(novice), "holds 20 cards, 3 copies, 3 of other schools, 8 treasure cards")
+
+    def test_spells_are_named_as_the_deck_page_names_them(self):
+        # The ids of Wizard's deck, read from memory on 2026-11-24, and the names the deck page showed.
+        self.assertEqual(self.library.spell(82556199), {"name": "Ghoul", "school": "Death"})
+        self.assertEqual(self.library.spell(1731857280), {"name": "Dark Sprite", "school": "Death"})
+        self.assertEqual(self.library.spell(74836240), {"name": "Pixie", "school": "Life"})
+        self.assertIsNone(self.library.spell(4740), "an item is not a spell")
+
     def test_a_wand_with_a_pip_and_cards(self):
         staff = self.library.item(819698)
         self.assertEqual((staff.slot, staff.pips, staff.power_pips, staff.cards), ("Weapon", 1, 0, {"Wand-Storm-Zeus-L30": 5}))
@@ -332,6 +365,17 @@ class TheInstalledGame(unittest.TestCase):
 
 
 # --- gear_chooser -------------------------------------------------------------------------------
+
+def deck_limits(cards=20, own=3, other=3, treasure=8, school="", rank=-1):
+    return {"maxSpells": cards, "schoolCopies": own, "otherCopies": other, "treasureCards": treasure,
+            "schoolMaxRank": rank, "otherMaxRank": rank, "school": school, "defaultDeck": ""}
+
+
+def deck(name, level=1, school=None, template=0, stats=None, **limits):
+    item = gear(name, slot="Deck", level=level, school=school, stats=stats, template=template)
+    item.deck = deck_limits(**limits)
+    return item
+
 
 def gear(name, slot="Hat", level=1, school=None, stats=None, pips=0, power_pips=0, cards=None, requirements="auto", template=0):
     if requirements == "auto":
@@ -529,14 +573,15 @@ class Planning(unittest.TestCase):
         self.assertEqual([(s.slot, s.new.owned.gid, s.old) for s in found.swaps], [("Ring", 5, None)])
         self.assertEqual(self.plan([useless]).swaps, [], "an item worth nothing is not put on for the sake of it")
 
-    def test_each_slot_is_decided_on_its_own_and_decks_are_left_alone(self):
+    def test_each_slot_is_decided_on_its_own_and_decks_without_known_limits_stay(self):
         owned = [Owned(1, gear("Hat A", stats={"MaxHealth": 10}), True), Owned(2, gear("Hat B", stats={"MaxHealth": 50})),
                  Owned(3, gear("Robe A", slot="Robe", stats={"MaxHealth": 90}), True), Owned(4, gear("Robe B", slot="Robe", stats={"MaxHealth": 40})),
                  Owned(5, gear("Deck A", slot="Deck"), True), Owned(6, gear("Deck B", slot="Deck", stats={"MaxHealth": 500})),
                  Owned(7, gear("Pet", slot="Pet", stats={"MaxHealth": 500}))]
         found = self.plan(owned)
         self.assertEqual([(s.slot, s.new.owned.gid) for s in found.swaps], [("Hat", 2)])
-        self.assertEqual(sorted(found.slots), ["Hat", "Robe"])
+        self.assertEqual(sorted(found.slots), ["Deck", "Hat", "Robe"], "pets are not looked at")
+        self.assertEqual({r.owned.gid: r.why for r in found.slots["Deck"]}, {5: "its card limits could not be read", 6: "its card limits could not be read"})
 
     def test_a_worn_item_this_cannot_check_is_still_compared_by_its_stats(self):
         odd = {"kind": "unknown", "type": "0x1", "not": False, "join": "AND"}
@@ -582,6 +627,51 @@ class Planning(unittest.TestCase):
         self.assertEqual([s.new.owned.item.name for s in self.plan([worn, health, nightmares], school="Fire", health=702).swaps],
                          ["Sapphyra's Studded Helm"], "and a Fire wizard may not wear the Death helm at all")
 
+    def test_decks_damage_first_then_card_room_then_treasure_then_the_rest(self):
+        worn = Owned(1, deck("Starter Deck", cards=14, treasure=5), True)
+        roomy = Owned(2, deck("Novice Death Deck", level=10, school="Death", cards=20, treasure=8))
+        self.assertEqual([s.new.owned.gid for s in self.plan([worn, roomy]).swaps], [2])
+        copies = Owned(3, deck("Copy Deck", cards=20, own=4, treasure=1))
+        self.assertEqual([s.new.owned.gid for s in self.plan([worn, roomy, copies]).swaps], [3], "same room: more copies of his school")
+        other = Owned(4, deck("Other Deck", cards=20, own=3, other=4, treasure=1))
+        self.assertEqual([s.new.owned.gid for s in self.plan([worn, roomy, other]).swaps], [4], "then more copies of other spells")
+        treasure = Owned(5, deck("Treasure Deck", cards=20, treasure=12))
+        self.assertEqual([s.new.owned.gid for s in self.plan([worn, roomy, treasure]).swaps], [5], "then more treasure cards")
+        health = Owned(6, deck("Health Deck", cards=20, treasure=8, stats={"MaxHealth": 30}))
+        self.assertEqual([s.new.owned.gid for s in self.plan([worn, roomy, health]).swaps], [6], "then the rest")
+        damage = Owned(7, deck("Damage Deck", cards=7, treasure=0, stats={"Death.FlatDamage": 1}))
+        self.assertEqual([s.new.owned.gid for s in self.plan([worn, roomy, health, damage]).swaps], [7], "damage before everything")
+        self.assertEqual(self.plan([Owned(1, roomy.item, True), Owned(2, worn.item)]).swaps, [], "a smaller deck never replaces a bigger one")
+        found = self.plan([worn, roomy])
+        self.assertEqual(chooser.swap_json(found.swaps[0])["room"], [20, 3, 3, 8])
+        self.assertEqual(chooser.describe(found), "Deck: Novice Death Deck (holds 20 cards, 3 copies, 3 of other schools, 8 treasure cards) "
+                                                  "over Starter Deck (holds 14 cards, 3 copies, 3 of other schools, 5 treasure cards)")
+
+    def test_a_deck_swap_comes_after_the_gear(self):
+        found = self.plan([Owned(1, deck("Small", cards=14), True), Owned(2, deck("Big", cards=20)),
+                           Owned(3, gear("Old Hat", stats={"MaxHealth": 5}), True), Owned(4, gear("New Hat", stats={"MaxHealth": 50}))])
+        self.assertEqual([s.slot for s in found.swaps], ["Hat", "Deck"])
+
+    def test_decks_he_may_not_use_or_that_limit_spell_ranks_are_never_chosen(self):
+        worn = Owned(1, deck("Starter Deck", cards=14), True)
+        limited = Owned(2, deck("Rank Deck", cards=64, rank=4))
+        fire = Owned(3, deck("Novice Fire Deck", level=10, school="Fire", cards=20))
+        found = self.plan([worn, limited, fire])
+        self.assertEqual(found.swaps, [])
+        why = {r.owned.gid: r.why for r in found.slots["Deck"]}
+        self.assertEqual(why[2], "it limits how many pips a spell may cost")
+        self.assertEqual(why[3], "level >= 10, Fire only")
+
+    def test_a_deck_of_another_school_counts_his_spells_as_other_spells(self):
+        self.assertEqual(chooser.deck_copies(deck_limits(own=8, other=6, school="Fire"), "Death"), (6, 6))
+        self.assertEqual(chooser.deck_copies(deck_limits(own=8, other=6, school="Death"), "Death"), (8, 6))
+        self.assertEqual(chooser.deck_copies(deck_limits(own=8, other=6, school="All"), "Death"), (8, 6))
+        self.assertEqual(chooser.deck_copies(deck_limits(own=8, other=6), "Death"), (8, 6))
+
+    def test_any_deck_is_better_than_none(self):
+        found = self.plan([Owned(1, deck("Starter Deck", cards=14))])
+        self.assertEqual([(s.slot, s.new.owned.gid, s.old) for s in found.swaps], [("Deck", 1, None)])
+
     def test_the_plan_as_json_lists_every_candidate(self):
         found = self.plan([Owned(1, gear("Old Hat", stats={"MaxHealth": 20}), True), Owned(2, gear("Level 30 Hat", level=30, stats={"MaxHealth": 99}))])
         body = chooser.plan_json(found)
@@ -592,6 +682,14 @@ class Planning(unittest.TestCase):
 
 # --- auto_equip ---------------------------------------------------------------------------------
 
+class Interrupted(Exception):
+    """Stands for deck_update.Interrupted: auto equip tells it by its name."""
+
+
+SPELLS = {501: {"name": "Ghoul", "school": "Death"}, 502: {"name": "Banshee", "school": "Death"},
+          503: {"name": "Pixie", "school": "Life"}, 504: {"name": "Death Trap", "school": "Death"}}
+
+
 class FakeLibrary:
     def __init__(self, items):
         self.items = items
@@ -601,6 +699,9 @@ class FakeLibrary:
 
     def item(self, template):
         return self.items.get(template)
+
+    def spell(self, template):
+        return SPELLS.get(template)
 
     def save_cache(self):
         pass
@@ -623,6 +724,74 @@ class FakeGame:
         self.frozen_totals = None      # the game's totals never move
         self.totals_unreadable = False
         self.hidden_cost = {}          # gid -> health the game takes off while it is worn, unknown to the data files
+        for entry in self.things.values():
+            entry.setdefault("cards", {})  # a deck's cards: spell template id -> copies
+        self.shown_box = None          # a message box on screen
+        self.pending_deck = None       # a deck waiting for the answer to the copy question
+        self.copy_question = True      # the game asks before an empty deck goes on
+        self.box_labels = ("Yes", "No")
+        self.odd_box_after = None      # gid: an unexpected box after this item goes on
+        self.decks_unreadable = False
+        self.copy_fails = []           # per copy through the deck page: "interrupt", "short" or ""
+        self.copies = []
+
+    def deck_on(self):
+        return self.worn("Deck")
+
+    def _capped(self, cards, gid):
+        limits = self.things[gid]["item"].deck or {}
+        own, other = limits.get("schoolCopies", 99), limits.get("otherCopies", 99)
+        out = {}
+        for template, count in cards.items():
+            cap = own if SPELLS.get(template, {}).get("school") == self.school_ else other
+            out[template] = min(count, cap)
+        return out
+
+    async def deck_cards(self):
+        if self.decks_unreadable:
+            return None
+        gid = self.deck_on()
+        return dict(self.things[gid]["cards"]) if gid is not None else {}
+
+    async def read_box(self):
+        return self.shown_box
+
+    def _answer(self, label):
+        self.log.append(f"box {label}")
+        self.shown_box = None
+        if self.pending_deck is not None:
+            gid, old = self.pending_deck
+            self.pending_deck = None
+            if label == "Yes" and old is not None:
+                self.things[gid]["cards"] = self._capped(self.things[old]["cards"], gid)
+            self._wear(gid)
+
+    async def press_box_button(self, name):
+        labels = dict(zip(("centerButton", "rightButton"), self.box_labels))
+        self._answer(labels.get(name, "?"))
+
+    async def dismiss_box(self):
+        self._answer("Esc")
+
+    async def copy_cards(self, names, reason):
+        self.copies.append(dict(names))
+        mode = self.copy_fails.pop(0) if self.copy_fails else ""
+        if mode == "interrupt":
+            raise Interrupted("a duel or a dialogue started")
+        by_name = {spell["name"]: template for template, spell in SPELLS.items()}
+        wanted = {by_name[name]: count for name, count in names.items()}
+        if mode == "short":
+            wanted = dict(list(wanted.items())[:1])
+        gid = self.deck_on()
+        self.things[gid]["cards"] = self._capped(wanted, gid)
+        return {"matches": mode == "", "deck": dict(names)}
+
+    def _wear(self, gid):
+        entry = self.things[gid]
+        for other in self.things.values():
+            if other["worn"] and other["item"].slot == entry["item"].slot:
+                other["worn"] = False
+        entry["worn"] = True
 
     def worn(self, slot):
         return next((gid for gid, e in self.things.items() if e["worn"] and e["item"].slot == slot), None)
@@ -741,10 +910,17 @@ class FakeGame:
         if entry["worn"]:
             entry["worn"] = False
             return
-        for other in self.things.values():
-            if other["worn"] and other["item"].slot == entry["item"].slot:
-                other["worn"] = False
-        entry["worn"] = True
+        if entry["item"].slot == "Deck" and not entry["cards"] and self.copy_question and self.deck_on() is not None:
+            self.pending_deck = (gid, self.deck_on())
+            self.shown_box = {"title": "<center>Equipping Empty Deck</center>",
+                              "caption": "<center>Would you like to copy the spells from your old deck to your empty deck?</center>",
+                              "buttons": [("leftButton", "", False), ("centerButton", self.box_labels[0], True),
+                                          ("rightButton", self.box_labels[1], True)]}
+            return
+        self._wear(gid)
+        if gid == self.odd_box_after:
+            self.shown_box = {"title": "Notice", "caption": "Something else entirely?",
+                              "buttons": [("centerButton", "Yes", True), ("rightButton", "No", True)]}
 
 
 class Visits(unittest.TestCase):
@@ -764,6 +940,9 @@ class Visits(unittest.TestCase):
         self.addCleanup(setattr, auto_equip, "_now", auto_equip._now)
         auto_equip._sleep = no_sleep
         auto_equip._now = lambda: self.clock[0]
+        self.rebuilds = []
+        self.addCleanup(setattr, auto_equip, "_tell_deck", auto_equip._tell_deck)
+        auto_equip._tell_deck = lambda reason: self.rebuilds.append(reason) or True
 
     def game(self, *entries, **settings):
         """entries: (gid, item, worn). Rows of a tab are in the order given."""
@@ -784,6 +963,177 @@ class Visits(unittest.TestCase):
         return [(1, gear("Old Hat", stats={"MaxHealth": 20}, template=11), True),
                 (2, gear("Plain Hat", stats={"MaxHealth": 5}, template=12), False),
                 (3, gear("New Hat", level=10, stats={"MaxHealth": 60}, template=13), False)]
+
+    # --- decks --------------------------------------------------------------------------------
+
+    HIS_CARDS = {501: 3, 502: 3, 503: 2, 504: 2}   # Ghoul, Banshee, Pixie, Death Trap: Wizard's kind of deck
+
+    def decks(self, new_cards=None, **limits):
+        starter = (20, deck("Starter Deck", cards=14, treasure=5, template=4740), True)
+        novice = (21, deck("Novice Death Deck", level=10, school="Death", template=4748, **dict(dict(cards=20, treasure=8), **limits)), False)
+        game = self.game(starter, novice)
+        game.things[20]["cards"] = dict(self.HIS_CARDS)
+        game.things[21]["cards"] = dict(new_cards or {})
+        return game
+
+    def test_a_roomier_deck_goes_on_and_the_game_copies_his_cards_into_it(self):
+        game = self.decks()
+        self.assertTrue(self.step(game))
+        self.assertEqual(game.deck_on(), 21)
+        self.assertEqual(game.things[21]["cards"], self.HIS_CARDS, "every card of the old deck is in the new one")
+        self.assertEqual(game.things[20]["cards"], self.HIS_CARDS, "and the old deck still has them")
+        self.assertEqual(game.log, ["open", "tab Deck", "equip 21", "box Yes", "close"])
+        box = self.last("gear_box")
+        self.assertEqual((box["answer"], box["title"]), ("yes", "equipping empty deck"))
+        self.assertEqual(self.last("gear_deck_copied")["by"], "the game")
+        equipped = self.last("gear_equipped")
+        self.assertEqual((equipped["item"], equipped["copiedBy"], equipped["room"]), ("Novice Death Deck", "the game", [20, 3, 3, 8]))
+        self.assertEqual(equipped["cardsAfter"], {"Ghoul": 3, "Banshee": 3, "Pixie": 2, "Death Trap": 2})
+        self.assertEqual(self.rebuilds, ["deck changed to Novice Death Deck"], "the deck update is asked to fill the new room")
+        self.assertIn("His cards were copied into Novice Death Deck", auto_equip.status()["autoEquipNote"])
+        self.assertIsNone(auto_equip._run["deck_copy"])
+        self.assertIsNone(self.state["side_task"])
+
+    def test_a_deck_with_fewer_copies_keeps_as_many_as_it_allows(self):
+        game = self.decks(cards=24, own=2, other=2)
+        self.assertTrue(self.step(game))
+        self.assertEqual(game.deck_on(), 21)
+        self.assertEqual(game.things[21]["cards"], {501: 2, 502: 2, 503: 2, 504: 2})
+        self.assertEqual(self.last("gear_deck_copied")["by"], "the game")
+
+    def test_a_deck_that_is_not_empty_gets_his_cards_through_the_deck_page(self):
+        game = self.decks(new_cards={502: 1})
+        self.assertTrue(self.step(game))
+        self.assertNotIn("box Yes", game.log, "the game only asks about an empty deck")
+        self.assertEqual(game.copies, [{"Ghoul": 3, "Banshee": 3, "Pixie": 2, "Death Trap": 2}])
+        self.assertEqual(game.things[21]["cards"], self.HIS_CARDS)
+        self.assertEqual(self.last("gear_deck_copied")["by"], "the deck page")
+        self.assertEqual(self.rebuilds, ["deck changed to Novice Death Deck"])
+        self.assertIsNone(auto_equip._run["deck_copy"])
+        self.assertFalse(os.path.exists(os.path.join(self.folder.name, auto_equip.DECK_COPY_FILE)))
+
+    def test_when_his_cards_cannot_be_copied_the_old_deck_goes_back_on_and_the_new_one_is_left(self):
+        game = self.decks(new_cards={502: 1})
+        game.copy_fails = ["short"]
+        self.assertTrue(self.step(game))
+        self.assertEqual(game.deck_on(), 20, "the old deck is back on")
+        self.assertEqual(game.things[20]["cards"], self.HIS_CARDS, "with every card it had")
+        restored = self.last("gear_deck_restored")
+        self.assertEqual((restored["item"], restored["back"], restored["restored"]), ("Novice Death Deck", "Starter Deck", True))
+        self.assertIn("Put Starter Deck back on", auto_equip.status()["autoEquipNote"])
+        self.assertEqual(self.rebuilds, [])
+        game.log.clear()
+        for _ in range(3):
+            self.clock[0] += auto_equip.RETRY_AFTER + 1
+            self.assertFalse(self.step(game))
+        self.assertEqual(game.log, [], "the new deck is not tried again")
+
+    def test_an_interrupted_copy_goes_on_at_the_next_look(self):
+        game = self.decks(new_cards={502: 1})
+        game.copy_fails = ["interrupt"]
+        self.assertTrue(self.step(game))
+        self.assertEqual(game.deck_on(), 21)
+        self.assertIsNotNone(auto_equip._run["deck_copy"])
+        self.assertIn("will go on", auto_equip.status()["autoEquipNote"])
+        self.assertTrue(os.path.exists(os.path.join(self.folder.name, auto_equip.DECK_COPY_FILE)))
+        self.assertTrue(self.step(game), "the next look finishes the copy before anything else")
+        self.assertEqual(game.things[21]["cards"], self.HIS_CARDS)
+        self.assertIsNone(auto_equip._run["deck_copy"])
+
+    def test_an_unfinished_copy_survives_an_engine_restart(self):
+        game = self.decks(new_cards={502: 1})
+        game.copy_fails = ["interrupt"]
+        self.step(game)
+        auto_equip.configure(emit=lambda kind, **body: self.events.append((kind, body)), state=self.state, flags=self.flags,
+                             run_dir=self.folder.name)
+        auto_equip._run["library"] = FakeLibrary({4740: game.things[20]["item"], 4748: game.things[21]["item"]})
+        pending = auto_equip._run["deck_copy"]
+        self.assertEqual((pending["newName"], pending["target"]), ("Novice Death Deck", self.HIS_CARDS))
+        self.assertTrue(self.step(game))
+        self.assertEqual(game.things[21]["cards"], self.HIS_CARDS)
+
+    def test_a_copy_left_for_a_deck_no_longer_worn_is_dropped(self):
+        game = self.decks(new_cards={502: 1})
+        game.copy_fails = ["interrupt"]
+        self.step(game)
+        game._wear(20)   # the player put the old deck back on by hand
+        game.copies.clear()
+        self.step(game)
+        self.assertEqual(game.copies, [], "the deck page is not used on a deck that is not the one being filled")
+        self.assertIsNone(auto_equip._run["deck_copy"])
+        self.assertEqual(self.last("gear_deck_copy_dropped")["why"], "another deck is worn now")
+        self.assertEqual(game.things[20]["cards"], self.HIS_CARDS)
+
+    def test_copies_interrupted_again_and_again_end_with_the_old_deck(self):
+        game = self.decks(new_cards={502: 1})
+        game.copy_fails = ["interrupt"] * 5
+        for _ in range(auto_equip.COPY_TRIES):
+            self.step(game)
+        self.assertEqual(game.deck_on(), 20)
+        self.assertTrue(self.last("gear_deck_restored")["restored"])
+
+    def test_no_deck_is_changed_while_his_cards_cannot_be_read(self):
+        game = self.decks()
+        game.decks_unreadable = True
+        self.assertTrue(self.step(game))
+        self.assertEqual(game.deck_on(), 20)
+        self.assertNotIn("tab Deck", game.log)
+        self.assertIn("could not be read", self.last("auto_equip_done")["why"])
+
+    def test_a_copy_question_without_a_readable_yes_is_answered_no_and_the_page_copies(self):
+        game = self.decks()
+        game.box_labels = ("", "No")
+        self.assertTrue(self.step(game))
+        self.assertIn("box No", game.log)
+        self.assertEqual(self.last("gear_box")["answer"], "no")
+        self.assertEqual(game.things[21]["cards"], self.HIS_CARDS)
+        self.assertEqual(self.last("gear_deck_copied")["by"], "the deck page")
+
+    def test_an_unexpected_box_is_answered_no_and_logged(self):
+        game = self.game(*self.hats())
+        game.odd_box_after = 3
+        self.assertTrue(self.step(game))
+        self.assertIn("box No", game.log)
+        box = self.last("gear_box")
+        self.assertEqual((box["answer"], box["why"], box["caption"]), ("no", "a box auto equip does not expect", "something else entirely?"))
+        self.assertEqual(game.worn("Hat"), 3)
+
+    def test_gear_and_deck_in_one_visit_deck_last(self):
+        game = self.game(*self.hats(), (20, deck("Starter Deck", cards=14, template=4740), True),
+                         (21, deck("Novice Death Deck", level=10, school="Death", template=4748), False))
+        game.things[20]["cards"] = dict(self.HIS_CARDS)
+        self.assertTrue(self.step(game))
+        self.assertEqual((game.worn("Hat"), game.deck_on()), (3, 21))
+        self.assertEqual(game.log, ["open", "tab Hat", "equip 3", "tab Deck", "equip 21", "box Yes", "close"])
+
+    def test_a_dry_run_names_the_deck_it_would_put_on(self):
+        self.flags["autoEquipDryRun"] = True
+        game = self.decks()
+        self.assertFalse(self.step(game))
+        self.assertEqual(game.log, [])
+        self.assertIn("Deck: Novice Death Deck (holds 20 cards", auto_equip.status()["autoEquipNote"])
+
+    def test_copy_target_and_shortfall(self):
+        spells = {t: SPELLS[t] for t in self.HIS_CARDS}
+        target, room = auto_equip.copy_target(self.HIS_CARDS, deck_limits(cards=20, own=2, other=1), spells, "Death")
+        self.assertEqual((target, room), ({501: 2, 502: 2, 503: 1, 504: 2}, 20), "Pixie is a Life spell: other copies")
+        self.assertEqual(auto_equip.copy_shortfall(target, room, {501: 2, 502: 2, 503: 1, 504: 2, 999: 3}), [])
+        self.assertEqual(auto_equip.copy_shortfall(target, room, {501: 2, 502: 1, 503: 1, 504: 2}), [(502, 2, 1)])
+        self.assertEqual(auto_equip.copy_shortfall(target, room, None), [("unreadable", 7, 0)])
+        tight, room = auto_equip.copy_target(self.HIS_CARDS, deck_limits(cards=6), spells, "Death")
+        self.assertEqual(auto_equip.copy_shortfall(tight, room, {501: 3, 502: 3}), [], "a deck that cannot hold them all must be full of them")
+        self.assertEqual(auto_equip.copy_shortfall(tight, room, {501: 3, 502: 2}), [("total", 6, 5)])
+        unknown, _ = auto_equip.copy_target({777: 4}, deck_limits(own=4, other=2), {}, "Death")
+        self.assertEqual(unknown, {777: 2}, "a spell the files do not know counts as the stricter kind")
+
+    def test_box_choice(self):
+        copy = {"caption": "<center>Would you like to copy the spells from your old deck to your empty deck?</center>",
+                "buttons": [("centerButton", "Yes", True), ("rightButton", "No", True)]}
+        self.assertEqual(auto_equip.box_choice("Deck", copy)[:2], ("centerButton", "yes"))
+        self.assertEqual(auto_equip.box_choice("Hat", copy)[:2], ("rightButton", "no"), "only a deck is copied into")
+        hidden = dict(copy, buttons=[("centerButton", "Yes", False), ("rightButton", "No", True)])
+        self.assertEqual(auto_equip.box_choice("Deck", hidden)[:2], ("rightButton", "no"))
+        self.assertEqual(auto_equip.box_choice("Deck", {"caption": "Sell this?", "buttons": []})[:2], (None, "no"))
 
     def test_the_better_hat_is_put_on_and_checked_in_memory(self):
         game = self.game(*self.hats())

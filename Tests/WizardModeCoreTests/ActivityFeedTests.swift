@@ -103,6 +103,23 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(done.detail, "Health 702 → 732")
     }
 
+    func testEventsDescribeDeckSwaps() throws {
+        var memory = ActivityText.Memory()
+        let box = try XCTUnwrap(ActivityText.describeEvent(["kind": "gear_box", "answer": "yes", "slot": "Deck",
+                                                            "caption": "would you like to copy the spells from your old deck to your empty deck?",
+                                                            "why": "the game offers to copy his cards into the empty deck"], memory: &memory))
+        XCTAssertEqual(box.title, "Answered Yes to \u{201C}would you like to copy the spells from your old deck to your empty deck?\u{201D}")
+        XCTAssertEqual(box.category, .quest)
+        let copied = try XCTUnwrap(ActivityText.describeEvent(["kind": "gear_deck_copied", "item": "Novice Death Deck", "by": "the game",
+                                                               "cards": ["Ghoul": 3, "Banshee": 3]], memory: &memory))
+        XCTAssertEqual(copied.title, "His cards are in Novice Death Deck")
+        XCTAssertEqual(copied.detail, "copied by the game · Banshee 3, Ghoul 3")
+        let back = try XCTUnwrap(ActivityText.describeEvent(["kind": "gear_deck_restored", "item": "Novice Death Deck", "back": "Starter Deck",
+                                                             "restored": true, "why": "his cards did not all arrive in the new deck"], memory: &memory))
+        XCTAssertEqual(back.title, "Put Starter Deck back on")
+        XCTAssertEqual(back.category, .problem)
+    }
+
     func testHookWritesAreInstallsAtAttachAndRemovalsAtDetach() throws {
         var memory = ActivityText.Memory()
         let write: [(String, String)] = [("address", "0x1417f0cd0"), ("size", "816"), ("ok", "True")]
