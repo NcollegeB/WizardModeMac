@@ -2713,13 +2713,39 @@ async def menu_left_open(client):
     test = state.get("team_up_test")
     if state.get("side_task") or recovery["active"] or team_up["waiting"] or team_up["status"] or (test and not test.done()):
         return None
-    if client.is_foreground:
+    if client.is_foreground and not flags["questing"]:
         return None  # the player has the game in front and may have opened it
     if not await is_free(client):
         return None
     for path in MENU_EXITS:
         if await is_visible_by_path(client, path):
             return path
+    if await shop_window_exit(client):
+        return SHOP_GUI
+    return None
+
+
+# The bank (and other "shopGUI" windows) keep their exit button at different depths. On
+# 2026-11-26 walking through the dorm bumped into the bank chest and opened it; nothing closed
+# it, and questing waited behind it until the user noticed.
+SHOP_GUI = ["WorldView", "shopGUI"]
+
+
+async def shop_window_exit(client):
+    """The visible exit button of an open shopGUI window (the bank's included), or None."""
+    shop = await get_window_from_path(client.root_window, SHOP_GUI)
+    if not shop or not await shop.is_visible():
+        return None
+    pending = [shop]
+    while pending:
+        window = pending.pop()
+        for child in await window.children():
+            with contextlib.suppress(Exception):
+                if not await child.is_visible():
+                    continue
+                if (await child.name()).lower() in ("exit", "btnexit", "closebutton", "close_button"):
+                    return child
+                pending.append(child)
     return None
 
 
@@ -2768,7 +2794,11 @@ async def check_where_he_is(client, now):
         emit("pressing_play", again=True, waited=seconds)
         await click_window_by_path(client, play_button_path, True)
     elif action == "close_menus":
-        await asyncio.wait_for(exit_menus(client, MENU_EXITS), 15)
+        exit_button = await shop_window_exit(client)
+        if exit_button is not None:
+            await client.mouse_handler.click_window(exit_button)
+        else:
+            await asyncio.wait_for(exit_menus(client, MENU_EXITS), 15)
     elif action == "relogin":
         notify("The game went back to the login screen. Logging in again.")
         ok = False

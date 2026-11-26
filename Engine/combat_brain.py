@@ -134,6 +134,30 @@ class Card:
     self_mod: Optional[Modifier] = None    # what it also hangs on the caster (Feint's +30%)
     enchanted: bool = False
     ready: bool = True                     # castable this round (not greyed out)
+    heal: Optional[float] = None           # health a heal gives its target, None when unknown
+    self_damage: float = 0.0               # damage the card does to the caster himself
+
+
+def margin_for_own_damage(me: "Member") -> float:
+    """What else may hit him in the round he casts. Enemies can act before his spell
+    resolves, so the worst drop in his health between two rounds this fight counts too."""
+    return max(0.0, me.incoming)
+
+
+def would_kill_me(card: Card, me: "Member") -> bool:
+    """The user's rule (2026-11-26): before casting any card, check that it can't kill him.
+    A card that hurts its caster is only cast while his health covers that damage plus the
+    worst hit he has taken this fight. Every number comes from the card and his live health."""
+    return card.self_damage > 0 and me.health <= card.self_damage + margin_for_own_damage(me)
+
+
+def heal_gain(card: Card, me: "Member") -> Optional[float]:
+    """Expected health a heal cast on himself gives back, after its own damage to him, and
+    no more than he is missing. None when the heal's size is unknown."""
+    if card.heal is None:
+        return None
+    after = min(float(me.max_health), me.health - card.self_damage + card.heal)
+    return card.accuracy * (after - me.health)
 
 
 @dataclass
@@ -307,6 +331,8 @@ def _apply(state: _State, action, cards: Sequence[Card], mode: Mode):
             foes[i] = _Foe(f.idx, new_hp, tuple(m for m in f.mods if m not in ut), f.boss, f.taken)
         mine = tuple(m for m in mine if m not in used_mine)
         value += healed * mode.drain_value * (1 - state.my_share)
+        # health an attack costs him counts against it the way health it drains counts for it
+        value -= card.self_damage * card.accuracy * mode.drain_value * (1 - state.my_share)
     elif kind == "trap":
         for i, f in enumerate(foes):
             if f.idx == target:
@@ -472,12 +498,15 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
         pips = max([_cost(c) for c in cards if c.ready] + [0])
     # a greyed card whose pip cost could not be read costs at least one more than we have
     cards = [c if c.ready or c.pips is not None else replace(c, pips=pips + 1) for c in cards]
-    hand = cards
+    # A card that could kill him with its own damage is never cast, and is not planned with.
+    hand = [c for c in cards if not would_kill_me(c, me)]
     cards = [c for c in hand if c.ready]   # what can be cast this round
 
     # 1. Survival first
     share = me.health_share
     heals = [c for c in cards if c.kind == "heal" and _affordable(c, pips)]
+    # The heal that gives back the most health (after any damage it does to him) goes first.
+    heals.sort(key=lambda c: (-(heal_gain(c, me) if heal_gain(c, me) is not None else float("-inf")), _cost(c)))
     # One more round like the worst so far would leave too little: heal now, whatever the share.
     in_danger = me.incoming > 0 and me.health <= 2 * me.incoming
     if heals and "heal" in allowed and (share <= mode.heal_below or in_danger):
@@ -485,6 +514,18 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
             why = (f"health {me.health} is under two of the hits taken ({me.incoming:.0f})" if in_danger
                    else f"health {share:.0%}, heal line {mode.heal_below:.0%}")
             return Plan("heal", heals[0], me, reason=why)
+    # A heal that hurts him first can only be cast while he can take that damage. If that is
+    # all he holds, and after one more round like the worst so far he would need a heal but
+    # could no longer cast this one, cast it now.
+    if heals and "heal" in allowed and me.incoming > 0 and all(c.self_damage > 0 for c in heals):
+        later = replace(me, health=int(me.health - me.incoming))
+        needs_heal_then = later.health_share <= mode.heal_below or later.health <= 2 * me.incoming
+        best = heals[0]
+        gain = heal_gain(best, me)
+        if needs_heal_then and would_kill_me(best, later) and (gain is None or gain > 0):
+            return Plan("heal", best, me, reason=f"last round {best.name} can be cast safely "
+                                                 f"(health {me.health}, its own damage {best.self_damage:.0f}, "
+                                                 f"worst hit {me.incoming:.0f})")
     # A potion is the last resort (the user's rule): only when the worst round so far would
     # kill Wizard outright, no heal card can be cast, and the fight can't simply be won now.
     one_shot = me.incoming > 0 and me.health <= me.incoming
