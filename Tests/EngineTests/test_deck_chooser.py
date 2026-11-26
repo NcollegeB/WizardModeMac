@@ -75,6 +75,28 @@ class Classification(unittest.TestCase):
         sacrifice = Card("Sacrifice", "Death", 3, 85, (Effect(kind="damage", target="self", param=250), Effect(kind="heal", target="self", param=700)), 3)
         self.assertEqual(chooser.role_of(sacrifice, "Death"), "heal")
 
+    def test_a_heal_that_hurts_him_first_stays_next_to_one_that_does_not(self):
+        """As read live on 2026-11-25. Combat casts it only while his health can take its own damage."""
+        sacrifice = Card("Sacrifice", "Death", 3, 85, (Effect(kind="damage", target="self", param=250, damage_type="Moon"),
+                                                       Effect(kind="heal", target="friendly_single", param=700, damage_type="Life")), 3)
+        pixie = Card("Pixie", "Life", 2, 100, (Effect(kind="heal", target="self", param=400, damage_type="Life"),), 3)
+        self.assertEqual(chooser.self_damage_of(sacrifice.effects), 250)
+        self.assertAlmostEqual(chooser.heal_value(sacrifice), 450 * .85)
+        self.assertEqual(sorted(chooser.pick_order([sacrifice, pixie], "Death")), ["Pixie", "Sacrifice"],
+                         "one of each beats two of either")
+        self.assertEqual(chooser.pick_order([pixie, sacrifice], "Death")[0], "Pixie", "a one-heal deck gets the surer heal")
+        self.assertEqual(chooser.pick_order([sacrifice], "Death"), ["Sacrifice", "Sacrifice"])
+
+    def test_a_heal_that_costs_more_than_it_gives_is_left_out(self):
+        bad = Card("Bad", "Death", 2, 100, (Effect(kind="damage", target="self", param=500), Effect(kind="heal", target="self", param=300)), 3)
+        self.assertIsNone(chooser.role_of(bad, "Death"))
+
+    def test_an_attack_that_hurts_him_counts_that_against_its_strength(self):
+        reckless = Card("Reckless", "Death", 2, 100, (Effect(kind="damage", target="enemy_single", param=400),
+                                                      Effect(kind="damage", target="self", param=150)), 3)
+        self.assertEqual(chooser.role_of(reckless, "Death"), "attack")
+        self.assertEqual(chooser.strength(reckless), 250)
+
     def test_a_blade_that_lasts_rounds_is_an_aura_not_a_blade(self):
         aura = Card("Aura", "Death", 4, 100, (Effect(kind="modify_outgoing_damage", target="self", param=25, rounds=4, damage_type="Death"),), 3)
         self.assertIsNone(chooser.role_of(aura, "Death"))

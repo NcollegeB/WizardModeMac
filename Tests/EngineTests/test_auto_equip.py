@@ -1343,9 +1343,17 @@ class Visits(unittest.TestCase):
         self.assertFalse(self.step(game))
         self.assertEqual((game.log, self.events), ([], []))
 
-    def test_outside_wizard_city_nothing_happens(self):
+    def test_krokotopia_gets_auto_equip_too(self):
+        # The user, 2026-11-26: questing keeps going past Wizard City, and auto equip with it.
         game = self.game(*self.hats())
         game.zone_ = "Krokotopia/KT_Hub"
+        self.assertTrue(self.step(game))
+        self.assertEqual(game.worn("Hat"), 3)
+        self.assertEqual(game.log, ["open", "tab Hat", "equip 3", "close"])
+
+    def test_between_zones_nothing_happens(self):
+        game = self.game(*self.hats())
+        game.zone_ = None
         self.assertFalse(self.step(game))
         self.assertEqual(self.events, [])
 

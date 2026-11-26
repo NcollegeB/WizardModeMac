@@ -9,8 +9,8 @@ cost too many clients.
 - "hops": teleports of at most HOP_UNITS along the zone's navigation points, each one
           closer to the target and never past it, the last one onto the target.
 - "walk": on foot along the zone's navigation graph. Where the graph has no way there, or
-          walls stop him twice, the rest is one jump (single jumps cost fewer clients than
-          runs of hops in the 2026-11-25 trial).
+          walls stop him twice, the rest is done in short hops 3 s apart (long jumps lost
+          the client on 2026-11-26).
 
 A move shorter than WALK_FROM (a lift out of the ground, a step onto an NPC) is always a
 teleport. Doors between zones are handled by the caller (mac_adapter's walk-in), and
@@ -22,6 +22,9 @@ import contextlib
 import heapq
 
 MODES = ("jump", "hops", "walk")
+# The user prefers teleporting ("the teleporting works much better"). Hops 3 s apart, counted
+# from the last jump, lost 1 client in about 170 jumps on 2026-11-25; walking lost none and
+# stays one click away in the app.
 DEFAULT = "hops"
 HOP_UNITS = 1500.0
 FARTHEST_JUMP = 10000.0
@@ -48,7 +51,9 @@ def mode() -> str:
 
 def hop_limit() -> float:
     """The longest single teleport the current mode allows."""
-    return HOP_UNITS if current["mode"] == "hops" else FARTHEST_JUMP
+    # Walk mode's fallback hops short too: on 2026-11-26 (01:30Z) walking found no way across
+    # Triton Avenue and the fallback went in two 9,900-unit jumps; the second lost the client.
+    return FARTHEST_JUMP if current["mode"] == "jump" else HOP_UNITS
 
 
 def flat(a, b) -> float:

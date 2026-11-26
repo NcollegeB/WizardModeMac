@@ -69,6 +69,13 @@ class Buttons(unittest.TestCase):
         self.assertIsNone(sw.pick_close_button([("o", "leftButton", "OK"), ("y", "rightButton", "Endorse")]))
         self.assertEqual(sw.pick_close_button([("o", "leftButton", "OK"), ("c", "rightButton", "Cancel")])[0], "c")
 
+    def test_the_membership_wall_is_closed_with_no_thanks_only(self):
+        buttons = [("p", "btnAccessPass", "Pay for Area With Crowns"), ("u", "btnSubscribe", "Upgrade"),
+                   ("m", "btnSubscribe", "Become a Member"), ("c", "btnBuyCrowns", "Buy Crowns"), ("n", "btnNoThanks", "No Thanks")]
+        self.assertEqual(sw.pick_close_button(buttons)[0], "n")
+        self.assertIsNone(sw.pick_close_button(buttons[:4]), "with no No Thanks, nothing is pressed")
+        self.assertIsNone(sw.pick_close_button([("u", "btnSubscribe", "Upgrade")], preferred="Upgrade"))
+
     def test_unlabelled_close_button_found_by_name(self):
         self.assertEqual(sw.pick_close_button([("e", "btnEndorse", "Endorse"), ("x", "CloseButton", "")])[0], "x")
 

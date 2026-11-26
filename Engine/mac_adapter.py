@@ -436,7 +436,7 @@ async def _door_prompt(client):
 
     Only "... to enter" prompts, and never in a Spiral Chamber: on 2026-11-25 the X pressed
     after walking up to the Spiral door opened the Spiral Map with Krokotopia picked, and
-    this wizard stays in Wizard City."""
+    the engine never uses the Spiral door itself (the player takes him to a new world)."""
     try:
         from src.utils import is_visible_by_path, get_window_from_path
         if not await is_visible_by_path(client, ["WorldView", "NPCRangeWin"]):
@@ -519,6 +519,7 @@ async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
                 hop = min(closer, key=lambda v: v.distance(xyz))
                 trail("hop", to=_short(hop), length=round(current.distance(hop)), left=round(hop.distance(xyz)))
                 await _direct_teleport(self, hop, **kwargs)
+                _settle["last"] = time.time()
                 await asyncio.sleep(_HOP_SETTLE_SECONDS)
                 if await self.in_battle() or await self.is_loading() or await self.zone_name() != zone:
                     return  # a duel or a door took over; the caller looks again afterwards
@@ -541,7 +542,13 @@ async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
     with contextlib.suppress(Exception):
         await remember_ground_near(self, xyz)
     _last_jump.update(start=await self.body.position(), target=xyz, at=time.time())
-    return await _direct_teleport(self, xyz, yaw, **kwargs)
+    try:
+        return await _direct_teleport(self, xyz, yaw, **kwargs)
+    finally:
+        # The gap to the next teleport counts from this jump, not from when this call began:
+        # a call that hopped for 10 s was followed by another jump 0.4 s later, then a third,
+        # and the client was lost (2026-11-25 23:19Z, taking wisps in the Commons).
+        _settle["last"] = time.time()
 
 
 Client.teleport = _teleport_in_hops
@@ -967,6 +974,10 @@ async def _walk_instead(self, xyz):
     if travel.mode() != "walk" or walk_last_stretch or _walking["on"]:
         return False
     try:
+        if "/Interiors/" in (await self.zone_name() or ""):
+            # Rooms are small and full of furniture: walking the dorm bumped into the bank
+            # chest and opened it (2026-11-26). Indoors a move stays a teleport.
+            return False
         here = await self.body.position()
         if travel.flat(here, xyz) <= travel.WALK_FROM:
             return False  # a lift out of the ground or a step onto an NPC: a teleport

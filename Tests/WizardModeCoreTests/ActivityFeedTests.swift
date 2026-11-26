@@ -55,6 +55,17 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(unknown.category, .quest)
     }
 
+    func testGarbageCoordinatesDoNotCrash() throws {
+        // 2026-11-25: a quest position read mid-load put -1.2e38 into the action log, and the
+        // app trapped converting it to Int as soon as it opened.
+        XCTAssertEqual(ActivityText.point("(-121434092329827946050451296851337412608,-121434092329827946050451296851337412608,5)"), "(?, ?, 5)")
+        XCTAssertEqual(ActivityText.number("171733740307309301878171218014810144768"), "1.71734e+38")
+        XCTAssertEqual(ActivityText.number("8.0"), "8")
+        let line = "23:22:24.335 teleport_too_far distance=171733740307309301878171218014810144768 to=(-121434092329827946050451296851337412608,-121434092329827946050451296851337412608,-121434092329827946050451296851337412608)"
+        let parsed = try XCTUnwrap(ActivityText.parseAction(line))
+        _ = ActivityText.describeAction(kind: parsed.kind, fields: parsed.fields)
+    }
+
     func testEventsDescribeCombatAndQuestSteps() throws {
         var memory = ActivityText.Memory()
         let plan = try XCTUnwrap(ActivityText.parseEvent(#"{"action": "attack", "card": "Dark Sprite", "target": "Haunted Minion", "pips": 1, "health": 702, "reason": "most expected damage over 3 rounds", "kind": "combat_plan", "t": "2026-11-24T19:38:57.665Z"}"#))
@@ -82,6 +93,12 @@ final class ActivityFeedTests: XCTestCase {
         let error = try XCTUnwrap(ActivityText.describeEvent(["kind": "task_error", "task": "combat_loop", "error": "MemoryInvalidated()"], memory: &memory))
         XCTAssertEqual(error.category, .problem)
         XCTAssertEqual(error.title, "Error in combat_loop")
+
+        let wall = try XCTUnwrap(ActivityText.describeEvent(["kind": "membership_wall", "place": "The Pyramid of the Sun",
+                                                             "zone": "Krokotopia/KT_Hub", "closed_with": "btnNoThanks"], memory: &memory))
+        XCTAssertEqual(wall.category, .problem)
+        XCTAssertEqual(wall.title, "Membership paywall reached at The Pyramid of the Sun. Questing stopped.")
+        XCTAssertEqual(wall.detail, "Nothing was bought. Get a membership or switch to side quests.")
     }
 
     func testEventsDescribeGearChanges() throws {

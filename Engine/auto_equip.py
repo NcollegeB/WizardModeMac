@@ -228,8 +228,8 @@ async def _step(game) -> bool:
     if _engine["state"].get("side_task") or _deck_update_busy() or not await game.idle_in_world():
         return False  # another side task has a window open, or a scene or popup is on
     zone = await game.zone()
-    if not zone or not zone.startswith("WizardCity/"):
-        return False
+    if not zone:
+        return False  # between zones; any world will do once he is in one (Krokotopia and on)
     if _run["deck_copy"]:
         # A deck went on and his cards are not all in it yet: that comes before anything else.
         if await game.book_open() or await game.mobs_near(MOB_DISTANCE):

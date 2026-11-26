@@ -1,6 +1,6 @@
 # WizardModeMac
 
-WizardModeMac is a macOS port of Deimos for one wizard in Wizard City. Open the official Mac edition of Wizard101, pick your character, enter the world and then switch to WizardModeMac. Leave the game window open and unminimized; it keeps working while another app is in front and your pointer stays free.
+WizardModeMac is a macOS port of Deimos for one wizard, from Wizard City on. Open the official Mac edition of Wizard101, pick your character, enter the world and then switch to WizardModeMac. Leave the game window open and unminimized; it keeps working while another app is in front and your pointer stays free.
 
 ## Current capabilities
 
@@ -9,7 +9,7 @@ WizardModeMac runs the actual Deimos v3.14.1 engine (teleport, quest targeting, 
 | Feature | Status |
 | --- | --- |
 | Auto Combat | Verified live in the background. Deimos's default combat config picks and casts. |
-| Auto Questing | Verified live in the background with Deimos's teleport: several Unicorn Way objectives in one unattended run. Stays in Wizard City and stops at the Spiral door. |
+| Auto Questing | Verified live in the background with Deimos's teleport: several Unicorn Way objectives in one unattended run. Keeps going past Wizard City (Krokotopia and on) until the game asks for a membership or crowns for an area; never uses the Spiral door itself. |
 | Auto Dialogue | Verified live in the background, including accepting quests from NPCs. |
 | Health | Deimos's wisp and potion logic, plus a guard that rests below 70% health. |
 | Auto equip | Not in Deimos, off by default with a dry run first: wears the best gear and deck the wizard already owns, damage first; a new deck gets his cards copied into it. Gear verified live; deck swaps tested offline so far. See [Docs/Auto-Equip.md](Docs/Auto-Equip.md). |

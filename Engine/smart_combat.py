@@ -12,6 +12,7 @@ read fails, the round is stock Deimos.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Callable, Dict, FrozenSet, List, Optional, Tuple
 
 from loguru import logger
@@ -97,15 +98,29 @@ def allowed_actions(config) -> FrozenSet[str]:
     return frozenset(found)
 
 
-async def damage_range(effect) -> Optional[Tuple[float, float, float]]:
+def _enemy_damage(et, tgt) -> bool:
+    return et in IMMEDIATE_DAMAGE and tgt in enemy_targets
+
+
+def _own_damage(et, tgt) -> bool:
+    return et in IMMEDIATE_DAMAGE and tgt is EffectTarget.self
+
+
+def _heal_on_me(et, tgt) -> bool:
+    # heals that can be cast on the caster; "not me" heals are no use to a solo wizard
+    return et in heal_effects and tgt in ally_targets and tgt is not EffectTarget.friendly_single_not_me
+
+
+async def damage_range(effect, counts=_enemy_damage) -> Optional[Tuple[float, float, float]]:
     """(lowest, average, highest) immediate enemy damage of one effect tree.
+    With `counts` it sums whatever else that test picks out (own damage, heals).
 
     Random and Variable effects pick ONE child (Dark Sprite: 65/75/85/95/105),
     so they are not summed. Effect lists add up. Returns None when part of the
     tree cannot be judged (conversions)."""
     cls = type(effect)
     if issubclass(cls, (RandomSpellEffect, VariableSpellEffect)):
-        kids = [await damage_range(e) for e in await effect.effects_list()]
+        kids = [await damage_range(e, counts) for e in await effect.effects_list()]
         if any(k is None for k in kids):
             return None
         kids = [k for k in kids if k[2] > 0] or [(0.0, 0.0, 0.0)]
@@ -113,23 +128,40 @@ async def damage_range(effect) -> Optional[Tuple[float, float, float]]:
     if issubclass(cls, CompoundSpellEffect):
         total = [0.0, 0.0, 0.0]
         for e in await effect.effects_list():
-            k = await damage_range(e)
+            k = await damage_range(e, counts)
             if k is None:
                 return None
             total = [a + b for a, b in zip(total, k)]
         return tuple(total)
     if issubclass(cls, ConditionalSpellEffect):
-        kids = [await damage_range(await el.effect()) for el in await effect.elements()]
+        kids = [await damage_range(await el.effect(), counts) for el in await effect.elements()]
         if not kids or any(k is None for k in kids):
             return None
         return (min(k[0] for k in kids), sum(k[1] for k in kids) / len(kids), max(k[2] for k in kids))
     if issubclass(cls, HangingConversionSpellEffect):
         return None
     et, tgt = await effect.effect_type(), await effect.effect_target()
-    if et in IMMEDIATE_DAMAGE and tgt in enemy_targets:
+    if counts(et, tgt):
         v = float(max(0, await effect.effect_param()))
         return (v, v, v)
     return (0.0, 0.0, 0.0)
+
+
+async def own_damage_and_heal(top) -> Tuple[float, Optional[float]]:
+    """Average damage a card does to its caster, and the health it heals (None if unreadable),
+    both read from the card's own effects, so any card of any school is judged the same way."""
+    own, healed = 0.0, 0.0
+    for e in top:
+        hurt = await damage_range(e, _own_damage)
+        if hurt is None:
+            hurt = (0.0, 0.0, 0.0)   # a conversion: its outcome can't be read ahead, counted as none
+        own += hurt[1]
+        gain = await damage_range(e, _heal_on_me)
+        if gain is None:
+            healed = None
+        elif healed is not None:
+            healed += gain[1]
+    return own, (healed if healed else None)
 
 
 class SmartCombat(SprintyCombat):
@@ -195,6 +227,10 @@ class SmartCombat(SprintyCombat):
             template_id = None
         top_targets = [await e.effect_target() for e in top]
         parsed = brain.Card(key=card, name=name, kind="other", enchanted=enchanted)
+        try:
+            parsed.self_damage, parsed.heal = await own_damage_and_heal(top)
+        except Exception:
+            pass
 
         if EffectTarget.spell in top_targets:
             parsed.kind = "enchant"
@@ -218,10 +254,6 @@ class SmartCombat(SprintyCombat):
                             parsed.drain = float(await e.heal_modifier()) or 0.5
                         except Exception:
                             parsed.drain = 0.5
-                try:
-                    parsed.accuracy = max(0.05, min(1.0, (await card.accuracy()) / 100.0))
-                except Exception:
-                    parsed.accuracy = 0.85
             else:
                 for e in effects:
                     et, tgt = await e.effect_type(), await e.effect_target()
@@ -245,6 +277,10 @@ class SmartCombat(SprintyCombat):
                 if parsed.kind != "trap":
                     parsed.self_mod = None
 
+        try:
+            parsed.accuracy = max(0.05, min(1.0, (await card.accuracy()) / 100.0))
+        except Exception:
+            parsed.accuracy = 0.85 if parsed.kind == "damage" else 1.0
         try:
             rank = await (await card.wait_for_graphical_spell()).pip_cost()
             parsed.pips = await rank.spell_rank() if rank is not None else None
@@ -272,11 +308,14 @@ class SmartCombat(SprintyCombat):
         self._learn_from_hits(round_no, foes)
         for f in foes:
             f.taken = dict(TAKEN.get(f.name, {}))
-        cards = [await self._card(c) for c in await self.get_castable_cards()]
-        try:   # the whole hand, castable or not, for the event log (team fight 2026-11-24 cast nothing for 17 rounds)
-            whole = [f"{await c.name()}{'' if await c.is_castable() else ' (grey)'}" for c in await self.get_cards()]
-        except Exception:
-            whole = None
+        # The whole hand: greyed cards (not enough pips yet) are planned for later rounds,
+        # never cast now, so a cheap hit can wait for Banshee instead of using the traps up.
+        cards, whole = [], []
+        for c in await self.get_cards():
+            ready = await c.is_castable()
+            parsed = replace(await self._card(c), ready=ready)   # a copy: the parse cache stays clean
+            cards.append(parsed)
+            whole.append(f"{parsed.name}{'' if ready else ' (grey)'}")
         plan = brain.plan_round(me, foes, cards, self.mode, self._allowed)
         self._plan_key, self._plan = key, plan
         self._remember_hit(round_no, plan, me, foes)
@@ -286,7 +325,7 @@ class SmartCombat(SprintyCombat):
                           score=plan.score, options=plan.options, health=me.health, pips=me.pips,
                           incoming=self._incoming,
                           enemies=[(f.name, f.health, len(f.traps())) for f in foes],
-                          hand=whole, castable=[f"{c.name}:{c.kind}" for c in cards],
+                          hand=whole, castable=[f"{c.name}:{c.kind}" for c in cards if c.ready],
                           taken={f.name: f.taken for f in foes if f.taken})
         return plan
 
@@ -424,6 +463,14 @@ class SmartCombat(SprintyCombat):
             verdict = None
         if verdict == "skip":
             return False
+        if self._forced_card is None:
+            # Deimos picks the card itself on this line. Whatever the plan did or failed to do,
+            # it must not be one whose own damage could kill him (the user's rule, 2026-11-26).
+            try:
+                if await self._stock_card_kills_me(move_config):
+                    return False
+            except Exception as exc:
+                logger.debug(f"smart combat could not check {move_config.move} for self-damage: {exc!r}")
         try:
             return await super().try_execute_config(move_config, willcasted)
         finally:
@@ -454,6 +501,30 @@ class SmartCombat(SprintyCombat):
         self._on_decision("combat_potion", used=False, reason="flask did not go down")
         return False
 
+    async def _stock_card_kills_me(self, move_config: MoveConfig) -> bool:
+        spell = move_config.move.card
+        if not isinstance(spell, (NamedSpell, TemplateSpell)):
+            return False
+        if isinstance(spell, NamedSpell) and spell.name in ("pass", "none", "willcast", "discard"):
+            return False
+        matches = await super().try_get_spell(spell, only_enchantable=move_config.move.enchant is not None, multi=True)
+        if not matches or isinstance(matches, str):
+            return False
+        return await self._kills_me(matches if isinstance(matches, list) else [matches])
+
+    async def _kills_me(self, matches) -> bool:
+        """Would the card this line casts (Deimos takes the first match) kill him with its own damage?"""
+        card = await self._card(matches[0])
+        if card.self_damage <= 0:
+            return False
+        me = await self._member(await self.get_client_member())
+        me.incoming = self._incoming
+        if brain.would_kill_me(card, me):
+            self._on_decision("combat_skip_self_kill", card=card.name, own_damage=card.self_damage,
+                              health=me.health, worst_hit=self._incoming)
+            return True
+        return False
+
     async def _steer(self, move_config: MoveConfig) -> Optional[str]:
         """"skip" to pass over this priority line; None to let Deimos run it,
         after pointing it at the planned card and target when it is the line
@@ -469,11 +540,23 @@ class SmartCombat(SprintyCombat):
             return None
         target = move_config.target
         ttype = target.target_type if target is not None else None
-        if ttype in (TargetType.type_spell, TargetType.type_named, TargetType.type_ally, TargetType.type_allies,
-                     TargetType.type_select, TargetType.type_enemies):
-            return None
-        if ttype is TargetType.type_enemy and target.extra_data is not None:
-            return None   # enemy(2): the player chose
+        if ttype in (TargetType.type_spell, TargetType.type_ally, TargetType.type_allies):
+            return None   # enchants and helping allies stay as the config says
+        if ttype in (TargetType.type_named, TargetType.type_select, TargetType.type_enemies) or (
+                ttype is TargetType.type_enemy and target.extra_data is not None):
+            # Lines that pick their own enemy. They used to run untouched, and the default
+            # config's late "any<damage> @ enemies" line cast Dark Sprite in rounds the plan
+            # said to wait (live, 2026-11-25). With a plan in hand they no longer cast attacks,
+            # traps, blades or heals; with no plan (defer) they run as written.
+            plan = await self._current_plan()
+            matches = await super().try_get_spell(spell, only_enchantable=move.enchant is not None, multi=True)
+            if not matches or isinstance(matches, str):
+                return None
+            matches = matches if isinstance(matches, list) else [matches]
+            if plan.action == "defer":
+                return None
+            kinds = {(await self._card(c)).kind for c in matches}
+            return "skip" if kinds & {"damage", "trap", "blade", "heal", "ward"} else None
 
         matches = await super().try_get_spell(spell, only_enchantable=move.enchant is not None, multi=True)
         if not matches or isinstance(matches, str):

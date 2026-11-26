@@ -54,6 +54,7 @@ class Modes(unittest.TestCase):
         travel.current["mode"] = travel.DEFAULT
 
     def test_switching(self):
+        self.assertEqual(travel.mode(), "hops", "short hops are the default (the user prefers teleporting)")
         self.assertTrue(travel.set_mode("walk"))
         self.assertFalse(travel.set_mode("walk"), "already walking")
         self.assertFalse(travel.set_mode("fly"))
@@ -65,7 +66,7 @@ class Modes(unittest.TestCase):
         travel.set_mode("hops")
         self.assertEqual(travel.hop_limit(), travel.HOP_UNITS)
         travel.set_mode("walk")
-        self.assertEqual(travel.hop_limit(), travel.FARTHEST_JUMP, "what walking cannot reach is one jump, not a run of hops")
+        self.assertEqual(travel.hop_limit(), travel.HOP_UNITS, "what walking cannot reach is hopped short, never jumped far")
 
 
 class Routes(unittest.TestCase):
