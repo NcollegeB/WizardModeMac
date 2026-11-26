@@ -172,9 +172,11 @@ def emit(kind, **data):
 
 # The app takes a status file older than a few seconds (EngineStatus.isLive) for an engine
 # that has exited. Long steps write nothing of their own (attaching, a login, a realm change,
-# waiting out a duel before a stop), so a heartbeat writes the file again every few seconds
-# with the fields of the last write_status call. Without it an app opened during such a step
-# saw "stopped", and with automatic restarts on it started a second engine.
+# waiting out a duel before a stop, starting the game again after a lost client), so a
+# heartbeat writes the file again every few seconds with the fields of the last write_status
+# call. Without it the app said "The engine stopped unexpectedly" during such a step, and with
+# automatic restarts on it started a second engine (2026-11-26: "it keeps saying the engine
+# stopped").
 STATUS_HEARTBEAT_SECONDS = 2
 status_fields = {}
 
@@ -187,9 +189,14 @@ def write_status(**fields):
 
 
 async def status_heartbeat():
+    """Runs for the engine's whole life: main() starts it and cancels it before the last write.
+    A failed write must not end it, because a status file that stops changing reads as an
+    engine that has gone. It rewrites the last fields; write_status() would clear them."""
     while True:
         await asyncio.sleep(STATUS_HEARTBEAT_SECONDS)
-        _write_status_file()
+        if state.get("phase") != "stopped":
+            with contextlib.suppress(Exception):
+                _write_status_file()
 
 
 def _write_status_file():
@@ -3025,6 +3032,7 @@ async def session(credentials) -> str:
     tasks = []
     guard = None
     lost = False
+    mac_adapter.halted["on"] = False
     try:
         state["phase"] = "attaching"
         write_status()
@@ -3165,6 +3173,7 @@ async def session(credentials) -> str:
         # purpose: a cancellation arriving here must not skip the detach. The watchdog and a
         # Team Up test are stopped too: after an error in the loop above they were left
         # running, and the watchdog could still press Play or close menus after the detach.
+        mac_adapter.halted["on"] = True   # nothing still running may move him once we detach
         try:
             await cancel_all(tasks + [task for task in (guard, team_up.get("task"), state.get("team_up_test")) if task])
         except BaseException as exc:  # noqa: BLE001
@@ -3204,7 +3213,6 @@ async def main():
         # think that engine had stopped. Only the shared events file hears about this one.
         emit("engine_error", error="another engine is already attached to the game")
         return
-    heartbeat = asyncio.create_task(status_heartbeat(), name="status heartbeat")
     # Automatic deck updating keeps its own settings and status files next to the events file.
     deck_update.configure(emit, state, os.path.dirname(os.path.abspath(args.events)))
     world_state.configure(trail=mac_adapter.trail)
@@ -3213,6 +3221,7 @@ async def main():
     login["credentials"] = credentials
     relaunches = []
     sweeper = asyncio.create_task(sweep_crash_dialogs(), name="crash dialogs")
+    heartbeat = asyncio.create_task(status_heartbeat(), name="status heartbeat")
     while True:
         outcome = await session(credentials)
         if outcome != "client lost" or state["stop"] is not None:
