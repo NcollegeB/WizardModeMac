@@ -34,7 +34,9 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     /// overshoot) or "walk" (on foot along the zone's paths, one jump where walking cannot get there).
     public var travelMode: String
 
-    public static let combatModes = ["auto", "fast", "safe", "boss"]
+    /// The planner weighs kill time itself; the Balanced/Fast/Safe/Boss styles were taken out of
+    /// the app (user, 2026-11-26), and a saved older choice falls back to "auto".
+    public static let combatModes = ["auto"]
     public static let travelModes = ["jump", "hops", "walk"]
     public static let defaultTravelMode = "hops"
 

@@ -35,7 +35,7 @@ final class DeimosEngineTests: XCTestCase {
         XCTAssertEqual(EngineFlags(autoEquip: true, autoEquipDryRun: false).launchArguments,
                        ["--questing", "--combat", "--dialogue", "--auto-equip", "--auto-equip-live"])
         XCTAssertEqual(EngineFlags(smartCombat: false).launchArguments, ["--questing", "--combat", "--dialogue", "--no-smart-combat"])
-        XCTAssertEqual(EngineFlags(combatMode: "boss").launchArguments, ["--questing", "--combat", "--dialogue", "--combat-mode", "boss"])
+        XCTAssertEqual(EngineFlags(combatMode: "boss").combatMode, "auto", "the combat styles were taken out; an old saved one falls back")
         XCTAssertEqual(EngineFlags(combatMode: "nonsense").combatMode, "auto")
         XCTAssertEqual(EngineFlags(travelMode: "walk").launchArguments, ["--questing", "--combat", "--dialogue", "--travel-mode", "walk"])
         XCTAssertEqual(EngineFlags(travelMode: EngineFlags.defaultTravelMode).launchArguments, ["--questing", "--combat", "--dialogue"],

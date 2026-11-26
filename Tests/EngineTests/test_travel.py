@@ -68,6 +68,11 @@ class Modes(unittest.TestCase):
         travel.set_mode("walk")
         self.assertEqual(travel.hop_limit(), travel.HOP_UNITS, "what walking cannot reach is hopped short, never jumped far")
 
+    def test_final_jump_limit(self):
+        self.assertEqual(travel.final_jump_limit(travel.FARTHEST_JUMP), travel.FARTHEST_JUMP * 1.2)
+        self.assertEqual(travel.final_jump_limit(travel.HOP_UNITS), travel.HOP_UNITS * 2)
+        self.assertLess(travel.final_jump_limit(travel.HOP_UNITS), 9900, "never the size that crashed in Triton")
+
 
 class Routes(unittest.TestCase):
     def test_route_follows_the_links(self):
@@ -109,6 +114,22 @@ class Walking(unittest.IsolatedAsyncioTestCase):
         wizard = Wizard(P(0, 0), duel_after=3)
         self.graph(wizard.zone, line_graph())
         self.assertEqual(await travel.walk(wizard, P(4000, 0)), "interrupted")
+
+    async def test_switching_mode_mid_walk_stops_the_walk(self):
+        wizard = Wizard(P(0, 0))
+        self.graph(wizard.zone, line_graph())
+        goto = wizard.goto
+
+        async def switch_after_two(x, y):
+            await goto(x, y)
+            if wizard.walks == 2:
+                travel.set_mode("jump" if travel.mode() != "jump" else "walk")
+        wizard.goto = switch_after_two
+        try:
+            self.assertEqual(await travel.walk(wizard, P(4000, 0)), "mode changed")
+            self.assertEqual(wizard.walks, 2)
+        finally:
+            travel.current["mode"] = travel.DEFAULT
 
     async def test_no_graph(self):
         wizard = Wizard(P(0, 0))

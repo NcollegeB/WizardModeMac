@@ -28,6 +28,7 @@ BLADE_EFFECTS = {"modify_outgoing_damage", "modify_outgoing_damage_flat"}
 # A kill only counts when the lowest roll clears the enemy's health by this factor.
 # Enemy resistance, gear damage and criticals are not read, so leave a little room.
 KILL_MARGIN = 1.05
+MAX_LOOKAHEAD = 4   # rounds; enough to save from 0 pips for a 3-pip spell, or 1 pip for a 4-pip one
 
 
 @dataclass(frozen=True)
@@ -302,8 +303,12 @@ def _actions(state: _State, cards: Sequence[Card], allowed: FrozenSet[str], root
 
 def _apply(state: _State, action, cards: Sequence[Card], mode: Mode):
     kind, pos, target = action
-    hand = state.hand        # not shrunk: decks hold copies and a new card is drawn every round
-    card = cards[hand[pos]] if pos is not None else None
+    card = cards[state.hand[pos]] if pos is not None else None
+    # A card cast leaves the hand. The planner used to keep it, as if every copy were still
+    # there: one Dark Sprite counted as a Dark Sprite every round, and three Sprites beat
+    # saving for Banshee (user, 2026-11-26). The card drawn in its place is unknown, so
+    # nothing is added.
+    hand = state.hand if pos is None else state.hand[:pos] + state.hand[pos + 1:]
     pips = state.pips - (_cost(card) if card else 0) + 1      # a new pip each round
     foes, mine, value = list(state.foes), state.mine, 0.0
 
@@ -459,6 +464,30 @@ def _hold_traps_for(action, cards: Sequence[Card], me: Member, foes: Sequence[Me
     return None
 
 
+def _rounds_to_one_shot(cards: Sequence[Card], me: Member, foes: Sequence[Member], pips: int) -> Optional[int]:
+    """Rounds of look-ahead needed to cast the cheapest single-target attack whose lowest
+    roll kills an enemy outright, counting the traps in hand (one of each kind) on it and
+    the caster's blades; None when no attack can, or when one already can this round."""
+    traps = []
+    for c in cards:
+        if c.kind == "trap" and c.places is not None and not c.aoe and all(not has_same([t], c.places) for t in traps):
+            traps.append(c.places)
+    best = None
+    for c in cards:
+        if not (c.kind == "damage" and not c.aoe and (c.damage_low or c.damage)):
+            continue
+        for f in foes:
+            mods = list(f.modifiers) + [t for t in traps if not has_same(f.modifiers, t)]
+            low = _scale(c.damage_low or c.damage, c.school, me.modifiers, mods)[0] * f.taken_from(c.school)
+            if low >= f.health * KILL_MARGIN:
+                cost = _cost(c)
+                if best is None or cost < best:
+                    best = cost
+    if best is None:
+        return None
+    return max(best - pips, 0) + 1   # traps (usually free) go on while the pips come in
+
+
 def _quick_kill(cards: Sequence[Card], me: Member, foes: Sequence[Member], pips: int):
     """(card index, enemy index) of a ready single-target attack whose two casts in a row
     (this round and next, at average damage and accuracy) kill an enemy, preferring the
@@ -553,6 +582,15 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
         # each enemy's hit back: the mode's guess, or what this fight has shown if that is worse
         threat=max(mode.threat, me.incoming / max(1, len(alive))))
     depth = mode.boss_depth if any(f.is_boss for f in alive) else mode.depth
+    # Look far enough ahead to reach the cheapest attack that one-shots an enemy (with the
+    # traps in hand set on it while the pips come in, a pip a round), so saving for it is
+    # weighed against spending the pips now. User, 2026-11-26: with 1 pip vs a 200-health
+    # Buried Fear, a Dark Sprite now was picked over Death Trap then Banshee, which kills
+    # it; "save until a spell is one-shottable", not for the biggest one. With no such
+    # spell, the usual look-ahead picks what kills soonest.
+    reach = _rounds_to_one_shot(plannable, me, alive, pips)
+    if reach is not None:
+        depth = max(depth, min(reach, MAX_LOOKAHEAD))
     memo: dict = {}
     per_pip = [c.accuracy * c.damage * dict(state.foes[0].taken).get(norm_school(c.school), 1.0) / _cost(c)
                for c in plannable if c.kind == "damage" and c.damage and _cost(c) > 0 and not c.aoe]
@@ -563,9 +601,9 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
         total = value + mode.gamma * _best(nxt, plannable, mode, allowed, depth - 1, memo)
         scored.append((total, action))
     def finisher(f: _Foe) -> float:
-        """The lowest roll of the hardest-hitting attack in hand, on this enemy."""
+        """The lowest roll of the hardest-hitting attack in hand castable by next round, on this enemy."""
         return max([(c.damage_low or c.damage or 0) * dict(f.taken).get(norm_school(c.school), 1.0)
-                    for c in plannable if c.kind == "damage" and not c.aoe] + [0.0])
+                    for c in plannable if c.kind == "damage" and not c.aoe and _cost(c) <= pips + 1] + [0.0])
 
     def order(item):
         total, (kind, _pos, tgt) = item

@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Security
 import SwiftUI
@@ -20,7 +21,12 @@ final class EngineSession: ObservableObject {
         }
     }
     @Published private(set) var screenLine = ""
+    /// Set while the screen watch cannot look at the game (ScreenPermission).
+    @Published private(set) var screenBlind: String?
+    private var toldBlind = false
     private static let screenWatchKey = "screenWatch"
+    private static let grantedBuildKey = "screenGrantedBuild"
+    private let thisBuild = ScreenPermission.currentBuild()
     private let watchdog: ScreenWatchdog?
     private var lastCrashBox: String?
     private var lastGhost: UInt32?
@@ -116,6 +122,7 @@ final class EngineSession: ObservableObject {
     /// on it for the engine. It only looks; the engine does any clicking.
     func watchScreen() async {
         while !Task.isCancelled {
+            checkScreenPermission()
             // After the engine stops because the game closed, keep looking for a while: a client
             // that dies can leave its Mac window on screen with nothing behind it.
             let afterClose = Date() < ghostWatchUntil
@@ -135,6 +142,46 @@ final class EngineSession: ObservableObject {
                 watchdog?.clear(); screenLine = ""; lastCrashBox = nil; lastGhost = nil
             }
             try? await Task.sleep(nanoseconds: 3_000_000_000)
+        }
+    }
+
+    /// Checked every three seconds, engine running or not: a blind screen watch is said loudly.
+    private func checkScreenPermission() {
+        guard screenWatch else { screenBlind = nil; return }
+        let allowed = CGPreflightScreenCaptureAccess()
+        if allowed { UserDefaults.standard.set(thisBuild, forKey: Self.grantedBuildKey) }
+        let problem = ScreenPermission.problem(allowed: allowed,
+                                               grantedBuild: UserDefaults.standard.string(forKey: Self.grantedBuildKey),
+                                               currentBuild: thisBuild)
+        screenBlind = problem.map(ScreenPermission.advice)
+        if let screenBlind, !toldBlind {
+            toldBlind = true
+            Self.notify(screenBlind)
+        }
+    }
+
+    func openScreenRecordingSettings() { NSWorkspace.shared.open(ScreenPermission.settingsURL) }
+
+    /// Clears this app's Screen Recording entry, which macOS keeps for an older build, and asks again.
+    func resetScreenPermission() {
+        let reset = Process()
+        reset.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        reset.arguments = ["reset", "ScreenCapture", Bundle.main.bundleIdentifier ?? "io.github.NcollegeB.WizardModeMac"]
+        try? reset.run()
+        reset.waitUntilExit()
+        CGRequestScreenCaptureAccess()
+        openScreenRecordingSettings()
+    }
+
+    /// macOS applies a new Screen Recording grant only to an app started after it.
+    func relaunch() {
+        if running { stop() }
+        let open = Process()
+        open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        open.arguments = ["-n", Bundle.main.bundleURL.path]
+        DispatchQueue.main.asyncAfter(deadline: .now() + (running ? 5 : 0.5)) {
+            try? open.run()
+            NSApp.terminate(nil)
         }
     }
 
@@ -229,6 +276,14 @@ struct EnginePanel: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     header
+                    if session.screenBlind != nil {
+                        // Said at the top as well: a blind screen watch is how a stuck menu went unseen (2026-11-26).
+                        Label("Screen watch is blind: no Screen Recording for this build. See Screen watch below.",
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(Theme.body(13, .bold)).foregroundStyle(.white)
+                            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(Color.red))
+                    }
                     statusCard
                     Card(title: "Automation", systemImage: nil) {
                         Toggle(isOn: $session.flags.questing) {
@@ -248,14 +303,6 @@ struct EnginePanel: View {
                             Text("Pick cards and targets by enemy health").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
                         }
                         .disabled(!session.flags.combat).padding(.leading, 38)
-                        Picker("Combat style", selection: $session.flags.combatMode) {
-                            Text("Balanced").tag("auto")
-                            Text("Fast").tag("fast")
-                            Text("Safe").tag("safe")
-                            Text("Boss").tag("boss")
-                        }
-                        .pickerStyle(.segmented)
-                        .disabled(!session.flags.combat || !session.flags.smartCombat).padding(.leading, 38)
                         Toggle(isOn: $session.flags.dialogue) {
                             OptionLabel(title: "Dialogue", detail: "Clicks through NPC talk", systemImage: "text.bubble.fill", school: .ice)
                         }
@@ -308,7 +355,20 @@ struct EnginePanel: View {
                         }
                         .disabled(!session.autoLogin).padding(.leading, 38)
                         .help("Needs automatic login. The game is closed and started again after three minutes of a still screen and no progress, when it has died but left its window, or when three restarts of questing, combat and dialogue did not get the wizard moving on his objective (twice per objective at most), or when Play and a fresh login did not get him back from the character screen. The engine itself is started again a minute after it stops on an error (three times an hour at most). Freezes and dead windows also need the screen watch.")
-                        if !session.screenLine.isEmpty {
+                        if let blind = session.screenBlind {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Label(blind, systemImage: "exclamationmark.triangle.fill")
+                                    .font(Theme.body(12.5, .bold)).foregroundStyle(.red)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                HStack {
+                                    Button("Open settings") { session.openScreenRecordingSettings() }
+                                    Button("Reset permission") { session.resetScreenPermission() }
+                                    Button("Quit and reopen") { session.relaunch() }
+                                }
+                            }
+                            .padding(10)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(Color.red.opacity(0.12)))
+                        } else if !session.screenLine.isEmpty {
                             Label(session.screenLine, systemImage: "eye")
                                 .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.inkSoft)
                                 .fixedSize(horizontal: false, vertical: true)
