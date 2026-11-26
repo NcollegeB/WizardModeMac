@@ -34,6 +34,8 @@ and never in a duel.
 | `probe_teleports.py` | How often each teleport method loses the client. | Moves the wizard | `Tools/Evidence/teleport_trial.sh` |
 | `probe_travel.py` | Walking against hops against single jumps over the same routes. | Moves the wizard | `Tools/Evidence/travel_trial.sh` |
 | `probe_go_to_world.py` | Takes the wizard through the Spiral door to the world his quest is in (the engine never does this itself). | Moves the wizard to another world | |
+| `probe_quests.py` | Lists the wizard's quests from memory, their goals and which one the quest helper follows; `track QUEST_ID GOAL_ID` makes one the tracked quest. | Only with `track` | |
+| `probe_select_quest.py` | Reads the quest book; `side [TEXT]` tracks a Wizard City side quest by clicking it, going home through the dorm first if needed. | Opens and closes the quest book; with `side`, may move the wizard home | |
 | `probe_deck.py` | Looks at the deck page; `--apply` rebuilds the deck once. | Only with `--apply` | `Docs/Deck-Update.md` |
 | `probe_gear.py` | Looks at the gear in memory and the backpack window. | Opens and closes the backpack | `Docs/Auto-Equip.md` |
 | `console.py` | Keeps the hooks on and runs snippets dropped into a folder (`Tools/DeimosRuntime/eng` sends them). | Whatever the snippet does | |

@@ -1,13 +1,15 @@
 """Read the quest book and, if asked, make one quest the tracked one (the quest helper's arrow),
 as a player does by clicking it in the book (Deimos's select_quest_from_questbook clicks its goal line). The engine's questing follows the tracked quest.
 
-usage: probe_select_quest.py                 list the quests the book shows
-       probe_select_quest.py side            track the first Wizard City side quest
-       probe_select_quest.py side TEXT       ...whose name, goal or zone contains TEXT
+usage: Tools/DeimosRuntime/run-engine.sh Tools/Probes/probe_select_quest.py [side [TEXT]]
+       no argument   list the quests the book shows
+       side          track the first Wizard City side quest
+       side TEXT     ...whose name, goal or zone contains TEXT
 Goes home through the dorm first when the wizard is outside Wizard City. Prints RESULT.
 """
 import asyncio, os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import probe_setup  # noqa  (puts Engine/ on the import path)
 import bootstrap  # noqa
 import mac_adapter
 from wizwalker import XYZ, Keycode, utils
@@ -62,7 +64,7 @@ async def main():
     want = sys.argv[1] if len(sys.argv) > 1 else None
     match = " ".join(sys.argv[2:]).lower()
     c = Client(utils.get_all_wizard_handles()[0])
-    mac_adapter.set_trail_file(r"Z:\Users\me\Documents\wm-live-shots\probe-actions.log")
+    mac_adapter.set_trail_file(probe_setup.evidence_file("probe-actions.log"))
     outcome = "listed"
     try:
         await c.activate_hooks(wait_for_ready=False)

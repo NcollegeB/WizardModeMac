@@ -1,12 +1,13 @@
 """List the wizard's quests from memory: id, name key, main or side, goals and where they lead,
 and which one the quest helper follows. Read-only unless asked to track one.
 
-usage: probe_quests.py [track QUEST_ID GOAL_ID]
+usage: Tools/DeimosRuntime/run-engine.sh Tools/Probes/probe_quests.py [track QUEST_ID GOAL_ID]
 Tracking writes the character registry's active quest and goal, as clicking the quest in the
 quest book does; the quest helper then points at that goal.
 """
 import asyncio, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import probe_setup  # noqa  (puts Engine/ on the import path)
 import bootstrap  # noqa
 import mac_adapter  # noqa
 from wizwalker import utils
