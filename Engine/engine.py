@@ -3097,9 +3097,9 @@ async def _side_quest_instead(client=None, after_wall=False):
                 # and one the Quest Helper refuses cannot be followed
                 walled = [e["name"] for e in read if e.get("active") and not e["main"]] + refused
                 if walled:
-                    with contextlib.suppress(Exception):
-                        with open(WALLED_QUESTS, "w") as f:
-                            json.dump(sorted(set(walled_quests() + walled)), f)
+                    # Read the list before the file is opened for writing: opening it empties it
+                    # (2026-11-26: each write kept only the newest name).
+                    _save_json(WALLED_QUESTS, sorted(set(walled_quests() + walled)))
             if picked:
                 for _ in range(6):   # the helper takes a moment to show the new quest
                     await asyncio.sleep(1)
@@ -3110,9 +3110,7 @@ async def _side_quest_instead(client=None, after_wall=False):
                     # The click did not change the tracked quest: no switch, so no pretending.
                     emit("side_quest_not_tracked", quest=picked["name"], objective=now[:80])
                     if not picked.get("finder"):   # the game's Quest Finder is never written off
-                        with contextlib.suppress(Exception):
-                            with open(WALLED_QUESTS, "w") as f:
-                                json.dump(sorted(set(walled_quests() + [picked["name"]])), f)
+                        _save_json(WALLED_QUESTS, sorted(set(walled_quests() + [picked["name"]])))
                     return False
                 state["side_quest_switched"] = time.time()
                 emit("side_quest_instead", quest=picked["name"], zone=picked["world"], was=before[:80])
