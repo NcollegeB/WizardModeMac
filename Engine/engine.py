@@ -3130,6 +3130,7 @@ async def main():
     login["credentials"] = credentials
     relaunches = []
     sweeper = asyncio.create_task(sweep_crash_dialogs(), name="crash dialogs")
+    heartbeat = asyncio.create_task(status_heartbeat(), name="status heartbeat")
     while True:
         outcome = await session(credentials)
         if outcome != "client lost" or state["stop"] is not None:
@@ -3150,8 +3151,21 @@ async def main():
         emit("relaunching", attempt=len(relaunches))
         await asyncio.sleep(8)
     sweeper.cancel()
+    heartbeat.cancel()
     state["phase"] = "stopped"
     write_status()
+
+
+async def status_heartbeat():
+    """Keep the status file fresh for the engine's whole life. The app counts an engine whose
+    status is over 6 s old as gone: while the game was being started again after a lost
+    client (8 s pause, then login and attach) it said "The engine stopped unexpectedly" and
+    scheduled a second engine (2026-11-26, user: "it keeps saying the engine stopped")."""
+    while True:
+        await asyncio.sleep(2)
+        if state.get("phase") != "stopped":
+            with contextlib.suppress(Exception):
+                write_status()
 
 
 logger.remove()
