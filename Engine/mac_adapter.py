@@ -530,8 +530,9 @@ async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
     except Exception:
         pass  # any trouble planning hops falls back to the plain teleport
     with contextlib.suppress(Exception):
+        import travel
         here = await self.body.position()
-        if here.distance(xyz) > max(MAX_TELEPORT_HOP, FARTHEST_JUMP) * 1.2:
+        if here.distance(xyz) > travel.final_jump_limit(MAX_TELEPORT_HOP):
             # No chain of hops reached within range. The server undoes a jump this long, and
             # the caller retrying it is how the client froze (2026-11-24, 36,000 units in
             # Triton Avenue, three times in a row). Better not to move at all. (Hops that
@@ -552,6 +553,7 @@ async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
 
 
 Client.teleport = _teleport_in_hops
+
 
 
 # --- 8. a real ground height when the ground query fails ---------------------------
