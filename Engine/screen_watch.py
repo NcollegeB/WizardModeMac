@@ -48,7 +48,9 @@ NOTIFY_KINDS = {
 # Pressed in this order of preference. Never Accept, Yes, Join, Buy or similar.
 CLOSE_LABELS = ("close", "not now", "no thanks", "no", "decline", "ignore", "cancel", "skip", "later",
                 "dismiss", "exit", "done", "x", "ok")
-NEVER_PRESS = ("accept", "yes", "join", "buy", "purchase", "add friend", "endorse", "teleport", "trade", "confirm")
+NEVER_PRESS = ("accept", "yes", "join", "buy", "purchase", "add friend", "endorse", "teleport", "trade", "confirm",
+               # the membership wall's offers (worlds.py): Pay by Zone, Upgrade, Become a Member
+               "pay", "upgrade", "subscribe", "unlock", "become a member", "rent")
 MAX_PANEL_BUTTONS = 8          # a pop-up has a few buttons; the HUD has dozens
 NAME_HINTS = ("close", "cancel", "decline", "exit", "dismiss", "no")
 

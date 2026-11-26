@@ -14,7 +14,7 @@ install -m 644 Sources/WizardModeCore/Resources/OfficialWindowKeys.exe "$app/Con
 install -m 755 "$bin/WizardModeMac" "$app/Contents/MacOS/WizardModeMac"
 cp scripts/Info.plist "$app/Contents/Info.plist"
 # The Deimos engine: our adapter scripts, the pinned upstream sources and the Windows interpreter they run on.
-install -m 644 Engine/bootstrap.py Engine/mac_adapter.py Engine/autologin.py Engine/engine.py Engine/park.py Engine/screen_watch.py Engine/world_state.py Engine/travel.py Engine/stuck_policy.py Engine/idle_policy.py "$engine/Engine/"
+install -m 644 Engine/bootstrap.py Engine/mac_adapter.py Engine/autologin.py Engine/engine.py Engine/park.py Engine/screen_watch.py Engine/world_state.py Engine/travel.py Engine/stuck_policy.py Engine/idle_policy.py Engine/worlds.py "$engine/Engine/"
 install -m 644 Engine/spell_plan.py Engine/spell_training.py "$engine/Engine/"
 install -m 644 Engine/gear_data.py Engine/gear_chooser.py Engine/auto_equip.py "$engine/Engine/"
 install -m 644 Engine/combat_brain.py Engine/smart_combat.py "$engine/Engine/"

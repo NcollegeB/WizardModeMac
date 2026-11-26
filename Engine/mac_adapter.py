@@ -436,7 +436,7 @@ async def _door_prompt(client):
 
     Only "... to enter" prompts, and never in a Spiral Chamber: on 2026-11-25 the X pressed
     after walking up to the Spiral door opened the Spiral Map with Krokotopia picked, and
-    this wizard stays in Wizard City."""
+    the engine never uses the Spiral door itself (the player takes him to a new world)."""
     try:
         from src.utils import is_visible_by_path, get_window_from_path
         if not await is_visible_by_path(client, ["WorldView", "NPCRangeWin"]):

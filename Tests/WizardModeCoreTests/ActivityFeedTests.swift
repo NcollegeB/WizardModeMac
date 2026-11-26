@@ -82,6 +82,12 @@ final class ActivityFeedTests: XCTestCase {
         let error = try XCTUnwrap(ActivityText.describeEvent(["kind": "task_error", "task": "combat_loop", "error": "MemoryInvalidated()"], memory: &memory))
         XCTAssertEqual(error.category, .problem)
         XCTAssertEqual(error.title, "Error in combat_loop")
+
+        let wall = try XCTUnwrap(ActivityText.describeEvent(["kind": "membership_wall", "place": "The Pyramid of the Sun",
+                                                             "zone": "Krokotopia/KT_Hub", "closed_with": "btnNoThanks"], memory: &memory))
+        XCTAssertEqual(wall.category, .problem)
+        XCTAssertEqual(wall.title, "Membership paywall reached at The Pyramid of the Sun. Questing stopped.")
+        XCTAssertEqual(wall.detail, "Nothing was bought. Get a membership or switch to side quests.")
     }
 
     func testEventsDescribeGearChanges() throws {
