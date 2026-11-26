@@ -2837,7 +2837,7 @@ WALLED_QUESTS = os.path.join(os.path.dirname(args.stop), "walled-side-quests.jso
 
 
 def walled_quests() -> list:
-    """Side quests that led to a membership wall; never tracked again."""
+    """Side quests that led to a membership wall or out of Wizard City; never tracked again."""
     with contextlib.suppress(Exception):
         with open(WALLED_QUESTS) as f:
             return list(json.load(f))
@@ -2845,7 +2845,19 @@ def walled_quests() -> list:
 
 
 async def _side_quest_instead(client=None, after_wall=False):
-    if state.get("side_quest_lock") or (not after_wall and time.time() - state.get("side_quest_tried", 0) < 30):
+    """Track another Wizard City side quest; True when one is tracked (or was, moments ago).
+
+    The Spiral map can be closed twice in a row while the book is being read: on
+    2026-11-26 05:42Z the second call found the first one busy, stopped the engine, and the
+    side quest it had just picked was never played. So a call waits for one in progress,
+    and a switch made in the last 30 s counts for the calls right after it."""
+    for _ in range(120):
+        if not state.get("side_quest_lock"):
+            break
+        await asyncio.sleep(0.5)
+    if time.time() - state.get("side_quest_switched", 0) < 30:
+        return True
+    if not after_wall and time.time() - state.get("side_quest_tried", 0) < 30:
         return False
     state["side_quest_lock"] = True
     state["side_quest_tried"] = time.time()
@@ -2854,14 +2866,15 @@ async def _side_quest_instead(client=None, after_wall=False):
             before = await read_objective(client) or ""
             read: list = []
             picked = await asyncio.wait_for(quest_book.track_side_quest(
-                client, skip=walled_quests(), skip_tracked=after_wall, seen_out=read), 60)
-            if after_wall:
+                client, skip=walled_quests(), skip_tracked=True, seen_out=read), 60)
+            if True:  # a tracked side quest that led here (a paywall or another world) is out of reach
                 walled = [e["name"] for e in read if e.get("active") and not e["main"]]
                 if walled:
                     with contextlib.suppress(Exception):
                         with open(WALLED_QUESTS, "w") as f:
                             json.dump(sorted(set(walled_quests() + walled)), f)
             if picked:
+                state["side_quest_switched"] = time.time()
                 emit("side_quest_instead", quest=picked["name"], zone=picked["world"], was=before[:80])
                 why = ("That quest leads behind the membership paywall" if after_wall
                        else "The main quest leads to another world")
