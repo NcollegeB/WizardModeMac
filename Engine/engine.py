@@ -1011,7 +1011,11 @@ async def guarded_auto_collect_rewrite(self, client):
         if state.get("search_skip_reported") != (objective, zone):
             state["search_skip_reported"] = (objective, zone)
             emit("zone_search_skipped", objective=objective, zone=zone, in_quest_zone=in_quest_zone)
-        if ZONE_SEARCH and not in_quest_zone and " in " in objective and not (objective.startswith(ARROW_QUEST_PREFIXES) or plain_defeat):
+        if ZONE_SEARCH and not in_quest_zone and " in " in objective and not plain_defeat:
+            # Also a "Go To"/"Talk To" step: this search only runs when the game gives no
+            # quest arrow (the Quest Helper is not allowed for that quest), so nothing else
+            # leads him to its zone (2026-11-26: "Go To Golem Court Smith in Golem Court"
+            # left him standing in the Commons).
             await travel_to_quest_zone(client, objective)
         await asyncio.sleep(2)
         return
