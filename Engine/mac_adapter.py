@@ -997,10 +997,40 @@ async def _walk_instead(self, xyz):
         return False
 
 
+# A move this short on level ground is walked, in every travel mode. Chasing a mob in a
+# street made a teleport every 3-5 s of 12 to 281 units (seven in 30 s); the next one was
+# refused and the client was lost 4 s later (2026-11-26 07:57Z, Unicorn Way). A lift out of
+# the ground (a height change) and a door's last stretch stay teleports.
+SHORT_STEP_UNITS = 300.0
+SHORT_STEP_HEIGHT = 60.0
+
+
+async def _walk_short_step(self, here, xyz) -> bool:
+    """True when a short level move was made on foot."""
+    if walk_last_stretch or here is None:
+        return False
+    flat_distance = ((here.x - xyz.x) ** 2 + (here.y - xyz.y) ** 2) ** 0.5
+    if flat_distance >= SHORT_STEP_UNITS or abs(here.z - xyz.z) >= SHORT_STEP_HEIGHT:
+        return False
+    with contextlib.suppress(Exception):
+        if await self.in_battle() or await self.is_loading():
+            return False
+    trail("short_step_walked", distance=round(flat_distance))
+    with contextlib.suppress(Exception):
+        await self.goto(xyz.x, xyz.y)
+    with contextlib.suppress(Exception):
+        after = await self.body.position()
+        return ((after.x - xyz.x) ** 2 + (after.y - xyz.y) ** 2) ** 0.5 < 80
+    return False
+
+
 async def _teleport_recorded(self, xyz, *args, **kwargs):
+    here = None
     with contextlib.suppress(Exception):
         here = await self.body.position()
         trail("teleport", zone=await self.zone_name(), start=_short(here), to=_short(xyz), distance=round(here.distance(xyz)))
+    if await _walk_short_step(self, here, xyz):
+        return None
     if await _walk_instead(self, xyz):
         return None  # walked; what walking could not reach is left to the hops below
     if walk_last_stretch:
