@@ -60,6 +60,7 @@ import traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bootstrap  # noqa: E402,F401
 import mac_adapter  # noqa: E402,F401
+import lifecycle  # noqa: E402
 import autologin  # noqa: E402
 import screen_watch  # noqa: E402
 import stuck_policy  # noqa: E402
@@ -205,6 +206,18 @@ def release_questing(hold, why="done"):
     return released
 
 
+async def stop_held_task(task, patience=10.0) -> bool:
+    """Cancel the task behind a hold and wait, asking again: Deimos's code can swallow one
+    cancellation. Not cancel_all, which retires what will not stop: a hunt or a trip is
+    session-level (lifecycle.spawn), its scope is the session's own, and retiring it would
+    refuse every loop. True when it stopped."""
+    deadline = time.time() + patience
+    while not task.done() and time.time() < deadline:
+        task.cancel()
+        await asyncio.wait({task}, timeout=2)
+    return task.done()
+
+
 def clear_holds(event, why):
     """Release the holds `event` clears (holds.SWITCH, holds.START) and stop their tasks."""
     me = None
@@ -214,7 +227,7 @@ def clear_holds(event, why):
         emit("questing_released", hold=hold.name, why=why, seconds=round(time.time() - hold.since),
              held=[h.name for h in quest_holds.active()])
         if hold.task is not None and hold.task is not me and not hold.task.done():
-            hold.task.cancel()
+            lifecycle.spawn(stop_held_task(hold.task), name="stop paused task")
 
 
 def apply_travel_mode(name) -> bool:
@@ -254,43 +267,56 @@ def emit(kind, **data):
 # heartbeat writes the file again every few seconds with the fields of the last write_status
 # call. Without it the app said "The engine stopped unexpectedly" during such a step, and with
 # automatic restarts on it started a second engine (2026-11-26: "it keeps saying the engine
-# stopped").
+# stopped"). The heartbeat runs on a thread of its own (lifecycle.Heartbeat): as an asyncio
+# task it stood still whenever one call held the event loop, and a busy engine looked gone.
+# loopLag in the status says how long the event loop has not run, so "busy" and "gone" differ.
 STATUS_HEARTBEAT_SECONDS = 2
+LOOP_HELD_ALARM_SECONDS = 30
 status_fields = {}
+# runId, hostPid and build: which run and which build wrote the status (lifecycle.run_identity).
+RUN = lifecycle.run_identity(os.environ, os.path.dirname(os.path.abspath(__file__)))
 
 
 def write_status(**fields):
     """Write the status file now. The fields replace those of the last call (zone, health, ...)."""
-    status_fields.clear()
-    status_fields.update(fields)
+    global status_fields
+    status_fields = dict(fields)   # swapped whole: the heartbeat thread may be reading the old one
     _write_status_file()
 
 
-async def status_heartbeat():
-    """Runs for the engine's whole life: main() starts it and cancels it before the last write.
-    A failed write must not end it, because a status file that stops changing reads as an
-    engine that has gone. It rewrites the last fields; write_status() would clear them."""
-    while True:
-        await asyncio.sleep(STATUS_HEARTBEAT_SECONDS)
-        if state.get("phase") != "stopped":
-            with contextlib.suppress(Exception):
-                _write_status_file()
+def _heartbeat_write():
+    """Every few seconds for the engine's whole life, from the heartbeat thread. It rewrites
+    the last fields; write_status() would clear them."""
+    if state.get("phase") != "stopped":
+        _write_status_file()
+
+
+def _loop_held(seconds, stack):
+    """The event loop has not run for LOOP_HELD_ALARM_SECONDS: say where it is held."""
+    record_incident("engine", f"The engine's event loop was held for {seconds:.0f} s", lines=stack)
+
+
+HEARTBEAT = lifecycle.Heartbeat(_heartbeat_write, period=STATUS_HEARTBEAT_SECONDS,
+                                alarm=LOOP_HELD_ALARM_SECONDS, on_alarm=_loop_held)
 
 
 def _write_status_file():
     if not args.status:
         return
     body = {"phase": state["phase"], "stopReason": state["stop"], "updated": time.time(), "pid": os.getpid(),
+            "stopCode": lifecycle.stop_code(state["stop"]),
+            "loopLag": HEARTBEAT.lag(), "leftovers": len(lifecycle.leftovers()),
             "recovering": recovery["active"], "autoLogin": bool(state.get("autoLogin")),
             "stuck": stuck["text"], "notice": state.get("notice"),
             "teamUp": team_up["status"], "holds": quest_holds.status(time.time())}   # pauses (holds.py)
+    body.update(RUN)
     body.update(flags)
     body.update(settings)
     body.update(spell_training.status())
     body.update(auto_equip.status())
     body.update(status_fields)
     tmp = args.status + ".tmp"
-    with contextlib.suppress(OSError):
+    with lifecycle.STATUS_LOCK, contextlib.suppress(OSError):
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(body, f)
         os.replace(tmp, args.status)
@@ -1187,6 +1213,7 @@ async def travel_to_quest_zone(client, objective):
             trip.cancel()
             with contextlib.suppress(BaseException):
                 await asyncio.wait_for(trip, 5)
+            lifecycle.retire_unfinished([trip])   # the navigator can swallow the cancel; it may not move him
             result = result or "TimeoutError"
         else:
             with contextlib.suppress(BaseException):
@@ -1319,12 +1346,48 @@ async def go_to_named(client, objective) -> bool:
             if flags.get("stayInWorld") and not state.get("side_quest_lock"):
                 # Nothing to do here: look for another quest now rather than after a stall.
                 state["side_quest_tried"] = 0
-                asyncio.create_task(_side_quest_instead(client))
+                lifecycle.spawn(_side_quest_instead(client), name="side quest instead")
         await client.send_key(Keycode.X, 0.1)   # harmless without the prompt
         await asyncio.sleep(3)
     else:
         with contextlib.suppress(Exception):
             await client.goto(where.x, where.y)   # a Go To step completes by arriving
+    return True
+
+
+# A search that comes back within ZONE_SEARCH_QUICK_SECONDS found nothing it could use. On
+# 2026-11-26 (10:44Z) "Practice Photomancy in Golem Court", a camera quest, restarted the search
+# every 8 s, each time with a 4,800-unit jump between the same two spots, until the client was
+# lost. A real search walks the zone for minutes, and a collect step's text changes with each
+# item ("(1 of 3)").
+ZONE_SEARCH_QUICK_SECONDS = 30
+ZONE_SEARCH_QUICK_REPEATS = 3
+
+
+async def _search_keeps_restarting(client, objective) -> bool:
+    """True once the search has come straight back ZONE_SEARCH_QUICK_REPEATS times on this step;
+    a side quest step is then dropped for another (stuck_doctor's way out)."""
+    quick = state.setdefault("zone_search_quick", {"key": None, "last": 0.0, "count": 0})
+    key, now_t = step_key(objective), time.time()
+    if quick["key"] == key and now_t - quick["last"] < ZONE_SEARCH_QUICK_SECONDS:
+        quick["count"] += 1
+    else:
+        quick.update(key=key, count=0)
+    quick["last"] = now_t
+    if quick["count"] < ZONE_SEARCH_QUICK_REPEATS:
+        return False
+    if state.get("zone_search_given_up") != key:
+        state["zone_search_given_up"] = key
+        side = bool(flags.get("stayInWorld"))
+        words = "the zone search kept coming straight back on this step" + ("; dropping it for another side quest" if side else "")
+        emit("zone_search_given_up", objective=objective[:100], searches=quick["count"] + 1)
+        record_incident("stuck", "Stuck: " + words, cause="search_loop", action="switch_side_quest" if side else "none",
+                        zone=await client.zone_name() or "", objective=objective[:120], lines=mac_adapter.last_actions())
+        notify(f"Your wizard could not work out \u201c{objective.split('<')[0].strip()[:80]}\u201d: {words}.")
+        if side and not state.get("doctor_task"):
+            state["doctor_task"] = lifecycle.spawn(contained(doctor_action(
+                client, {"cause": "search_loop", "action": "switch_side_quest", "words": words}, objective)), name="search given up",
+                session_level=True)
     return True
 
 
@@ -1354,6 +1417,9 @@ async def guarded_auto_collect_rewrite(self, client):
             # left him standing in the Commons).
             await travel_to_quest_zone(client, objective)
         await asyncio.sleep(2)
+        return
+    if await _search_keeps_restarting(client, objective):
+        await asyncio.sleep(5)
         return
     emit("zone_search", objective=objective, zone=zone)
     # Experiment and precaution in one: the losses came a second or two after a search
@@ -1557,6 +1623,7 @@ async def cancel_all(tasks, patience=20.0) -> bool:
     for task in tasks:
         if task.done() and not task.cancelled():
             task.exception()  # looked at, so asyncio does not log it as never retrieved
+    lifecycle.retire_unfinished(pending)   # what would not stop may no longer act (lifecycle.py)
     return not pending
 
 
@@ -1969,7 +2036,8 @@ async def _start_team_up(client, original_send_key) -> bool:
         notify("Your wizard joined Team Up for this fight. He goes in alone if no team forms in 5 minutes.")
     emit("team_up_queue", zone=zone, objective=objective, windows=await team_up_windows(client),
          reason="after a loss" if after_loss else "always first")
-    team_up["task"] = asyncio.create_task(contained(team_up_wait(client, zone, original_send_key)), name="team_up_wait")
+    team_up["task"] = lifecycle.spawn(contained(team_up_wait(client, zone, original_send_key)), name="team_up_wait",
+                                      session_level=True)
     return True
 
 
@@ -2916,12 +2984,21 @@ LOOPS += (spell_training.door_watch_loop,)
 
 
 def start_loops(client):
-    return [asyncio.create_task(contained(loop(client)), name=loop.__name__) for loop in LOOPS]
+    """A new generation of loops (lifecycle.py): from now on only these, and what they start, may act."""
+    return lifecycle.spawn_generation((loop.__name__, contained(loop(client))) for loop in LOOPS)
 
 
 async def restart_loops(client, tasks, why):
-    """Stop questing, combat and dialogue wherever each is waiting and start all of them again."""
+    """Stop questing, combat and dialogue wherever each is waiting and start all of them again.
+    A loop that will not stop is retired, not left running next to the new ones: Deimos can
+    swallow a cancellation, and two questing loops then drove the wizard at once."""
+    lifecycle.gate.retire_loops()   # the old loops, and all they started, may no longer act
     stopped = await cancel_all(tasks)
+    retired = [task for task in tasks if not task.done()]
+    if retired:
+        stacks = lifecycle.describe(retired)
+        emit("loops_retired", tasks=[task.get_name() for task in retired], stacks=stacks)
+        record_incident("engine", "Loops that would not stop were retired", reason=why.get("reason", ""), lines=stacks)
     released = mac_adapter.release_stuck_modifiers(False, background_seconds=0.0)
     recovery.update(active=False, left_the_street=False)
     closed = None
@@ -2935,7 +3012,7 @@ async def restart_loops(client, tasks, why):
         state["reset_position"] = True  # same objective twice: start from the dorm instead of from here
     apply_questing(client)
     client.combat_status = flags["combat"]
-    emit("loops_restarted", every_loop_stopped=stopped, closed_windows=closed,
+    emit("loops_restarted", every_loop_stopped=stopped, closed_windows=closed, leftovers=len(lifecycle.leftovers()),
          released_keys=[hex(k) for k in released], **why)
     return start_loops(client)
 
@@ -3046,16 +3123,20 @@ async def watch_for_stall(client, now):
         # The way out that fits the cause, once the loops have restarted. (Side questing's
         # "switch side quests if it cannot progress" is one of them: a side quest step that
         # stalls twice is dropped for another.)
-        state["doctor_task"] = asyncio.create_task(contained(doctor_action(client, diagnosis, objective)), name="stuck doctor")
+        state["doctor_task"] = lifecycle.spawn(contained(doctor_action(client, diagnosis, objective)), name="stuck doctor",
+                                               session_level=True)
 
 
 async def end_overdue_holds(late, reason):
-    """Stop the task behind each hold past its limit and take the hold off."""
+    """Stop the task behind each hold past its limit and take the hold off. A task that will
+    not stop keeps its hold, so questing and that task never drive the wizard at once; the
+    next stall tries again."""
     for hold in late:
-        stopped = True
-        if hold.task is not None and not hold.task.done():
-            stopped = await cancel_all([hold.task], patience=10)
-        release_questing(hold, why="past its limit")
+        stopped = hold.task is None or await stop_held_task(hold.task)
+        if stopped:
+            release_questing(hold, why="past its limit")
+        else:
+            quest_holds.renew(hold.name, time.time())
         # The stall below writes the incident (its reason names the pause).
         emit("questing_hold_overdue", hold=hold.name, reason=hold.reason, seconds=round(time.time() - hold.since),
              limit=hold.limit, task_stopped=stopped, stall=reason)
@@ -3643,7 +3724,8 @@ async def go_back_to_home_world(client) -> bool:
             if world_trip_paused(home):
                 return False   # trips there failed: side quests where he is for now
             state["world_trip"] = home
-            state["world_trip_task"] = asyncio.create_task(contained(world_trip(client, home)), name="world trip")
+            state["world_trip_task"] = lifecycle.spawn(contained(world_trip(client, home)), name="world trip",
+                                                       session_level=True)
             return True
         if state.get("home_return_told") != into:
             state["home_return_told"] = into
@@ -4001,7 +4083,8 @@ async def _side_quest_instead(client=None, after_wall=False):
             emit("no_side_quest_left", was=before[:80])
             # None left in the book: go and find new ones (user, 2026-11-26).
             if not state.get("hunt_task"):
-                state["hunt_task"] = asyncio.create_task(run_side_quest_hunt(client))
+                state["hunt_task"] = lifecycle.spawn(run_side_quest_hunt(client), name="side quest hunt",
+                                                     session_level=True)
             return True
     except Exception as exc:  # noqa: BLE001
         emit("side_quest_instead_failed", error=type(exc).__name__)
@@ -4266,12 +4349,46 @@ async def refuse_navigator_world_change(p, destination_world, *_args, **_kwargs)
 
 
 def single_instance():
-    """Two engines would both try to patch the same client. Returns a handle to keep, or None."""
-    import ctypes
-    handle = ctypes.windll.kernel32.CreateMutexW(None, False, "WizardModeMacEngine")
-    if not handle or ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+    """Two engines would both try to patch the same client. Returns a handle to keep, or None.
+    A handle to a mutex another engine holds is closed again: kept, it would keep the mutex
+    in existence after that engine exits, and a second try could never succeed."""
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.CreateMutexW(None, False, "WizardModeMacEngine")
+    if not handle:
+        return None
+    if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        kernel32.CloseHandle(handle)
         return None
     return handle
+
+
+# The last engine can still be ending when Start is pressed again (its final status is written
+# before its process is gone; lifecycle.EXIT_DEADLINE_SECONDS at most), so its lock is waited for.
+SINGLE_INSTANCE_WAIT_SECONDS = 25
+
+
+def _waiting_for_last_engine(seconds):
+    if not lifecycle.other_engine_reporting(args.status, RUN["runId"]):
+        state["phase"] = "waiting for the last engine to exit"
+        write_status()
+
+
+def _another_engine():
+    """Said once, in a form the app reads: a status with stopCode "another_engine", unless
+    that other engine is still writing the status file itself (the app reads it from there)."""
+    emit("engine_error", error=lifecycle.ANOTHER_ENGINE)
+    record_incident("engine", "Not started: " + lifecycle.ANOTHER_ENGINE)
+    state["stop"] = lifecycle.ANOTHER_ENGINE
+    if not lifecycle.other_engine_reporting(args.status, RUN["runId"]):
+        state["phase"] = "stopped"
+        write_status()
+
+
+def _report_leftovers(lines):
+    """The process is ending with tasks that would not stop (lifecycle.finish / arm_exit)."""
+    with contextlib.suppress(Exception):
+        print("exit_with_leftovers", lines, flush=True)
+    record_incident("engine", "The engine ended its process; these tasks would not stop", lines=lines)
 
 
 async def wait_for_world(client, credentials):
@@ -4339,7 +4456,8 @@ async def session(credentials) -> str:
             removed = autologin.remove_dead_clients()
             emit("starting_client", removed_dead_clients=removed)
             state["phase"] = "starting the game and logging in"
-            utils.start_instance()
+            # Detached, so the game does not hold the launcher's output pipe (lifecycle.py).
+            lifecycle.call_detached(utils.start_instance)
             launched_at = time.time()
         if launched_at is not None and time.time() - launched_at > 120:
             state["no_relaunch"] = True
@@ -4358,7 +4476,8 @@ async def session(credentials) -> str:
     tasks = []
     guard = None
     lost = False
-    mac_adapter.halted["on"] = False
+    # From here until the detach this session's code may act; nothing from an earlier one can.
+    lifecycle.gate.open_session()
     try:
         state["phase"] = "attaching"
         write_status()
@@ -4413,10 +4532,11 @@ async def session(credentials) -> str:
                 emit("off_the_map", zone=await client.zone_name(), at=str(await client.body.position()), at_start=True)
                 await go_to_safety(client, await client.stats.current_hitpoints(), from_the_hub_too=True)
         tasks = start_loops(client)
-        guard = asyncio.create_task(contained(watchdog(client)), name="watchdog")
+        guard = lifecycle.spawn(contained(watchdog(client)), name="watchdog")
         place = args.team_up_test or take_team_up_test_request()
         if place and not state.get("team_up_test"):
-            state["team_up_test"] = asyncio.create_task(contained(team_up_test(client, place)), name="team_up_test")
+            state["team_up_test"] = lifecycle.spawn(contained(team_up_test(client, place)), name="team_up_test",
+                                                    session_level=True)
         failures = []
         gone_since = None
         while not guard.done():
@@ -4473,8 +4593,15 @@ async def session(credentials) -> str:
         client.questing_status = False
         # questing_status only stops the next quest step. The step under way keeps
         # teleporting and could walk him into a duel after the check below, and the detach
-        # would then leave him mid-duel. So questing itself is stopped first.
-        await cancel_all([task for task in tasks if task.get_name() == "questing_loop"])
+        # would then leave him mid-duel. So questing itself is stopped first, and with it
+        # everything else that travels (a zone trip questing started, TRAVELLING_TASKS):
+        # retired, none of them can move him while the duel or dialogue settles, even if it
+        # swallows the cancellation.
+        questing = [task for task in tasks if task.get_name() == "questing_loop"]
+        for task in questing + [state.get(name) for name in TRAVELLING_TASKS]:
+            if task:
+                lifecycle.retire(task)
+        await cancel_all(questing)
         for _ in range(3):
             if flags["combat"]:
                 waited = time.time()
@@ -4508,10 +4635,13 @@ async def session(credentials) -> str:
         # above they were left running, and the watchdog could still press Play or close
         # menus after the detach. A side-quest hunt would go on with the old client after a
         # relaunch.
-        mac_adapter.halted["on"] = True   # nothing still running may move him once we detach
+        retired_earlier = lifecycle.leftovers()   # loops replaced by a restart that never ended
+        lifecycle.gate.close_session()   # nothing still running may move him once we detach
         try:
-            await cancel_all(tasks + [task for task in (guard, team_up.get("task"), state.get("team_up_test"),
-                                                        state.get("hunt_task"), state.get("side_quest_after_stall")) if task])
+            for task in retired_earlier:
+                task.cancel()   # asked once more, not waited for: they cannot act
+            await cancel_all(tasks + [task for task in [guard, team_up.get("task")] + [state.get(name) for name in TRAVELLING_TASKS]
+                                      if task])
         except BaseException as exc:  # noqa: BLE001
             emit("shutdown_interrupted", error=repr(exc)[:200])
         try:
@@ -4533,21 +4663,29 @@ async def session(credentials) -> str:
             emit("closed", game_running=client_alive(client), detached=detached)
 
 
+# Tasks beside the loops that move the wizard about. They outlive a restart of the loops
+# (lifecycle.spawn(session_level=True)), are retired as a Stop begins and cancelled at the detach.
+TRAVELLING_TASKS = ("hunt_task", "side_quest_after_stall", "team_up_test", "doctor_task", "world_trip_task")
 MAX_RELAUNCHES_PER_HOUR = 3
 MAX_LOOP_FAILURES = 5  # in ten minutes
 LOADING_LIMIT_SECONDS = 90
 
 
 async def main():
+    # Every task is tracked and scoped, and every action asks the gate (lifecycle.py).
+    lifecycle.install()
+    lifecycle.gate.enforce()
     questing_module.spiral_door_with_quest = refuse_other_world
     Quester.new_world_doors = refuse_other_world
     import wizwalker.extensions.wizsprinter.wiz_navigator as navigator
     navigator.goToNewWorld = refuse_navigator_world_change
-    state["mutex"] = single_instance()
+    state["mutex"] = await lifecycle.acquire_single_instance(single_instance, SINGLE_INSTANCE_WAIT_SECONDS,
+                                                             _waiting_for_last_engine)
     if state["mutex"] is None:
-        # The status file is the running engine's: writing "stopped" there made the app
-        # think that engine had stopped. Only the shared events file hears about this one.
-        emit("engine_error", error="another engine is already attached to the game")
+        # Another engine's status file is left alone while it writes it: writing "stopped"
+        # there made the app think that engine had stopped.
+        _another_engine()
+        lifecycle.arm_exit(_report_leftovers)
         return
     # Automatic deck updating keeps its own settings and status files next to the events file.
     deck_update.configure(emit, state, os.path.dirname(os.path.abspath(args.events)))
@@ -4556,31 +4694,38 @@ async def main():
     state["autoLogin"] = credentials is not None
     login["credentials"] = credentials
     relaunches = []
-    sweeper = asyncio.create_task(sweep_crash_dialogs(), name="crash dialogs")
-    heartbeat = asyncio.create_task(status_heartbeat(), name="status heartbeat")
-    while True:
-        outcome = await session(credentials)
-        if outcome != "client lost" or state["stop"] is not None:
-            break
-        if not credentials:
-            state["stop"] = "the game closed"
-            break
-        if state.get("no_relaunch"):
-            state["stop"] = "the game closed during login; not starting it again"
-            break
-        now = time.time()
-        relaunches = [t for t in relaunches if now - t < 3600]
-        if len(relaunches) >= MAX_RELAUNCHES_PER_HOUR:
-            state["stop"] = "the game closed too often; not starting it again"
-            break
-        relaunches.append(now)
-        recovery["active"] = False
-        emit("relaunching", attempt=len(relaunches))
-        await asyncio.sleep(8)
-    sweeper.cancel()
-    heartbeat.cancel()
+    sweeper = lifecycle.spawn(sweep_crash_dialogs(), name="crash dialogs")
+    HEARTBEAT.start()
+    try:
+        while True:
+            outcome = await session(credentials)
+            if outcome != "client lost" or state["stop"] is not None:
+                break
+            if not credentials:
+                state["stop"] = "the game closed"
+                break
+            if state.get("no_relaunch"):
+                state["stop"] = "the game closed during login; not starting it again"
+                break
+            now = time.time()
+            relaunches = [t for t in relaunches if now - t < 3600]
+            if len(relaunches) >= MAX_RELAUNCHES_PER_HOUR:
+                state["stop"] = "the game closed too often; not starting it again"
+                break
+            relaunches.append(now)
+            recovery["active"] = False
+            emit("relaunching", attempt=len(relaunches))
+            await asyncio.sleep(8)
+    finally:
+        sweeper.cancel()
+        HEARTBEAT.stop()   # also after an error: a status that kept changing would read as alive
+        # The hooks are out. From here the process ends within lifecycle.EXIT_DEADLINE_SECONDS,
+        # even if a task swallows its cancellation: asyncio.run waited for such a task for
+        # good, and the engine kept the lock the next Start needs.
+        lifecycle.arm_exit(_report_leftovers)
     state["phase"] = "stopped"
     write_status()
+    await lifecycle.finish(_report_leftovers)
 
 
 logger.remove()

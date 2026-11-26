@@ -157,7 +157,8 @@ class Holds:
 
     def active(self) -> list:
         """The holds on, oldest first."""
-        return sorted(self._holds.values(), key=lambda h: h.since)
+        # A copy first: the engine's heartbeat thread reads the status while the loop changes holds.
+        return sorted(list(self._holds.values()), key=lambda h: h.since)
 
     def __bool__(self):
         return bool(self._holds)
