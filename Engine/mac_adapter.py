@@ -974,6 +974,10 @@ async def _walk_instead(self, xyz):
     if travel.mode() != "walk" or walk_last_stretch or _walking["on"]:
         return False
     try:
+        if "/Interiors/" in (await self.zone_name() or ""):
+            # Rooms are small and full of furniture: walking the dorm bumped into the bank
+            # chest and opened it (2026-11-26). Indoors a move stays a teleport.
+            return False
         here = await self.body.position()
         if travel.flat(here, xyz) <= travel.WALK_FROM:
             return False  # a lift out of the ground or a step onto an NPC: a teleport

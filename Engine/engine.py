@@ -2683,15 +2683,17 @@ SWEEP_AFTER_NO_PROGRESS = 30  # an unknown window counts only once the wizard ha
 async def menu_left_open(client):
     """What is left open over the world while nothing of the engine's is using it, or None.
 
-    First the windows the engine knows by path (MENU_EXITS); then any other window with a
-    close-like button (window_sweep.py), once he has made no progress for a while. On
-    2026-11-26 a shop's sell page sat open: its Exit is not the buy page's, so MENU_EXITS
-    missed it. The player having the game in front no longer stops this (it did until then,
-    and the user looking at the stuck game is exactly when it must act)."""
+    First the windows the engine knows by path (MENU_EXITS), then a shopGUI window (the bank),
+    then any other window with a close-like button (window_sweep.py), once he has made no
+    progress for a while: on 2026-11-26 the bank sat open and nothing knew it. With questing
+    on, the player having the game in front does not stop this; with questing off it does."""
     test = state.get("team_up_test")
     if state.get("side_task") or recovery["active"] or team_up["waiting"] or team_up["status"] or (test and not test.done()):
         away["windows"] = []
         return None
+    if client.is_foreground and not flags["questing"]:
+        away["windows"] = []
+        return None  # the player has the game in front, not questing, and may have opened it
     if not await is_free(client):
         away["windows"] = []
         return None
@@ -2699,6 +2701,9 @@ async def menu_left_open(client):
         if await is_visible_by_path(client, path):
             away["windows"] = []
             return path[-2] or path[-1]
+    if await shop_window_exit(client):
+        away["windows"] = []
+        return "shopGUI"
     windows = []
     if time.time() - state.get("progress_at", time.time()) >= SWEEP_AFTER_NO_PROGRESS:
         windows = await window_sweep.open_windows(client.root_window)
@@ -2711,8 +2716,12 @@ async def menu_left_open(client):
 
 
 async def close_open_windows(client):
-    """Close what menu_left_open found: the known exits, then each swept window's close button."""
+    """Close what menu_left_open found: the known exits, a shopGUI window's exit (the bank), then
+    each swept window's close button."""
     await asyncio.wait_for(exit_menus(client, MENU_EXITS), 15)
+    exit_button = await shop_window_exit(client)
+    if exit_button is not None:
+        await client.mouse_handler.click_window(exit_button)
     for window in away.get("windows") or []:
         button, name, label = window["button"]
         with contextlib.suppress(Exception):
@@ -2722,6 +2731,30 @@ async def close_open_windows(client):
         if last:
             emit("window_left_alone", window=window["key"], texts=window["texts"])
         await asyncio.sleep(0.5)
+
+
+# The bank (and other "shopGUI" windows) keep their exit button at different depths. On
+# 2026-11-26 walking through the dorm bumped into the bank chest and opened it; nothing closed
+# it, and questing waited behind it until the user noticed.
+SHOP_GUI = ["WorldView", "shopGUI"]
+
+
+async def shop_window_exit(client):
+    """The visible exit button of an open shopGUI window (the bank's included), or None."""
+    shop = await get_window_from_path(client.root_window, SHOP_GUI)
+    if not shop or not await shop.is_visible():
+        return None
+    pending = [shop]
+    while pending:
+        window = pending.pop()
+        for child in await window.children():
+            with contextlib.suppress(Exception):
+                if not await child.is_visible():
+                    continue
+                if (await child.name()).lower() in ("exit", "btnexit", "closebutton", "close_button"):
+                    return child
+                pending.append(child)
+    return None
 
 
 async def check_where_he_is(client, now):

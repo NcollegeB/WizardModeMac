@@ -101,7 +101,7 @@ async def main():
                 seen.append(e)
                 print(f"  page {page} #{i} {'MAIN' if e['main'] else 'side'}{' (tracked)' if e['active'] else ''}: "
                       f"{e['name']} | {e['world']} / {e['zone']} | {e['goal']}", flush=True)
-                if (want == "side" and chosen is None and not e["main"] and "wizard city" in e["world"].lower()
+                if (want == "side" and chosen is None and not e["main"] and "wizard city" in (e["world"] + " " + e["zone"]).lower()
                         and (not match or match in (e["name"] + " " + e["goal"] + " " + e["zone"]).lower())):
                     chosen = (page, e)
             if chosen or not await is_visible_by_path(c, NEXT_PAGE):
