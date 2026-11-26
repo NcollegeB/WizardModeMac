@@ -27,6 +27,12 @@ class PickSideQuest(unittest.TestCase):
         self.assertEqual(quest_book.pick_side_quest(book)["name"], "Colossal Trouble")
         self.assertEqual(quest_book.pick_side_quest(book, skip_tracked=True)["name"], "Hey, Penny")
 
+    def test_npcs_to_talk_to(self):
+        rows = [("Malorn", ["ClientEquipmentBehavior", "NPCBehavior", "AnimationBehavior"]),
+                ("Wisp", ["NPCBehavior", "PathBehaviorClient", "PathMovementBehavior"]),
+                ("Sign", ["ObjectStateBehavior", "RenderBehavior"])]
+        self.assertEqual([r[0] for r in quest_book.quest_npc_candidates(rows)], ["Malorn"])
+
     def test_clean(self):
         self.assertEqual(quest_book.clean("<center>Hey, Penny</center>"), "Hey, Penny")
 

@@ -2363,6 +2363,10 @@ async def stop_at_membership_wall(client, source, text="", button=None, **detail
         return
     zone, objective = await client.zone_name(), (await read_objective(client) or "")
     place = worlds.wall_place(text) or objective.split("<")[0].strip() or zone
+    with contextlib.suppress(Exception):
+        walled_zone = worlds.zone_for_place(display_zones(), worlds.world_of(zone), place)
+        if walled_zone:
+            _save_json(WALLED_ZONES, sorted(set(_load_json(WALLED_ZONES, []) + [walled_zone])))
     if flags["questing"] and flags.get("sideQuests") and await _side_quest_instead(client, after_wall=True):
         # Side quests in Wizard City (user, 2026-11-26): a side quest that leads behind the
         # paywall (Colossal Trouble -> Colossus Boulevard) is dropped for another one.
@@ -2894,11 +2898,152 @@ async def _side_quest_instead(client=None, after_wall=False):
                 notify(f"{why}. Doing the Wizard City side quest “{picked['name']}” instead.")
                 return True
             emit("no_side_quest_left", was=before[:80])
+            # None left in the book: go and find new ones (user, 2026-11-26).
+            if not state.get("hunt_task"):
+                state["hunt_task"] = asyncio.create_task(run_side_quest_hunt(client))
+            return True
     except Exception as exc:  # noqa: BLE001
         emit("side_quest_instead_failed", error=type(exc).__name__)
     finally:
         state["side_quest_lock"] = False
     return False
+
+
+NPC_VISITS = os.path.join(os.path.dirname(args.stop), "npc-visits.json")
+WALLED_ZONES = os.path.join(os.path.dirname(args.stop), "walled-zones.json")
+HUNT_NPC_SECONDS = 25   # per NPC: the walk up, the talk, any quest menu and the dialogue
+
+
+def _load_json(path, default):
+    with contextlib.suppress(Exception):
+        with open(path) as f:
+            return json.load(f)
+    return default
+
+
+def _save_json(path, value):
+    with contextlib.suppress(Exception):
+        with open(path, "w") as f:
+            json.dump(value, f)
+
+
+async def _zone_npcs(client):
+    me = await client.body.position()
+    rows = []
+    for e in await client.get_base_entity_list():
+        with contextlib.suppress(Exception):
+            template = await e.object_template()
+            if not template or not await template.display_name():
+                continue
+            behaviors = []
+            for b in await e.inactive_behaviors():
+                with contextlib.suppress(Exception):
+                    behaviors.append(await b.read_type_name())
+            loc = await e.location()
+            rows.append(((await template.object_name(), loc), behaviors))
+    found = [(name, loc) for (name, loc), _ in quest_book.quest_npc_candidates(rows)]
+    return sorted(found, key=lambda r: me.distance(r[1]))
+
+
+async def _talk_to(client, name, loc):
+    """Go up to an NPC and press X; the dialogue and quest-menu loops take any quest offered
+    (side quests on). Any shop or trainer window it opens is closed, never bought from."""
+    here = await client.body.position()
+    d = max(here.distance(loc), 1.0)
+    stand = XYZ(loc.x + (here.x - loc.x) * 120 / d, loc.y + (here.y - loc.y) * 120 / d, loc.z)
+    await client.teleport(stand)
+    await asyncio.sleep(1.5)
+    if not await is_visible_by_path(client, ["WorldView", "NPCRangeWin"]):
+        with contextlib.suppress(Exception):
+            await client.goto(loc.x, loc.y)
+        await asyncio.sleep(1)
+    if not await is_visible_by_path(client, ["WorldView", "NPCRangeWin"]):
+        emit("hunt_npc_out_of_reach", npc=name)
+        return
+    await client.send_key(Keycode.X, 0.1)
+    started = time.time()
+    await asyncio.sleep(2)
+    while time.time() - started < HUNT_NPC_SECONDS:
+        busy = (await is_visible_by_path(client, advance_dialog_path) or await is_visible_by_path(client, QUEST_MENU))
+        if not busy:
+            break
+        await asyncio.sleep(1)
+    with contextlib.suppress(Exception):
+        exit_button = await shop_window_exit(client)
+        if exit_button is not None:
+            await client.mouse_handler.click_window(exit_button)
+        await asyncio.wait_for(exit_menus(client, MENU_EXITS), 10)
+        sweep_module = globals().get("window_sweep")   # PR "close any menu"; absent before it
+        for window in (await sweep_module.open_windows(client.root_window) if sweep_module else []):
+            await client.mouse_handler.click_window(window["button"][0])
+            emit("window_closed", window=window["key"], button=window["button"][1], label=window["button"][2], texts=window["texts"])
+
+
+async def hunt_side_quests(client) -> bool:
+    """Talk to every NPC of this world's free zones that he has not talked to at this level,
+    until one gives a quest (the tracked objective changes). True when one did.
+
+    The book had no Wizard City side quest left (2026-11-26). The user: switch to a new side
+    quest, and do every quest in Wizard City, found from the game, not a hard-coded list."""
+    level = await client.stats.reference_level()
+    visits = _load_json(NPC_VISITS, {})
+    if visits.get("level") != level:
+        visits = {"level": level, "talked": []}   # a new level can unlock new quests
+    talked = set(visits["talked"])
+    walled = set(_load_json(WALLED_ZONES, []))
+    start = await client.zone_name()
+    world = worlds.world_of(start)
+    zones = [start] + [z for z in known_travel_zones(start) if z != start and z not in walled]
+    before = await read_objective(client) or ""
+    emit("hunt_side_quests", zones=len(zones), talked=len(talked), level=level)
+    for zone in zones:
+        if worlds.world_of(zone) != world:
+            continue
+        if await client.zone_name() != zone:
+            from wizwalker.extensions.wizsprinter.wiz_navigator import toZone
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(toZone([client], zone), 300)
+            await asyncio.sleep(5)
+            if await client.zone_name() != zone:
+                emit("hunt_zone_unreached", zone=zone)
+                continue
+        for name, loc in await _zone_npcs(client):
+            key = f"{zone}|{name}"
+            if key in talked or state["stop"] is not None:
+                continue
+            if await client.in_battle():
+                return False   # combat takes over; the hunt starts again afterwards
+            talked.add(key)
+            visits["talked"] = sorted(talked)
+            _save_json(NPC_VISITS, visits)
+            emit("hunt_npc", zone=zone, npc=name)
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(_talk_to(client, name, loc), HUNT_NPC_SECONDS + 20)
+            now = await read_objective(client) or ""
+            if now and now != before:
+                emit("side_quest_found", npc=name, zone=zone, objective=now[:100])
+                notify(f"Picked up a new quest: “{now.split('<')[0][:80]}”.")
+                return True
+    emit("hunt_side_quests_done", talked=len(talked))
+    return False
+
+
+async def run_side_quest_hunt(client):
+    """Questing waits while the hunt runs; it resumes on a new quest, or stops when no NPC
+    of the world's free zones has one left at this level."""
+    flags["questing"] = client.questing_status = False
+    found = False
+    try:
+        found = await hunt_side_quests(client)
+    except Exception as exc:  # noqa: BLE001
+        emit("hunt_failed", error=type(exc).__name__)
+    finally:
+        state["hunt_task"] = None
+    if found or await client.in_battle():
+        flags["questing"] = client.questing_status = True
+        return
+    notify("No quests are left in this world's free areas at this level. Questing stopped.")
+    request_stop("no quests left in this world at this level")
 
 
 async def refuse_other_world(*_args, **_kwargs):

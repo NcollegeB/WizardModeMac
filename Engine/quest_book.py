@@ -143,3 +143,10 @@ async def track_side_quest(client, world="wizard city", skip=(), skip_tracked=Fa
     finally:
         with contextlib.suppress(Exception):
             await _toggle_book(client, False)
+
+
+def quest_npc_candidates(rows):
+    """From (key, behaviors) rows, the ones that are NPCs a player can talk to: an NPCBehavior
+    and no path to walk (wandering mobs and wisps have one). Nothing is named in code: who
+    gives quests is learned by talking to them (user, 2026-11-26: "not hardcoded")."""
+    return [r for r in rows if "NPCBehavior" in r[1] and "PathBehaviorClient" not in r[1]]
