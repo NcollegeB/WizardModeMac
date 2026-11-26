@@ -367,6 +367,11 @@ public final class DeimosEngine: @unchecked Sendable {
             ?? places.first ?? URL(fileURLWithPath: "/Applications/Wizard101.app")
     }
 
+    /// The official game's own Wine, which the engine runs on and starts the game with.
+    public static func gameInstalled(at gameApp: URL) -> Bool {
+        FileManager.default.isExecutableFile(atPath: gameApp.appendingPathComponent("Contents/SharedSupport/wizard101/Wizard101/wine").path)
+    }
+
     public var controlFile: URL { runDirectory.appendingPathComponent("control.json") }
     public var statusFile: URL { runDirectory.appendingPathComponent("status.json") }
     public var stopFile: URL { runDirectory.appendingPathComponent("stop") }
@@ -432,8 +437,7 @@ public final class DeimosEngine: @unchecked Sendable {
     @discardableResult
     public func start(flags: EngineFlags, login: GameLogin? = nil, runId: String = UUID().uuidString.lowercased()) throws -> String {
         guard layout.isComplete else { throw EngineError.notInstalled }
-        guard FileManager.default.isExecutableFile(atPath: gameApp.appendingPathComponent("Contents/SharedSupport/wizard101/Wizard101/wine").path)
-        else { throw EngineError.gameMissing }
+        guard Self.gameInstalled(at: gameApp) else { throw EngineError.gameMissing }
         guard !isRunning else { throw EngineError.alreadyRunning }
         let files = FileManager.default
         try files.createDirectory(at: runDirectory, withIntermediateDirectories: true)
