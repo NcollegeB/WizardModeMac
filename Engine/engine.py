@@ -2617,6 +2617,11 @@ async def popup_loop(client):
                     # time (user, 2026-11-26: "switch off the main quest"). Switch at once.
                     emit("objective_outside_world", objective=(await read_objective(client) or "")[:80])
                     await _side_quest_instead(client)
+                elif (activity := await tracked_quest_activity(client)) in UNDOABLE_ACTIVITIES:
+                    # A fishing, gardening, crafting or pet quest: not something the engine
+                    # plays, so it is set aside like a walled one and another is tracked.
+                    emit("activity_quest_skipped", activity=activity, objective=(await read_objective(client) or "")[:80])
+                    await _side_quest_instead(client, after_wall=True)
         if time.time() - state.get("wall_checked", 0) >= 2:
             state["wall_checked"] = time.time()
             with contextlib.suppress(Exception):
@@ -3133,6 +3138,23 @@ async def tracked_goal_worlds(client) -> set:
                     if zone:
                         worlds_found.add(worlds.world_of(zone))
     return worlds_found
+
+
+UNDOABLE_ACTIVITIES = ("fishing", "gardening", "crafting", "pet")
+
+
+async def tracked_quest_activity(client) -> str:
+    """The tracked quest's activity type from the game's quest data ("fishing", "gardening",
+    "crafting", "pet", "spell"), or "" for an ordinary quest or when unreadable. The engine
+    plays none of those activities: the Quest Finder's Lucky Hookline gave "Catch Frost Dekoi",
+    a fishing quest, and questing could only stand there (2026-11-26 08:51Z)."""
+    with contextlib.suppress(Exception):
+        registry = await client.character_registry()
+        quest = (await (await client.quest_manager()).quest_data()).get(await registry.active_quest_id())
+        if quest is not None:
+            kind = (await quest.activity_type()).name
+            return "" if kind == "not_activity" else kind
+    return ""
 
 
 async def objective_outside_world(client) -> bool:
