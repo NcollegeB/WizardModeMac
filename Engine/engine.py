@@ -1156,13 +1156,21 @@ async def go_to_named(client, objective) -> bool:
     await client.teleport(stand)
     await asyncio.sleep(2)
     if objective.lower().startswith("talk "):
-        if not await is_visible_by_path(client, ["WorldView", "NPCRangeWin"]):
+        # Stand in front of the NPC, never on top: standing inside Abner K. Doodle the talk
+        # prompt never showed and the step stood still for 15 minutes (2026-11-26 08:28Z).
+        for gap in (90, 60):
+            if await is_visible_by_path(client, ["WorldView", "NPCRangeWin"]):
+                break
+            here = await client.body.position()
+            d = max(here.distance(where), 1.0)
+            near = XYZ(where.x + (here.x - where.x) * gap / d, where.y + (here.y - where.y) * gap / d, where.z)
             with contextlib.suppress(Exception):
-                await client.goto(where.x, where.y)
+                await client.goto(near.x, near.y)
             await asyncio.sleep(1)
-        if await is_visible_by_path(client, ["WorldView", "NPCRangeWin"]):
-            await client.send_key(Keycode.X, 0.1)
-            await asyncio.sleep(3)
+        prompt = await is_visible_by_path(client, ["WorldView", "NPCRangeWin"])
+        emit("named_talk", target=target, prompt=prompt)
+        await client.send_key(Keycode.X, 0.1)   # harmless without the prompt
+        await asyncio.sleep(3)
     else:
         with contextlib.suppress(Exception):
             await client.goto(where.x, where.y)   # a Go To step completes by arriving
