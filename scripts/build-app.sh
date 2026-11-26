@@ -20,6 +20,9 @@ install -m 755 Tools/DeimosRuntime/run-engine.sh Tools/DeimosRuntime/wine-run.sh
 rsync -a --delete .build/deimos-runtime/ "$engine/runtime/"
 rsync -a --delete --exclude '__pycache__' .build/deimos-src/ "$engine/src/"
 install -m 644 LICENSE NOTICE.md "$app/Contents/Resources/"
+# The updater's script from this commit. The app puts it in place of an older copy (UpdaterLink).
+mkdir -p "$app/Contents/Resources/AutoUpdate"
+install -m 755 Tools/AutoUpdate/update.sh "$app/Contents/Resources/AutoUpdate/"
 # The commit this app is built from. The window shows it (BuildInfo), and the engine reads
 # build.json next to its Engine folder and reports it in its status, so the window can say when
 # the running engine is another build. Written before signing, which seals Info.plist.

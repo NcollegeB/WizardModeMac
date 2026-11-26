@@ -399,6 +399,7 @@ final class EngineSession: ObservableObject {
 struct EnginePanel: View {
     @ObservedObject var session: EngineSession
     @StateObject private var activity = ActivityModel()
+    @StateObject private var updater = UpdaterLink()
 
     var body: some View {
         HStack(spacing: 0) {
@@ -553,6 +554,7 @@ struct EnginePanel: View {
         .task { await session.poll() }
         .task { await activity.run() }
         .task { await session.watchScreen() }
+        .task { await updater.poll() }
     }
 
     /// Which build this is, and whether the running engine is the same one. The updater installs
@@ -566,6 +568,28 @@ struct EnginePanel: View {
                 Label(mismatch, systemImage: "exclamationmark.triangle.fill")
                     .font(Theme.body(11, .semibold)).foregroundStyle(Theme.School.myth.bright).lift()
                     .fixedSize(horizontal: false, vertical: true)
+            }
+            // The automatic updater, for the copy it installs: what it is doing, and its two buttons.
+            if updater.isManagedCopy, let update = updater.state {
+                if let line = update.footerLine {
+                    Label(line, systemImage: update.isProblem ? "exclamationmark.triangle.fill" : "arrow.down.circle")
+                        .font(Theme.body(11, .semibold))
+                        .foregroundStyle(update.isProblem ? Theme.School.myth.bright : Theme.onSky.opacity(0.85)).lift()
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if update.canInstall || update.canGoBack {
+                    HStack(spacing: 12) {
+                        if update.canInstall { Button("Install and reopen") { updater.install() } }
+                        if update.canGoBack { Button("Go back to the previous version") { updater.goBack() } }
+                    }
+                    .buttonStyle(.link).font(Theme.body(11, .semibold))
+                    .disabled(session.running || updater.working)
+                    .help(session.running ? "Stop the engine first." : "The app closes and opens again on the other version.")
+                }
+                if let answer = updater.answer {
+                    Text(answer).font(Theme.body(11, .medium)).foregroundStyle(Theme.onSky.opacity(0.85)).lift()
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .padding(.horizontal, 6)
