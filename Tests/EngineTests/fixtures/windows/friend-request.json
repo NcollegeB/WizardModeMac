@@ -1,0 +1,57 @@
+{
+ "name": "friend-request",
+ "seen": "2026-11-23: a request blocked the dorm button and the spell book",
+ "source": "Shape: quest_book.NO_HELPER_BOX (MessageBoxModalWindow/messageBoxBG/messageBoxLayout), the path the engine reads live.",
+ "tree": {
+  "name": "MessageBoxModalWindow",
+  "children": [
+   {
+    "name": "messageBoxBG",
+    "children": [
+     {
+      "name": "messageBoxLayout",
+      "children": [
+       {
+        "name": "TextArea",
+        "children": [
+         {
+          "name": "CaptionText",
+          "text": "New friend request from a wizard"
+         }
+        ]
+       },
+       {
+        "name": "AdjustmentWindow",
+        "children": [
+         {
+          "name": "Layout",
+          "children": [
+           {
+            "name": "leftButton",
+            "text": "Yes"
+           },
+           {
+            "name": "centerButton",
+            "visible": false
+           },
+           {
+            "name": "rightButton",
+            "text": "No"
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "kind": "social",
+  "action": "press",
+  "rule": "social",
+  "button": "rightButton"
+ }
+}

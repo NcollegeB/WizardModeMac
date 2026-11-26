@@ -1,0 +1,61 @@
+{
+ "name": "quest-finder-no-quests-while-the-book-reads-it",
+ "seen": "2026-11-26: the quest book reads its own answers (quest_book.track_side_quest)",
+ "source": "Shape: quest_book.NO_HELPER_BOX (MessageBoxModalWindow/messageBoxBG/messageBoxLayout), the path the engine reads live.",
+ "context": {
+  "owner": {
+   "name": "quest book"
+  }
+ },
+ "tree": {
+  "name": "MessageBoxModalWindow",
+  "children": [
+   {
+    "name": "messageBoxBG",
+    "children": [
+     {
+      "name": "messageBoxLayout",
+      "children": [
+       {
+        "name": "TextArea",
+        "children": [
+         {
+          "name": "CaptionText",
+          "text": "There are no available quests in this world."
+         }
+        ]
+       },
+       {
+        "name": "AdjustmentWindow",
+        "children": [
+         {
+          "name": "Layout",
+          "children": [
+           {
+            "name": "leftButton",
+            "visible": false
+           },
+           {
+            "name": "centerButton",
+            "visible": false
+           },
+           {
+            "name": "rightButton",
+            "text": "OK"
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "kind": "quest",
+  "action": "leave",
+  "rule": "owned"
+ }
+}

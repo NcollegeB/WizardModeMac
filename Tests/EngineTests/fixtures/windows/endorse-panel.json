@@ -1,0 +1,32 @@
+{
+ "name": "endorse-panel",
+ "seen": "2026-11-23: after every Team Up",
+ "source": "screen_watch test (the real name is not known yet)",
+ "tree": {
+  "name": "EndorsementWindow",
+  "children": [
+   {
+    "name": "Layout",
+    "children": [
+     {
+      "name": "txtMessage",
+      "text": "Endorse a wizard you played with!"
+     }
+    ]
+   },
+   {
+    "name": "EndorseButton",
+    "text": "Endorse"
+   },
+   {
+    "name": "CloseButton"
+   }
+  ]
+ },
+ "expect": {
+  "kind": "social",
+  "action": "press",
+  "rule": "social",
+  "button": "CloseButton"
+ }
+}

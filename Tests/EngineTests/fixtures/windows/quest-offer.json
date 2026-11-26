@@ -1,0 +1,57 @@
+{
+ "name": "quest-offer",
+ "seen": "user rule 2026-11-26: \"accept every quest it can\"",
+ "source": "Shape: quest_book.NO_HELPER_BOX (MessageBoxModalWindow/messageBoxBG/messageBoxLayout), the path the engine reads live.",
+ "tree": {
+  "name": "MessageBoxModalWindow",
+  "children": [
+   {
+    "name": "messageBoxBG",
+    "children": [
+     {
+      "name": "messageBoxLayout",
+      "children": [
+       {
+        "name": "TextArea",
+        "children": [
+         {
+          "name": "CaptionText",
+          "text": "Would you like to take the quest Colossal Trouble?"
+         }
+        ]
+       },
+       {
+        "name": "AdjustmentWindow",
+        "children": [
+         {
+          "name": "Layout",
+          "children": [
+           {
+            "name": "leftButton",
+            "text": "Accept"
+           },
+           {
+            "name": "centerButton",
+            "visible": false
+           },
+           {
+            "name": "rightButton",
+            "text": "Decline"
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "kind": "quest",
+  "action": "press",
+  "rule": "quest_offer",
+  "button": "leftButton"
+ }
+}

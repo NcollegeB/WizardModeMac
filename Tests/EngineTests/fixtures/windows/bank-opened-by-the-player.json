@@ -1,0 +1,35 @@
+{
+ "name": "bank-opened-by-the-player",
+ "seen": "2026-11-26: the bank chest in the dorm; with questing off and the game in front it is the player's",
+ "source": "engine.shop_window_exit (WorldView/shopGUI)",
+ "context": {
+  "idle": 40,
+  "owner": {
+   "name": "the player",
+   "kinds": [
+    "shop",
+    "reward",
+    "box",
+    "unknown"
+   ]
+  }
+ },
+ "tree": {
+  "name": "shopGUI",
+  "children": [
+   {
+    "name": "bankWindow",
+    "children": [
+     {
+      "name": "btnExit"
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "kind": "shop",
+  "action": "leave",
+  "rule": "owned"
+ }
+}

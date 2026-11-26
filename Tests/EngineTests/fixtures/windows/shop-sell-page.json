@@ -1,0 +1,35 @@
+{
+ "name": "shop-sell-page",
+ "seen": "2026-11-26: he sat in a shop's sell page and nothing closed it",
+ "source": "window_sweep test (shopGUI)",
+ "context": {
+  "idle": 40
+ },
+ "tree": {
+  "name": "shopGUI",
+  "children": [
+   {
+    "name": "sellWindow",
+    "children": [
+     {
+      "name": "btnSell",
+      "text": "Sell"
+     },
+     {
+      "name": "lblGold",
+      "text": "Gold: 120"
+     },
+     {
+      "name": "exit"
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "kind": "shop",
+  "action": "press",
+  "rule": "left_open",
+  "button": "exit"
+ }
+}

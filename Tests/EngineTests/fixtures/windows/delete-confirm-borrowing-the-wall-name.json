@@ -1,0 +1,30 @@
+{
+ "name": "delete-confirm-borrowing-the-wall-name",
+ "seen": "ConfirmWithWordWindow.gui reuses buyAccessPassWindow",
+ "source": "test_worlds",
+ "tree": {
+  "name": "buyAccessPassWindow",
+  "children": [
+   {
+    "name": "messageBoxBG",
+    "children": [
+     {
+      "name": "txtQuestion",
+      "text": "Type DELETE to delete this item"
+     },
+     {
+      "name": "btnDelete"
+     },
+     {
+      "name": "btnCancel"
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "kind": "confirm",
+  "action": "leave",
+  "rule": "confirm"
+ }
+}

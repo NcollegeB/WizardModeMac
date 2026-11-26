@@ -1,0 +1,36 @@
+{
+ "name": "crowns-purchase-box",
+ "seen": "test_worlds: the crowns purchase box counts",
+ "source": "buyAccessPassWindow with AccessPassWindow inside",
+ "tree": {
+  "name": "buyAccessPassWindow",
+  "children": [
+   {
+    "name": "messageBoxBG",
+    "children": [
+     {
+      "name": "AccessPassWindow",
+      "children": [
+       {
+        "name": "Cost",
+        "text": "750"
+       }
+      ]
+     },
+     {
+      "name": "btnBuy"
+     },
+     {
+      "name": "btnCancel"
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "kind": "wall",
+  "action": "press",
+  "rule": "wall",
+  "button": "btnCancel"
+ }
+}

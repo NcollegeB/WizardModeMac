@@ -1,0 +1,16 @@
+{
+ "name": "patcher-window-with-nothing-shown",
+ "seen": "2026-11-26 live check: recorded as unknown on every run, with nothing visible inside; no game layout defines it",
+ "source": "WorldView/WizardPatchingWindow (window_unknown record)",
+ "context": {
+  "idle": 90
+ },
+ "tree": {
+  "name": "WizardPatchingWindow"
+ },
+ "expect": {
+  "kind": "screen",
+  "action": "leave",
+  "rule": "screen"
+ }
+}
