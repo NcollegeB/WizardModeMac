@@ -1,0 +1,35 @@
+{
+ "name": "access-pass-offer-without-a-way-out",
+ "seen": "test_worlds: no button that buys is ever offered",
+ "source": "GUI/AccessPassOffer.gui names",
+ "tree": {
+  "name": "AccessPassOffer",
+  "children": [
+   {
+    "name": "subscribeBG",
+    "children": [
+     {
+      "name": "btnAccessPass"
+     },
+     {
+      "name": "btnBuyCrowns"
+     },
+     {
+      "name": "btnSubscribe"
+     },
+     {
+      "name": "btnRentAccessPass"
+     },
+     {
+      "name": "btnPayByMobile"
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "kind": "wall",
+  "action": "leave",
+  "rule": "no_safe_button"
+ }
+}

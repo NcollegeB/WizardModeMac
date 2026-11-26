@@ -1,0 +1,30 @@
+{
+ "name": "shop-while-he-makes-progress",
+ "seen": "the sweep waits until he has stopped making progress",
+ "source": "window_sweep test (shopGUI)",
+ "context": {
+  "idle": 5
+ },
+ "tree": {
+  "name": "shopGUI",
+  "children": [
+   {
+    "name": "sellWindow",
+    "children": [
+     {
+      "name": "btnSell",
+      "text": "Sell"
+     },
+     {
+      "name": "exit"
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "kind": "shop",
+  "action": "wait",
+  "rule": "left_open"
+ }
+}

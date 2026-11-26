@@ -1,0 +1,57 @@
+{
+ "name": "wall-in-a-message-box",
+ "seen": "2026-11-26: Colossus Boulevard, the Pyramid of the Sun",
+ "source": "Shape: quest_book.NO_HELPER_BOX (MessageBoxModalWindow/messageBoxBG/messageBoxLayout), the path the engine reads live. Text: GUI.lang AccessPassZones.",
+ "tree": {
+  "name": "MessageBoxModalWindow",
+  "children": [
+   {
+    "name": "messageBoxBG",
+    "children": [
+     {
+      "name": "messageBoxLayout",
+      "children": [
+       {
+        "name": "TextArea",
+        "children": [
+         {
+          "name": "CaptionText",
+          "text": "To play in the Pyramid of the Sun you will need to either Pay by Zone OR upgrade to a Membership!"
+         }
+        ]
+       },
+       {
+        "name": "AdjustmentWindow",
+        "children": [
+         {
+          "name": "Layout",
+          "children": [
+           {
+            "name": "leftButton",
+            "text": "Upgrade"
+           },
+           {
+            "name": "centerButton",
+            "text": "Pay by Zone"
+           },
+           {
+            "name": "rightButton",
+            "text": "No Thanks"
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "kind": "wall",
+  "action": "press",
+  "rule": "wall",
+  "button": "rightButton"
+ }
+}
