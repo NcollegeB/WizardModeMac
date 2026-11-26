@@ -4123,6 +4123,7 @@ def finder_dead_ends() -> list:
 
 
 NPC_VISITS = os.path.join(os.path.dirname(args.stop), "npc-visits.json")
+HUNT_SKIP = os.path.join(os.path.dirname(args.stop), "hunt-skip-zones.json")   # zones whose trip ended off the map
 WALLED_ZONES = os.path.join(os.path.dirname(args.stop), "walled-zones.json")
 HUNT_NPC_SECONDS = 25   # per NPC: the walk up, the talk, any quest menu and the dialogue
 
@@ -4206,7 +4207,7 @@ async def hunt_side_quests(client) -> bool:
         # never talked to again, at any level.
         visits = {"level": level, "talked": [], "never": visits.get("never", [])}
     talked = set(visits["talked"]) | set(visits.get("never", []))
-    walled = set(_load_json(WALLED_ZONES, []))
+    walled = set(_load_json(WALLED_ZONES, [])) | set(_load_json(HUNT_SKIP, []))
     start = await client.zone_name()
     world = worlds.world_of(start)
     zones = [start] + [z for z in known_travel_zones(start) if z != start and z not in walled]
@@ -4227,7 +4228,13 @@ async def hunt_side_quests(client) -> bool:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(toZone([client], zone), 300)
             await asyncio.sleep(5)
-            if await client.zone_name() != zone:
+            arrived = await client.zone_name() or ""
+            if arrived != zone and arrived and arrived not in known_travel_zones(arrived):
+                # The trip ended somewhere off the map (the Duel Arena put him in its tutorial
+                # arena, 2026-11-26): that zone is not hunted again.
+                _save_json(HUNT_SKIP, sorted(set(_load_json(HUNT_SKIP, []) + [zone])))
+                emit("hunt_zone_skipped_from_now", zone=zone, arrived=arrived)
+            if arrived != zone:
                 emit("hunt_zone_unreached", zone=zone)
                 continue
         for name, loc in await _zone_npcs(client):
@@ -4344,11 +4351,24 @@ async def _back_onto_the_map(client):
         await _through_a_tutorial(client)
     with contextlib.suppress(Exception):
         await close_info_box(client)
+    before = await client.zone_name()
     await go_to_dorm(client, await client.stats.current_hitpoints(), why="hunt_via_dorm")
     for _ in range(60):
         if await client.zone_name() == DORM and not await client.is_loading():
             break
         await asyncio.sleep(0.5)
+    if await client.zone_name() == before:
+        # The dorm button does nothing here (the Duel Arena's tutorial arena, 2026-11-26): walk
+        # out through the nearest of the zone's own doors (its volumes.xml) instead.
+        with contextlib.suppress(Exception):
+            here = await client.body.position()
+            doors = sorted(((x - here.x) ** 2 + (y - here.y) ** 2, name, (x, y, z))
+                           for name, (x, y, z) in zone_volumes.volumes(before).items() if zone_volumes.is_door_name(name))
+            for _distance, name, spot in doors[:2]:
+                arrived = await spell_training.Game(client).through_door(spot, before)
+                emit("hunt_door_out", zone=before, volume=name, arrived=arrived)
+                if arrived != before:
+                    break
     if await client.zone_name() == DORM:
         await asyncio.sleep(3)
         await leave_dorm(client)
