@@ -249,7 +249,6 @@ public final class ScreenWatchdog: @unchecked Sendable {
         let live = shots.filter { $0.window.id != report.ghost?.windowID }
         guard live.count == 1, let main = live.first else {
             locked { popup = nil }
-            if report.crashDialog != nil { snapshotOnce("crash-" + (report.crashDialog ?? ""), nil) }
             return report
         }
         let image = main.image
@@ -340,9 +339,11 @@ public final class ScreenWatchdog: @unchecked Sendable {
     }
 
     /// Keeps a picture of each new problem (newest twelve) for working out what happened later.
-    private func snapshotOnce(_ key: String, _ image: CGImage?) {
+    /// A problem counts as kept only once there is a picture of it: a crash box seen while no game
+    /// window could be captured used to be marked as kept, so its picture was never saved.
+    private func snapshotOnce(_ key: String, _ image: CGImage) {
         let fresh = locked { snapped.insert(key).inserted }
-        guard fresh, let image else { return }
+        guard fresh else { return }
         let files = FileManager.default
         try? files.createDirectory(at: snapshotFolder, withIntermediateDirectories: true)
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")

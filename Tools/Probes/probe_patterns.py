@@ -1,7 +1,12 @@
-"""Read-only compatibility check: counts matches for every pattern the engine would patch."""
+"""Read-only compatibility check: counts matches for every pattern the engine would patch.
+
+mac_adapter is imported so the patterns are the engine's own (it replaces some of upstream's,
+such as PlayerStatHook's), not only the upstream ones."""
 import asyncio, os, sys, struct
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import probe_setup  # noqa  (puts Engine/ on the import path)
 import bootstrap  # noqa
+import mac_adapter  # noqa
 import pymem.process
 from wizwalker import utils
 from wizwalker.client import Client

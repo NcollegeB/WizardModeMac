@@ -12,6 +12,7 @@ read fails, the round is stock Deimos.
 """
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from typing import Callable, Dict, FrozenSet, List, Optional, Tuple
 
@@ -345,7 +346,7 @@ class SmartCombat(SprintyCombat):
 
     async def _round_report(self, round_no: int):
         """One event per round with what the hand read returned, before anything else runs.
-        Live on build r815378 (2026-11-25) Wizard passed every round and no plan was ever made;
+        Live on build r815378 (2026-11-25) the wizard passed every round and no plan was ever made;
         this shows whether the card windows were found at all."""
         info = {"round": round_no}
         try:
@@ -365,18 +366,19 @@ class SmartCombat(SprintyCombat):
             info["error"] = repr(exc)[:200]
         self._on_decision("combat_round", **info)
 
-    async def _discard_dead(self):
-        """Once a round, throw away cards that cannot help (see brain.dead_cards)."""
+    async def _start_of_round(self):
+        """Once a round: the round report, and leaving a duel that can no longer be won.
+
+        Cards are never thrown away (the user, 2026-11-24: "lets get rid of discards"; "if it
+        can't play a card I'd rather it just pass"). A hand with nothing useful passes."""
         round_no = await self.round_number()
-        if getattr(self, "_discarded_round", None) == round_no:
+        if getattr(self, "_round_seen", None) == round_no:
             return
-        self._discarded_round = round_no
+        self._round_seen = round_no
         self._fled = False
         await self._round_report(round_no)
         me = await self._member(await self.get_client_member())
-        foes = [await self._member(m) for m in await self.get_enemies()]
         hand = [await self._card(c) for c in await self.get_cards()]
-        import asyncio
         try:
             deck_left = (await self.get_card_counts())[0]
         except Exception:
@@ -388,27 +390,14 @@ class SmartCombat(SprintyCombat):
             self._on_decision("combat_flee", reason="no attack in hand and the deck is empty",
                               hand=[c.name for c in hand], health=me.health)
             self._fled = True
-            return
-        # No discards (user, 2026-11-24: "lets get rid of discards"; "if it can't play a card
-        # I'd rather it just pass"). A hand with nothing useful passes; see flee above.
-        dead = []
-        for card in dead:
-            try:
-                await asyncio.wait_for(self.disc_on_target(card.key), timeout=3)
-            except Exception as exc:
-                logger.debug(f"discard of {card.name} failed: {exc!r}")
-                break
-        if dead:
-            self._plan = None    # the hand changed; plan again
-            self._on_decision("combat_discard", cards=[c.name for c in dead], hand=len(hand))
 
     async def try_execute_config(self, move_config: MoveConfig, willcasted: bool = False):
         if getattr(self, "_fled", False):
             return True          # the flee is this round's move
         try:
-            await self._discard_dead()
+            await self._start_of_round()
         except Exception as exc:
-            logger.debug(f"smart combat discard step failed: {exc!r}")
+            logger.debug(f"smart combat round start failed: {exc!r}")
         if getattr(self, "_fled", False):
             return True
         try:
@@ -441,7 +430,6 @@ class SmartCombat(SprintyCombat):
             return False
         from src.paths import potion_usage_path
         from src.utils import click_window_by_path, is_visible_by_path
-        import asyncio
         before = await self.client.stats.potion_charge()
         if not await is_visible_by_path(self.client, potion_usage_path):
             self._plan = brain.Plan("defer", reason="potion button not shown in this duel")

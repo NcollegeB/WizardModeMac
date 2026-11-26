@@ -1,4 +1,4 @@
-"""Offline tests for screen_watch.py: python3 -m unittest Engine/test_screen_watch.py"""
+"""Offline tests for Engine/screen_watch.py. Run: python3 -m unittest discover -s Tests/EngineTests"""
 import asyncio
 import json
 import os
@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "Engine"))
 import screen_watch as sw  # noqa: E402
 
 
@@ -51,7 +51,7 @@ class TextMatching(unittest.TestCase):
         self.assertTrue(sw.text_matches("Would you like to endorse Test Spellwlzard?", window))
 
     def test_unrelated_text_does_not_match(self):
-        self.assertFalse(sw.text_matches("Would you like to endorse Wizard?", "Defeat Skeletal Pirates in Unicorn Way"))
+        self.assertFalse(sw.text_matches("Would you like to endorse Test?", "Defeat Skeletal Pirates in Unicorn Way"))
 
     def test_a_short_common_word_alone_is_not_enough(self):
         self.assertFalse(sw.text_matches("Close", "Close"))
@@ -119,7 +119,7 @@ class Popups(unittest.TestCase):
     def test_retries_then_gives_up_and_tells_the_user(self):
         client, notes = FakeClient(FakeWindow("root")), []
         watch = sw.Watch()
-        report = {"popup": {"id": "p2", "kind": "friend", "text": "Wizard wants to be your friend"}}
+        report = {"popup": {"id": "p2", "kind": "friend", "text": "Someone wants to be your friend"}}
         for t in (0, 1, 5, 10, 15, 20):
             run(sw.handle_popup(client, report, watch, lambda k, **d: None, notes.append, now=t))
         self.assertEqual(watch.popup_attempts, sw.POPUP_ATTEMPTS)

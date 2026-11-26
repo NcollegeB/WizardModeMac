@@ -6,7 +6,7 @@ the automatic watcher reads from memory and how the spellbook window shows up in
 interface, so a different layout on a new client build shows up here first. Refuses to
 run while an engine is attached, restores every hook, and leaves the spellbook closed.
 
-usage: Tools/DeimosRuntime/run-engine.sh Engine/probe_deck.py [--apply] [--explore]
+usage: Tools/DeimosRuntime/run-engine.sh Tools/Probes/probe_deck.py [--apply] [--explore]
 
 With --apply it then builds the planned deck once, with the same code the engine uses,
 and prints what changed. It only does so if what it read passes a few checks: the school
@@ -19,6 +19,7 @@ and it is where to start when a later build moves things again.
 """
 import asyncio, contextlib, ctypes, json, os, struct, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import probe_setup  # noqa  (puts Engine/ on the import path)
 import bootstrap  # noqa
 import mac_adapter  # noqa
 from wizwalker import Keycode, utils

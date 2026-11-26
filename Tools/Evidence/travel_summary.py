@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sum up the walk vs hops vs jump trial (Engine/probe_travel.py results file).
+"""Sum up the walk vs hops vs jump trial (Tools/Probes/probe_travel.py results file).
 
 usage: travel_summary.py [travel-trial.jsonl]
 """
@@ -7,7 +7,8 @@ import json
 import os
 import sys
 
-path = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/Documents/wm-live-shots/travel-trial.jsonl")
+folder = os.environ.get("WM_EVIDENCE_DIR") or os.path.expanduser("~/Documents/wm-live-shots")
+path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(folder, "travel-trial.jsonl")
 modes = {}
 deaths = []
 for line in open(path, encoding="utf-8"):

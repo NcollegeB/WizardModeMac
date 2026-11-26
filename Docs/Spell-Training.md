@@ -2,7 +2,7 @@
 
 Not in Deimos. When the wizard's level allows a new spell from a trainer of his own school, the engine takes him to that trainer, buys the spell, and asks the deck updater to rebuild the deck. Then questing goes on. Each school has its own trainers, taken in order: a Fire wizard goes into the Fire school, a Death wizard to Malorn Ashthorn and later on to Dworgyn in Nightside.
 
-**Status: works live for Death at Malorn Ashthorn; every school building's doors are proven; Nightside is not.** The engine has bought two spells for a Death wizard, each for nothing and each confirmed by the spellbook growing by one with the training points unchanged: Dream Shield on November 23, 2026 and Banshee on November 24. On November 24 a route check walked the same wizard into and out of all five school buildings and read each professor's prompt. What each run taught is under "Live runs" at the end. The lists, the doors and the window layout come from the installed game's own files, and the decision logic runs against a stand-in for the game (`Tests/Engine`, 43 tests).
+**Status: works live for Death at Malorn Ashthorn; every school building's doors are proven; Nightside is not.** The engine has bought two spells for a Death wizard, each for nothing and each confirmed by the spellbook growing by one with the training points unchanged: Dream Shield on November 23, 2026 and Banshee on November 24. On November 24 a route check walked the same wizard into and out of all five school buildings and read each professor's prompt. What each run taught is under "Live runs" at the end. The lists, the doors and the window layout come from the installed game's own files, and the decision logic runs against a stand-in for the game (`Tests/EngineTests/test_spell_training.py`).
 
 ## What it does
 
@@ -50,7 +50,7 @@ The Death school building is gone from Ravenwood. The student Malorn Ashthorn te
 
 When a trainer's window opens with an empty list, the wizard already knows those spells; that is taken as an answer and the next trainer in line gets his turn. When the last trainer has nothing left, the engine says so once and makes no more trips.
 
-Run the tool again after a game update. `Tests/Engine` compares the table with the installed game when the game is there:
+Run the tool again after a game update. `Tests/EngineTests/test_spell_training.py` compares the table with the installed game when the game is there:
 
 ```sh
 python3 Tools/GameData/trainers.py          # the table in spell_plan.py

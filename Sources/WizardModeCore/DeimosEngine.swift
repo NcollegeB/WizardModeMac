@@ -261,7 +261,7 @@ public enum EngineError: LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .notInstalled: return "The engine files are missing. Rebuild the app with scripts/build-app.sh."
-        case .gameMissing: return "The official Wizard101 app is not installed."
+        case .gameMissing: return "The official Wizard101 app was not found in Applications. Set WIZARD101_APP if it is somewhere else."
         case .alreadyRunning: return "The engine is already running."
         }
     }
@@ -282,8 +282,22 @@ public final class DeimosEngine: @unchecked Sendable {
     }
 
     public init(layout: EngineLayout, runDirectory: URL = DeimosEngine.defaultRunDirectory,
-                gameApp: URL = URL(fileURLWithPath: "/Applications/Wizard101.app")) {
+                gameApp: URL = DeimosEngine.defaultGameApp()) {
         self.layout = layout; self.runDirectory = runDirectory; self.gameApp = gameApp
+    }
+
+    /// The official game: WIZARD101_APP if set, else the first Applications folder that holds it
+    /// (/Applications, then ~/Applications). The engine's scripts are given the same one (`environment`).
+    public static func defaultGameApp(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                      applications: [URL] = [URL(fileURLWithPath: "/Applications"),
+                                                             FileManager.default.homeDirectoryForCurrentUser
+                                                                .appendingPathComponent("Applications")]) -> URL {
+        if let override = environment["WIZARD101_APP"], !override.isEmpty {
+            return URL(fileURLWithPath: override)
+        }
+        let places = applications.map { $0.appendingPathComponent("Wizard101.app") }
+        return places.first { FileManager.default.fileExists(atPath: $0.path) }
+            ?? places.first ?? URL(fileURLWithPath: "/Applications/Wizard101.app")
     }
 
     public var controlFile: URL { runDirectory.appendingPathComponent("control.json") }

@@ -1,6 +1,10 @@
+"""Offline tests for Engine/stuck_policy.py. Run: python3 -m unittest discover -s Tests/EngineTests"""
+import os
+import sys
 import unittest
 
-import stuck_policy as sp
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "Engine"))
+import stuck_policy as sp  # noqa: E402
 
 
 class Reason(unittest.TestCase):

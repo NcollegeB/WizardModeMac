@@ -14,6 +14,7 @@ Prints one RESULT line at the end.
 """
 import asyncio, ctypes, os, random, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import probe_setup  # noqa  (puts Engine/ on the import path)
 import bootstrap  # noqa
 import mac_adapter
 from wizwalker import XYZ, Keycode, utils
@@ -70,7 +71,7 @@ async def main():
     c = Client(handles[0])
     started = None
     outcome = "error"
-    mac_adapter.set_trail_file(r"Z:\Users\me\Documents\wm-live-shots\probe-actions.log")
+    mac_adapter.set_trail_file(probe_setup.evidence_file("probe-actions.log"))
     try:
         await c.activate_hooks(wait_for_ready=False)
         await c.mouse_handler.__aenter__()  # held for the whole run, as the engine does

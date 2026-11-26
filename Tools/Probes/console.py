@@ -7,6 +7,7 @@ restores every hook.
 """
 import asyncio, contextlib, glob, io, os, sys, textwrap, time, traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import probe_setup  # noqa  (puts Engine/ on the import path)
 import bootstrap  # noqa
 import mac_adapter  # noqa
 import wizwalker

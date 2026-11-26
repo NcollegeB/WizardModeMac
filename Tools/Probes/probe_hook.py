@@ -1,6 +1,7 @@
 """First write test: activate the client hook only, read the zone, then restore the original bytes."""
 import asyncio, os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import probe_setup  # noqa  (puts Engine/ on the import path)
 import bootstrap  # noqa
 from wizwalker import utils
 from wizwalker.client import Client

@@ -1,4 +1,4 @@
-"""Spell training against a stand-in for the game. Run: python3 -m unittest discover -s Tests/Engine
+"""Spell training against a stand-in for the game. Run: python3 -m unittest discover -s Tests/EngineTests
 
 The stand-in models the trainer window as the game's GUI/NPCTraining.gui lays it out: rows
 with a name, a level and a cost, a preview pane, a Train button and a Yes/No box.
@@ -220,6 +220,16 @@ class SpellTrainingTests(unittest.TestCase):
     def record(self):
         with open(os.path.join(self.directory.name, "spell-training.json"), encoding="utf-8") as f:
             return json.load(f)["wizards"]["Death:42"]
+
+    def test_an_error_is_reported_once_and_never_reaches_questing(self):
+        class Broken:
+            def __init__(self, _client): pass
+            async def idle_in_world(self): raise RuntimeError("read failed")
+        with unittest.mock.patch.object(spell_training, "Game", Broken):
+            for _ in range(3):
+                self.clock[0] += spell_training.CHECK_EVERY + 1
+                self.assertFalse(asyncio.run(spell_training.step(object())))
+        self.assertEqual(self.kinds().count("spell_training_error"), 1)
 
     def test_dry_run_reports_and_buys_nothing(self):
         self.flags["spellTrainingDryRun"] = True

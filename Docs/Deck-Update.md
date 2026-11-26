@@ -4,7 +4,7 @@ The engine can rebuild the wizard's deck whenever his spellbook changes. It is *
 
 **Status: the deck build works on the live game; the automatic trigger has not run there yet.**
 
-On November 24, 2026 (12:04 local time, client build r814545) `Engine/probe_deck.py --apply` rebuilt a level 10 Death wizard's deck in the background in 36 seconds, with the same code the engine uses:
+On November 24, 2026 (12:04 local time, client build r814545) `Tools/Probes/probe_deck.py --apply` rebuilt a level 10 Death wizard's deck in the background in 36 seconds, with the same code the engine uses:
 
 | | Pixie | Death Trap | Dream Shield | Dark Sprite | Ghoul | Banshee | Attacks |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -98,9 +98,9 @@ Files in `~/Library/Application Support/WizardModeMac/run`: `deck.json` (setting
 With no engine attached and the wizard standing somewhere safe:
 
 ```sh
-Tools/DeimosRuntime/run-engine.sh Engine/probe_deck.py
-Tools/DeimosRuntime/run-engine.sh Engine/probe_deck.py --apply
-Tools/DeimosRuntime/run-engine.sh Engine/probe_deck.py --explore
+Tools/DeimosRuntime/run-engine.sh Tools/Probes/probe_deck.py
+Tools/DeimosRuntime/run-engine.sh Tools/Probes/probe_deck.py --apply
+Tools/DeimosRuntime/run-engine.sh Tools/Probes/probe_deck.py --explore
 ```
 
 The first form opens the deck page with the same code a rebuild uses, prints every spell as the chooser sees it (school, pips, damage, effects, role, copies) and the deck it would build, and closes the page. It changes nothing. It refuses to attach while an engine is attached or if the game's own log ends in a crash report.
@@ -128,7 +128,7 @@ The layout is detected from the data: it is the one whose first spell entry poin
 | `Engine/deck_chooser.py` | Pure Python: known spells and a deck size in, a deck out. No game access. |
 | `Engine/deck_update.py` | Triggers, settings, the rebuild, and a small `Game` class that holds every call into the client. |
 | `Engine/deck_adapter.py` | The deck page layout of newer client builds, patched onto the pinned classes. |
-| `Engine/probe_deck.py` | The read-only probe, with `--apply` to build the deck once and `--explore` to print layouts. |
+| `Tools/Probes/probe_deck.py` | The read-only probe, with `--apply` to build the deck once and `--explore` to print layouts. |
 | `Sources/WizardModeCore/DeckUpdate.swift`, `Sources/WizardModeMac/DeckPanel.swift` | Settings and status files, the Deck section, the terminal commands. |
 | `Tests/EngineTests/`, `Tests/WizardModeCoreTests/DeckUpdateTests.swift` | Offline tests. |
 

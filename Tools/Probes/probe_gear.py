@@ -7,10 +7,11 @@ tab, points at and selects rows (selecting is all it does: the Equip button is n
 pressed), and closes the backpack again. Refuses to run while an engine is attached, and
 restores every hook.
 
-usage: Tools/DeimosRuntime/run-engine.sh Engine/probe_gear.py [--no-window] [--out FILE]
+usage: Tools/DeimosRuntime/run-engine.sh Tools/Probes/probe_gear.py [--no-window] [--out FILE]
 """
 import asyncio, contextlib, ctypes, json, os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import probe_setup  # noqa  (puts Engine/ on the import path)
 import bootstrap  # noqa
 import mac_adapter  # noqa
 from wizwalker import utils

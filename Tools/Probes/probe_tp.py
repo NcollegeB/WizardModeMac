@@ -1,6 +1,7 @@
 """Teleport test: probe_tp.py x y z. Reports position before/after and nearby mobs."""
 import asyncio, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import probe_setup  # noqa  (puts Engine/ on the import path)
 import bootstrap  # noqa
 import mac_adapter  # noqa
 from wizwalker import utils, XYZ

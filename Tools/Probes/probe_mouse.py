@@ -2,6 +2,7 @@
 enough), install the hooks, check the GetCursorPos routine, click nothing, detach."""
 import asyncio, ctypes, os, struct, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import probe_setup  # noqa  (puts Engine/ on the import path)
 import bootstrap  # noqa
 import mac_adapter
 from wizwalker import utils

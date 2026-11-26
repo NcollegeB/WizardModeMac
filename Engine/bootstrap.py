@@ -1,8 +1,10 @@
 """Make the pinned upstream Deimos sources importable inside the game's runtime.
 
 Order matters: the pinned source trees come before the bytecode that shipped in
-the upstream release bundle, so the code that runs is the audited v3.14.1 text
-plus the small Mac adapter patches recorded under Upstream/Deimos/patches.
+the upstream release bundle, so the code that runs is the audited v3.14.1 text.
+The upstream files are never edited; every Mac change is a patch applied at run
+time by mac_adapter.py. DEIMOS_SRC points at the source tree (prepared by
+Tools/DeimosRuntime/prepare.sh into .build/deimos-src by default).
 """
 import os
 import sys

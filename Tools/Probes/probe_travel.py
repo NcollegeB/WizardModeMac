@@ -17,6 +17,7 @@ usage: probe_travel.py [routes] [results.jsonl] [seed] [hop] [walk|hops|jump: th
 """
 import asyncio, ctypes, heapq, json, os, random, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import probe_setup  # noqa  (puts Engine/ on the import path)
 import bootstrap  # noqa
 import mac_adapter
 from wizwalker import XYZ, Keycode, utils
@@ -24,7 +25,7 @@ from wizwalker.client import Client
 from src.utils import click_window_by_path
 
 ROUTES = int(sys.argv[1]) if len(sys.argv) > 1 else 4
-RESULTS = sys.argv[2] if len(sys.argv) > 2 else r"Z:\Users\me\Documents\wm-live-shots\travel-trial.jsonl"
+RESULTS = sys.argv[2] if len(sys.argv) > 2 else probe_setup.evidence_file("travel-trial.jsonl")
 SEED = int(sys.argv[3]) if len(sys.argv) > 3 else int(time.time())
 HOP = float(sys.argv[4]) if len(sys.argv) > 4 else 1500.0
 ONLY = sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] in ("walk", "hops", "jump") else None  # one mode for every leg
@@ -233,7 +234,7 @@ async def main():
         print("RESULT outcome=no_client", flush=True)
         return
     c = Client(handles[0])
-    mac_adapter.set_trail_file(r"Z:\Users\me\Documents\wm-live-shots\probe-actions.log")
+    mac_adapter.set_trail_file(probe_setup.evidence_file("probe-actions.log"))
     random.seed(SEED)
     outcome = "error"
     try:

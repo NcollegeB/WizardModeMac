@@ -1,6 +1,10 @@
+"""Offline tests for Engine/idle_policy.py. Run: python3 -m unittest discover -s Tests/EngineTests"""
+import os
+import sys
 import unittest
 
-import idle_policy as ip
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "Engine"))
+import idle_policy as ip  # noqa: E402
 
 
 class Place(unittest.TestCase):
