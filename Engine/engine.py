@@ -520,9 +520,8 @@ async def go_to_safety(client, health, from_the_hub_too=False):
     zone = await client.zone_name()
     if worlds.same_world(zone, DORM) or not worlds.world_of(zone):
         await go_to_dorm(client, health)
-    elif await taken_out_of_home_world(client) and home_world_name() == worlds.world_of(DORM):
-        # A dialogue took him out of Wizard City (home_world.py): its hub is no place to stay.
-        await go_to_dorm(client, health, why="home_world_return")
+    elif await taken_out_of_home_world(client) and await go_back_to_home_world(client):
+        pass   # a dialogue took him out of his side-quest world (home_world.py): home first
     elif from_the_hub_too or zone != recovery.get("hub_zone"):
         await go_to_hub(client, health)
     else:
@@ -2808,6 +2807,16 @@ async def popup_loop(client):
                 await client.mouse_handler.click_window(decline[0])
                 emit("invitation_declined", message=message[:200], button=decline[2], buttons=labels)
                 await asyncio.sleep(1)
+            elif (len(buttons) == 1 and buttons[0][2].strip().lower() in window_sweep.OK_LABELS
+                  and not quest_book.busy["on"]):
+                # Information only, nothing to choose. The Quest Finder's "There are no
+                # available quests in this world." stayed up, and while a box is up the game
+                # ignores the dorm button (user, 2026-11-26: "please hit the ok or exit out of
+                # the text box"). The quest book reads its own boxes, so not while it is busy.
+                await client.mouse_handler.click_window(buttons[0][0])
+                emit("info_box_closed", message=message[:200], button=buttons[0][2])
+                reported = None
+                await asyncio.sleep(1)
             elif (message, tuple(labels)) != reported:
                 reported = (message, tuple(labels))
                 emit("popup_left_alone", message=message[:200], buttons=labels, social=social)
@@ -3294,6 +3303,25 @@ def note_world(before, after):
         emit("home_world_record_cleared", home=record["home"], world=after)
 
 
+async def close_info_box(client) -> str:
+    """Close a message box whose only button is OK; returns its text ("" if there was none)."""
+    if quest_book.busy["on"]:
+        return ""
+    base = quest_book.NO_HELPER_BOX + ["AdjustmentWindow", "Layout"]
+    ok = base + ["rightButton"]
+    if not await is_visible_by_path(client, ok):
+        return ""
+    for other in ("leftButton", "centerButton"):
+        if await is_visible_by_path(client, base + [other]):
+            return ""
+    if (await quest_book.text_at(client, ok)).strip().lower() not in window_sweep.OK_LABELS:
+        return ""
+    text = await quest_book.text_at(client, quest_book.NO_HELPER_TEXT) or "a message box"
+    await click_window_by_path(client, ok)
+    await asyncio.sleep(1)
+    return text
+
+
 async def taken_out_of_home_world(client) -> bool:
     return staying_in_world() and home_world.away(home_world.load(HOME_WORLD), worlds.world_of(await client.zone_name() or ""))
 
@@ -3320,6 +3348,11 @@ async def go_back_to_home_world(client) -> bool:
         if time.time() - state.get("home_return_tried", 0) < 60 or not await is_free(client):
             return True   # just sent, or busy (a duel, a dialogue): the next look tries again
         state["home_return_tried"] = time.time()
+        # While any message box is up the game ignores the dorm button (2026-11-26 10:05Z: the
+        # Quest Finder's "no available quests" box was still up and two dorm clicks did nothing).
+        closed = await close_info_box(client)
+        if closed:
+            emit("info_box_closed", message=closed[:200], button="OK")
         into = worlds.world_of(zone or "")
         if state.get("home_return_told") != into:
             state["home_return_told"] = into

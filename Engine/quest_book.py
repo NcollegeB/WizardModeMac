@@ -109,6 +109,10 @@ NO_HELPER_TEXT = NO_HELPER_BOX + ["TextArea", "CaptionText"]
 NO_HELPER_OK = NO_HELPER_BOX + ["AdjustmentWindow", "Layout", "rightButton"]
 
 
+# True while the book is being read and clicked: its answers come in message boxes that
+# track_side_quest reads itself, so the engine's popup loop leaves boxes alone meanwhile.
+busy = {"on": False}
+
 # The Quest Finder's answer where it has nothing to give: "There are no available quests in
 # this world." (2026-11-26, in Grizzleheim, where a dialogue had taken him; the box was left up
 # and the Quest Finder was asked again every minute for 5 minutes).
@@ -158,6 +162,14 @@ async def track_side_quest(client, world=None, skip=(), skip_tracked=False, seen
     `seen_out`, a list, receives every entry read (the caller learns which quest was tracked
     before); `refused_out` receives the names of quests the Quest Helper refused; `finder_out`
     receives the Quest Finder's answer when it had no quest for this world (NO_QUESTS_HERE)."""
+    busy["on"] = True
+    try:
+        return await _track_side_quest(client, world, skip, skip_tracked, seen_out, refused_out, finder_out)
+    finally:
+        busy["on"] = False
+
+
+async def _track_side_quest(client, world, skip, skip_tracked, seen_out, refused_out, finder_out):
     # A box left from before would keep the book shut.
     await _box_answer(client, ("not allowed", NO_QUESTS_HERE), tries=1)
     if not await _toggle_book(client, True):
