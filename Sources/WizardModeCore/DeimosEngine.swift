@@ -15,6 +15,9 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     public var restartFrozenGame: Bool
     /// Not in Deimos, off by default: after a lost duel, enter the next sigil on that objective through Team Up.
     public var teamUpAfterLoss: Bool
+    /// Not in Deimos, off by default: try Team Up first at every boss or dungeon entrance that offers it,
+    /// once per objective, without waiting for a loss. The game's own Team Up button decides where it applies.
+    public var teamUpAlways: Bool
     /// Not in Deimos, off by default: side quests of the world he is in (the quest book's own
     /// world label), switching off a main quest that leads to another world.
     public var stayInWorld: Bool
@@ -42,13 +45,13 @@ public struct EngineFlags: Codable, Equatable, Sendable {
 
     public init(questing: Bool = true, combat: Bool = true, dialogue: Bool = true, sideQuests: Bool = true,
                 potions: Bool = true, healthGuard: Bool = true, restartFrozenGame: Bool = false,
-                teamUpAfterLoss: Bool = false, stayInWorld: Bool = false,
+                teamUpAfterLoss: Bool = false, teamUpAlways: Bool = true, stayInWorld: Bool = false,
                 spellTraining: Bool = false, spellTrainingDryRun: Bool = false,
                 autoEquip: Bool = false, autoEquipDryRun: Bool = false, smartCombat: Bool = true, combatMode: String = "auto",
                 travelMode: String = EngineFlags.defaultTravelMode) {
         self.questing = questing; self.combat = combat; self.dialogue = dialogue; self.sideQuests = sideQuests
         self.potions = potions; self.healthGuard = healthGuard; self.restartFrozenGame = restartFrozenGame
-        self.teamUpAfterLoss = teamUpAfterLoss
+        self.teamUpAfterLoss = teamUpAfterLoss; self.teamUpAlways = teamUpAlways
         self.stayInWorld = stayInWorld
         self.spellTraining = spellTraining; self.spellTrainingDryRun = spellTrainingDryRun
         self.autoEquip = autoEquip; self.autoEquipDryRun = autoEquipDryRun
@@ -67,6 +70,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
         healthGuard = try values.decodeIfPresent(Bool.self, forKey: .healthGuard) ?? true
         restartFrozenGame = try values.decodeIfPresent(Bool.self, forKey: .restartFrozenGame) ?? false
         teamUpAfterLoss = try values.decodeIfPresent(Bool.self, forKey: .teamUpAfterLoss) ?? false
+        teamUpAlways = try values.decodeIfPresent(Bool.self, forKey: .teamUpAlways) ?? true
         stayInWorld = try values.decodeIfPresent(Bool.self, forKey: .stayInWorld) ?? false
         spellTraining = try values.decodeIfPresent(Bool.self, forKey: .spellTraining) ?? false
         // The dry-run switches left the app (user, 2026-11-26: not needed in a final product).
@@ -96,7 +100,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
         (questing ? ["--questing"] : []) + (combat ? ["--combat"] : []) + (dialogue ? ["--dialogue"] : [])
             + (sideQuests ? [] : ["--no-side-quests"]) + (potions ? [] : ["--no-potions"])
             + (healthGuard ? [] : ["--no-health-guard"]) + (restartFrozenGame ? ["--restart-frozen-game"] : [])
-            + (teamUpAfterLoss ? ["--team-up-after-loss"] : []) + (stayInWorld ? ["--stay-in-world"] : [])
+            + (teamUpAfterLoss ? ["--team-up-after-loss"] : []) + (teamUpAlways ? [] : ["--no-team-up-always"]) + (stayInWorld ? ["--stay-in-world"] : [])
             + trainingArguments + equipArguments
             + (smartCombat ? [] : ["--no-smart-combat"]) + (combatMode == "auto" ? [] : ["--combat-mode", combatMode])
             + (travelMode == EngineFlags.defaultTravelMode ? [] : ["--travel-mode", travelMode])
@@ -130,6 +134,7 @@ public struct EngineStatus: Codable, Equatable, Sendable {
     public var healthGuard: Bool?
     public var restartFrozenGame: Bool?
     public var teamUpAfterLoss: Bool?
+    public var teamUpAlways: Bool?
     public var stayInWorld: Bool?
     /// Set while the wizard is waiting in a Team Up queue.
     public var teamUp: String?
@@ -157,7 +162,7 @@ public struct EngineStatus: Codable, Equatable, Sendable {
         EngineFlags(questing: questing ?? base.questing, combat: combat ?? base.combat, dialogue: dialogue ?? base.dialogue,
                     sideQuests: sideQuests ?? base.sideQuests, potions: potions ?? base.potions,
                     healthGuard: healthGuard ?? base.healthGuard, restartFrozenGame: restartFrozenGame ?? base.restartFrozenGame,
-                    teamUpAfterLoss: teamUpAfterLoss ?? base.teamUpAfterLoss, stayInWorld: stayInWorld ?? base.stayInWorld,
+                    teamUpAfterLoss: teamUpAfterLoss ?? base.teamUpAfterLoss, teamUpAlways: teamUpAlways ?? base.teamUpAlways, stayInWorld: stayInWorld ?? base.stayInWorld,
                     spellTraining: spellTraining ?? base.spellTraining,
                     spellTrainingDryRun: spellTrainingDryRun ?? base.spellTrainingDryRun,
                     autoEquip: autoEquip ?? base.autoEquip, autoEquipDryRun: autoEquipDryRun ?? base.autoEquipDryRun,

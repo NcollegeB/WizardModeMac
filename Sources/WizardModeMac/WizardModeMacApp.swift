@@ -43,7 +43,7 @@ struct WizardModeMain {
 }
 
 /// The same engine control as the window, for a terminal:
-/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off restartFrozenGame=on teamUpAfterLoss=on stayInWorld=on spellTraining=on spellTrainingDryRun=off autoEquip=on autoEquipDryRun=off smartCombat=off travelMode=jump|hops|walk autoLogin=on]`,
+/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off restartFrozenGame=on teamUpAfterLoss=on teamUpAlways=off stayInWorld=on spellTraining=on spellTrainingDryRun=off autoEquip=on autoEquipDryRun=off smartCombat=off travelMode=jump|hops|walk autoLogin=on]`,
 /// `--engine-set <name>=on|off ...`,
 /// `--engine-status`, `--engine-stop`.
 enum EngineCommand {
@@ -68,6 +68,7 @@ enum EngineCommand {
             case "healthGuard": flags.healthGuard = value
             case "restartFrozenGame": flags.restartFrozenGame = value
             case "teamUpAfterLoss": flags.teamUpAfterLoss = value
+            case "teamUpAlways": flags.teamUpAlways = value
             case "stayInWorld": flags.stayInWorld = value
             case "spellTraining": flags.spellTraining = value
             case "spellTrainingDryRun": flags.spellTrainingDryRun = value
@@ -85,7 +86,7 @@ enum EngineCommand {
         func mark(_ value: Bool?) -> String { value == true ? "on" : "off" }
         var lines = ["Engine: \(status.phase)" + (status.recovering == true ? ", recovering health" : "") + (status.stopReason.map { " (\($0))" } ?? "") + (status.isLive() ? "" : " [not running]")]
         lines.append("Questing \(mark(status.questing)) · Combat \(mark(status.combat)) · Dialogue \(mark(status.dialogue)) · Side quests \(mark(status.sideQuests)) · Potions \(mark(status.potions))"
-                     + (status.teamUpAfterLoss == true ? " · Team Up after a loss" : ""))
+                     + (status.teamUpAlways == true ? " · Team Up first" : status.teamUpAfterLoss == true ? " · Team Up after a loss" : ""))
         if let teamUp = status.teamUp { lines.append(teamUp) }
         if status.autoEquip == true {
             lines.append("Auto equip on" + (status.autoEquipDryRun == false ? "" : " (dry run)")
