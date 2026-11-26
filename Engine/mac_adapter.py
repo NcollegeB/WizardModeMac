@@ -394,6 +394,7 @@ import json
 
 from wizwalker.client import Client
 
+import lifecycle
 import teleport_governor
 import travel
 
@@ -851,6 +852,7 @@ _plain_send_key = Client.send_key
 
 
 async def _send_key_recorded(self, key, seconds: float = 0):
+    await lifecycle.gate.check("key")
     # No keys into a loading screen. wizsprinter's navigator pressed its go-home key every
     # 0.65 s straight through one, and that zone change never completed (2026-11-24).
     with contextlib.suppress(Exception):
@@ -874,7 +876,7 @@ async def _send_key_recorded(self, key, seconds: float = 0):
     if before_key is not None:
         with contextlib.suppress(Exception):
             await before_key(self, name)
-    _refuse_when_halted(f"key {name}")
+    await lifecycle.gate.check(f"key {name}")   # the waits above can outlast a stop or a restart
     trail("key", key=name, seconds=seconds)
     _last_keys[name] = time.time()
     return await _plain_send_key(self, key, seconds)
@@ -893,17 +895,41 @@ Client.send_key = _send_key_recorded
 _walking = {"on": False}
 
 
-# Set while the engine detaches. A trip the navigator was on kept teleporting after the
-# engine had stopped and closed (2026-11-26 07:25Z: teleports 2 and 8 s after "closed", then
-# a re-attach): Deimos's navigator catches everything, the cancellation included. Every move
-# and key press now refuses once this is on.
-halted = {"on": False}
+# Every move, key and click asks lifecycle.gate first. A trip the navigator was on kept
+# teleporting after the engine had stopped and closed (2026-11-26 07:25Z: teleports 2 and 8 s
+# after "closed", then a re-attach), and after a stall the old loops kept going next to the
+# new ones: Deimos's navigator catches everything, the cancellation included. Code from a
+# stopped session, an older set of loops or a retired task is refused (lifecycle.py).
+lifecycle.gate.recorder = lambda what, who: trail("refused", what=what, task=who)
+
+_plain_goto = Client.goto
 
 
-def _refuse_when_halted(what):
-    if halted["on"]:
-        trail("refused_after_stop", what=what)
-        raise asyncio.CancelledError()
+async def _goto_gated(self, x, y, *args, **kwargs):
+    await lifecycle.gate.check("walk")
+    return await _plain_goto(self, x, y, *args, **kwargs)
+
+
+Client.goto = _goto_gated
+
+# Keys sent straight through wizwalker's helpers (its goto, the teleport's taps of W) too.
+_plain_timed_send_key = _wizwalker_utils.timed_send_key
+_plain_send_hotkey = getattr(_wizwalker_utils, "send_hotkey", None)
+
+
+async def _timed_send_key_gated(window_handle, key, seconds):
+    await lifecycle.gate.check("key")
+    return await _plain_timed_send_key(window_handle, key, seconds)
+
+
+async def _send_hotkey_gated(window_handle, modifiers, key):
+    await lifecycle.gate.check("hotkey")
+    return await _plain_send_hotkey(window_handle, modifiers, key)
+
+
+_wizwalker_utils.timed_send_key = _timed_send_key_gated
+if _plain_send_hotkey is not None:
+    _wizwalker_utils.send_hotkey = _send_hotkey_gated
 
 
 class _Hands:
@@ -920,7 +946,7 @@ class _Hands:
     @staticmethod
     async def sleep(seconds):
         await asyncio.sleep(seconds)
-        _refuse_when_halted("teleport")   # the engine stopped while this move waited
+        await lifecycle.gate.check("teleport")   # the engine stopped while this move waited
 
     @staticmethod
     def trail(kind, **data):
@@ -1034,13 +1060,13 @@ class _Hands:
             await remember_ground_near(self.client, xyz)
 
     async def jump(self, xyz, yaw, kwargs):
-        _refuse_when_halted("teleport")
+        await lifecycle.gate.check("teleport")
         await _direct_teleport(self.client, XYZ(xyz.x, xyz.y, xyz.z), yaw, **kwargs)
 
 
-async def _governed_teleport(self, xyz, yaw=None, **kwargs):
+async def _teleport_recorded(self, xyz, yaw=None, **kwargs):
     """Client.teleport, for every caller: one move, made under the rulebook (teleport_governor)."""
-    _refuse_when_halted("teleport")
+    await lifecycle.gate.check("teleport")
     # The navigator teleports straight onto zone doors. Landing on the door's trigger
     # mid-teleport lost the client three times at the same door (Ravenwood's exit,
     # 2026-11-24): with walk_last_stretch on, he lands short of it and walks in.
@@ -1057,7 +1083,7 @@ async def _governed_teleport(self, xyz, yaw=None, **kwargs):
 async def hop_over(client, xyz):
     """A teleport the engine wants made as one (a walk leg that would cross a zone door):
     never turned into a straight walk or a walk-mode walk; the rest of the rulebook applies."""
-    _refuse_when_halted("teleport")
+    await lifecycle.gate.check("teleport")
     return await teleport_governor.go(_Hands(client), xyz, purpose="hop over")
 
 
@@ -1069,7 +1095,7 @@ def note_client_lost(when=None):
         trail("teleport_outcome", outcome="client lost", seconds=round(seconds, 1))
 
 
-Client.teleport = _governed_teleport
+Client.teleport = _teleport_recorded
 
 from wizwalker.mouse_handler import MouseHandler as _MouseHandler
 
@@ -1077,6 +1103,7 @@ _plain_click = _MouseHandler.click
 
 
 async def _click_recorded(self, x, y, *args, **kwargs):
+    await lifecycle.gate.check("click")
     trail("click", x=x, y=y)
     return await _plain_click(self, x, y, *args, **kwargs)
 

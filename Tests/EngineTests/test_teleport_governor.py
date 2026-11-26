@@ -174,6 +174,8 @@ class OneRulebook(unittest.TestCase):
         "mac_adapter.py: TELEPORT_TAP_SECONDS",   # how the walk-key tap applies a teleport, not when or how far
         "mac_adapter.py: TELEPORT_TAP_ATTEMPTS",
         "mac_adapter.py: after_teleport_pause",   # a switch, off by default; the engine sets it from search_pause
+        "lifecycle.py: REFUSAL_PAUSE",            # how long code the lifecycle gate refuses is held, not a teleport limit
+        "lifecycle.py: REFUSAL_PAUSE_MAX",
     }
 
     def assignments(self):
@@ -210,7 +212,7 @@ class OneRulebook(unittest.TestCase):
     def test_one_teleport_wrapper_on_the_client_class(self):
         with open(os.path.join(ENGINE, "mac_adapter.py"), encoding="utf-8") as f:
             source = f.read()
-        self.assertEqual(re.findall(r"^Client\.teleport = (\w+)", source, re.M), ["_governed_teleport"])
+        self.assertEqual(re.findall(r"^Client\.teleport = (\w+)", source, re.M), ["_teleport_recorded"])
 
 
 class TheLedger(unittest.TestCase):
