@@ -40,17 +40,3 @@ and never in a duel.
 | `probe_gear.py` | Looks at the gear in memory and the backpack window. | Opens and closes the backpack | `Docs/Auto-Equip.md` |
 | `console.py` | Keeps the hooks on and runs snippets dropped into a folder (`Tools/DeimosRuntime/eng` sends them). | Whatever the snippet does | |
 | `toggle_sound.py` | Presses the game's own sound toggle (Ctrl+V) without attaching. | The game's sound setting | |
-
-## Left from bring-up
-
-These answered a question that is settled now, and nothing refers to them. They are kept
-until the maintainer decides to delete them:
-
-| File | Why it is no longer needed |
-| --- | --- |
-| `probe_hook.py` | The first hook write test. The engine and `probe_state.py` install the same hooks every run. |
-| `probe_write.py` | Rewrites bytes in the game's code to read the raw error. Writes now go page by page or from inside the game (`mac_adapter.py`, sections 1 and 2). |
-| `probe_click.py` | A click test on a HUD button. The engine clicks the same way all day. |
-| `probe_reads.py` | A one-off experiment from 2026-11-23: does a storm of reads alone kill the client? The travel trials since found every loss came several seconds after a long move (`Docs/Deimos-Engine.md`, item 21). |
-| `combat_trial.py` | The first combat milestone, before Auto Combat ran in the engine. |
-| `resume_client.py` | Resumes a client left suspended. Nothing has suspended the client since 2026-11-22. |
