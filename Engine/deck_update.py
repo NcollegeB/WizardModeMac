@@ -16,6 +16,9 @@ spell, asks deck_chooser for the deck, and logs it. With dry run on (the default
 stops there. Otherwise it changes only the cards whose count is wrong, reads the deck
 back, and logs the result. Treasure cards and item cards are never touched.
 
+Auto equip uses the same machinery for one more job: after it puts a different deck on, the
+cards of the old deck may have to be copied into the new one (`copy_into_worn_deck`).
+
 Settings come from `deck.json` in the engine's run folder, written by the app:
     {"auto": false, "dryRun": true, "keep": ["Card name"], "school": "", "deckSize": 0, "updateNow": 0}
 `deck-status.json` is what the app shows; `deck-state.json` remembers what the deck was
@@ -263,6 +266,8 @@ async def _watch(game):
 
 
 async def _safe_now(game) -> bool:
+    if _engine["state"].get("side_task"):
+        return False  # auto equip or spell training has a window open
     # Idle in the world for a while, not merely "free": on 2026-11-25 the page was opened in a
     # gap between two lines of Bartleby's cinematic, and the client was lost right after.
     if not await game.idle_in_world():
@@ -360,12 +365,14 @@ async def _rebuild_with_page(game, reason):
     _status("watching" if settings["auto"] else "off", ("Dry run. " if dry else "") + result["summary"], **result)
 
 
-async def _apply(game, plan, cards, school):
-    """Change only what differs. Returns what was done and whether the deck now matches."""
+async def _apply(game, plan, cards, school, order=None, fill=True):
+    """Change only what differs. Returns what was done and whether the deck now matches.
+    `order` is the order cards are added in (the chooser's by default); with `fill` off the
+    deck is not topped up past the plan when its size is unknown."""
     before = {card.name: card.current_copies for card in cards}
     have = dict(before)
     addable = {card.name: card.addable for card in cards}
-    order = chooser.pick_order(cards, school, settings["keep"])
+    order = list(order) if order is not None else chooser.pick_order(cards, school, settings["keep"])
     wanted = {name: count for name, count in plan.target.items() if name not in plan.kept}
 
     async def guard():
@@ -418,7 +425,7 @@ async def _apply(game, plan, cards, school):
         if missing > 0 and await add(name, missing) < missing:
             short.append(name)
     filled = []
-    if not settings["deckSize"] and not short:
+    if fill and not settings["deckSize"] and not short:
         # How many cards the deck holds is not known until it is full: keep adding the next
         # most wanted card until one does not arrive.
         blocked = set()
@@ -446,6 +453,54 @@ async def _apply(game, plan, cards, school):
         summary += ". Not as planned: " + ", ".join(f"{w['card']} has {w['have']}, wanted {w['want']}" for w in wrong)
     return {"before": {n: c for n, c in before.items() if c > 0}, "deck": {n: c for n, c in have.items() if c > 0},
             "filled": filled, "matches": not wrong, "mismatches": wrong, "summary": summary}
+
+
+# --- copying a deck for auto equip ------------------------------------------------------------
+
+
+async def copy_into_worn_deck(client, wanted, reason="deck changed", game=None) -> dict:
+    """Make the deck now worn hold `wanted` ({card name: copies}) and nothing else, as far as
+    the deck allows: auto equip calls this after it put on a deck the old deck's cards did not
+    arrive in. Opens the deck page, changes only what differs (the same `_apply` a rebuild uses,
+    without topping the deck up), reads the deck back and closes the page. Treasure cards and
+    item cards are left alone. Raises Interrupted (a duel, a dialogue, a closed page) or
+    DeckError; never acts while a rebuild runs."""
+    game = game or Game(client)
+    if _run["busy"]:
+        raise Interrupted("a deck update is running")
+    emit = _engine["emit"]
+    _run["busy"] = True
+    try:
+        try:
+            await game.open_page()
+            cards = await game.read_cards()
+            for _ in range(3):  # the list can be empty for a moment right after the page opens
+                if cards:
+                    break
+                await asyncio.sleep(CLICK_SETTLE_SECONDS)
+                cards = await game.read_cards()
+            if not cards:
+                raise DeckError("the deck page listed no spells")
+            school = settings["school"] or await game.school() or chooser.guess_school(cards)
+            by_name = {card.name: card for card in cards}
+            target = {}
+            for name, count in wanted.items():
+                card = by_name.get(name)
+                if card is not None and count > 0:
+                    target[name] = min(int(count), card.max_copies) if card.max_copies else int(count)
+            changes = [{"card": card.name, "have": card.current_copies, "want": target.get(card.name, 0)}
+                       for card in sorted(cards, key=lambda c: c.name) if card.current_copies != target.get(card.name, 0)]
+            plan = chooser.Plan(school=school, capacity=sum(target.values()), target=target, changes=changes, next_picks=[])
+            outcome = await _apply(game, plan, cards, school, order=list(target), fill=False)
+            outcome.update(reason=reason, wanted=dict(wanted), target=target,
+                           notListed=sorted(name for name in wanted if name not in by_name))
+            emit("deck_copied", **outcome)
+            return outcome
+        finally:
+            if not await game.close_page():
+                emit("deck_page_stuck")
+    finally:
+        _run["busy"] = False
 
 
 # --- the game, behind one small class so tests can stand in for it -------------------------

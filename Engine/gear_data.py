@@ -24,6 +24,15 @@ rests on an item in the backpack (22 items, Docs/Auto-Equip.md):
 - Percentages (damage, resist, accuracy, power pip chance, piercing, healing, stun resist)
   are stored 100 higher still: a stored 104 is "+5%" accuracy.
 - "StartingPips" holds pips and power pips; "ProvideSpell" an item card and its copies.
+
+A deck item carries a "BasicDeckBehavior" with its card limits. The property names were
+found by matching the file's name hashes against the names the game client registers
+(hash = string_id(type) + djb2(name), checked against m_objectName, m_templateID and
+others): m_maxSpells (cards in the deck), m_schoolMaxInstances and m_genericMaxInstances
+(copies of a spell of the wizard's school, and of any other spell), m_maxTreasureCards,
+m_schoolMaxRank and m_genericMaxRank (-1: no limit on a spell's pips), m_primarySchoolName,
+m_defaultDeck and m_maxArchmasteryPoints. The Starter Deck reads 14 cards, 3 and 3 copies,
+5 treasure cards.
 """
 import dataclasses
 import json
@@ -66,13 +75,28 @@ P_REQ_CHILDREN = 0x5055D21C
 P_REQ_NUMBER = 0x1F1BCB67
 P_REQ_COMPARE = 0x84CE7551
 P_REQ_SCHOOL = 0x5F307BA4
+P_BEHAVIORS = 0x47651BD2
+P_BEHAVIOR_NAME = 0xBA9B842C
+DECK_BEHAVIOR = "BasicDeckBehavior"
+P_DECK_MAX_SPELLS = 0x30CA8B33        # m_maxSpells
+P_DECK_SCHOOL_COPIES = 0x6C64B710     # m_schoolMaxInstances
+P_DECK_OTHER_COPIES = 0x66CE39E5      # m_genericMaxInstances
+P_DECK_TREASURE_CARDS = 0x16D8B2D8    # m_maxTreasureCards
+P_DECK_SCHOOL_RANK = 0x5F603334       # m_schoolMaxRank
+P_DECK_OTHER_RANK = 0x58D25CE9        # m_genericMaxRank
+P_DECK_SCHOOL = 0xBF699FA8            # m_primarySchoolName
+P_DECK_DEFAULT = 0x8D963CF7           # m_defaultDeck
+P_SPELL_TEMPLATE_NAME = 0x665CD49C    # m_name of a spell template: the name the deck page lists
+P_SPELL_SCHOOL = 0x79563758           # m_sMagicSchoolName
 M_FILE_NAME = b"\xbc\x90\xce\xb9"
 M_TEMPLATE_ID = b"\x3a\x8f\x35\x89"
 
-# The slots this feature fills. A deck is left alone on purpose: each deck item holds its own
-# cards, so swapping it would throw away the deck in use. Pets and mounts are not gear.
+# The gear slots this feature fills. Decks are filled too, but compared by their card room
+# (gear_chooser) and swapped with care for the cards in them (auto_equip). Pets and mounts
+# are not gear.
 SLOTS = ("Hat", "Robe", "Shoes", "Weapon", "Athame", "Amulet", "Ring")
-OTHER_SLOTS = ("Deck", "Pet", "Mount", "Jewel", "Elixir", "Housing")
+DECK = "Deck"
+OTHER_SLOTS = (DECK, "Pet", "Mount", "Jewel", "Elixir", "Housing")
 SCHOOLS = ("Fire", "Ice", "Storm", "Myth", "Life", "Death", "Balance")
 STAT_SCHOOLS = SCHOOLS + ("Shadow", "All")
 # Stored as 99 + the percent shown; everything else as one less than the number shown.
@@ -264,6 +288,7 @@ class Item:
     other_effects: list = dataclasses.field(default_factory=list)
     flags: list = dataclasses.field(default_factory=list)
     file: str = ""
+    deck: dict = None            # a deck's card limits (see parse_deck), None for anything else
 
     def to_json(self) -> dict:
         return dataclasses.asdict(self)
@@ -317,6 +342,16 @@ def parse_requirements(node):
     return out
 
 
+def parse_deck(behavior) -> dict:
+    """A deck's card limits: {"maxSpells", "schoolCopies", "otherCopies", "treasureCards",
+    "schoolMaxRank", "otherMaxRank", "school", "defaultDeck"}."""
+    fields = props(behavior)
+    return {"maxSpells": as_int(fields.get(P_DECK_MAX_SPELLS)), "schoolCopies": as_int(fields.get(P_DECK_SCHOOL_COPIES)),
+            "otherCopies": as_int(fields.get(P_DECK_OTHER_COPIES)), "treasureCards": as_int(fields.get(P_DECK_TREASURE_CARDS)),
+            "schoolMaxRank": as_int(fields.get(P_DECK_SCHOOL_RANK), -1), "otherMaxRank": as_int(fields.get(P_DECK_OTHER_RANK), -1),
+            "school": as_text(fields.get(P_DECK_SCHOOL)), "defaultDeck": as_text(fields.get(P_DECK_DEFAULT))}
+
+
 def parse_item(obj, shown_name=None, file="") -> Item:
     fields = props(obj)
     adjectives = [word for word in as_text_list(fields.get(P_ADJECTIVES)) if not word.endswith(".AdjRef")]
@@ -326,6 +361,10 @@ def parse_item(obj, shown_name=None, file="") -> Item:
                 requirements=parse_requirements(fields.get(P_REQUIREMENTS)),
                 flags=[word for word in adjectives if word != slot], file=file)
     item.name = shown_name or item.object_name
+    behaviors = fields.get(P_BEHAVIORS)
+    for behavior in behaviors if isinstance(behaviors, list) else ([behaviors] if isinstance(behaviors, dict) else []):
+        if isinstance(behavior, dict) and as_text(props(behavior).get(P_BEHAVIOR_NAME)) == DECK_BEHAVIOR:
+            item.deck = parse_deck(behavior)
     effects = fields.get(P_EFFECTS)
     effects = effects if isinstance(effects, list) else ([effects] if isinstance(effects, dict) else [])
     for effect in effects:
@@ -359,7 +398,7 @@ class GearLibrary:
     `cache_file` keeps what was read between runs. It is tied to Root.wad's size and time,
     so a game update throws it away."""
 
-    VERSION = 2
+    VERSION = 3
 
     def __init__(self, game_data=None, cache_file=None):
         self.game_data = find_game_data(game_data)
@@ -368,6 +407,7 @@ class GearLibrary:
         self._manifest = None
         self._lang = {}
         self._items = {}      # template id -> Item or None (None: not an item file, or not found)
+        self._spells = {}     # spell template id -> {"name", "school"} or None
         self._stamp = None
         self._dirty = False
         self._load_cache()
@@ -391,14 +431,17 @@ class GearLibrary:
                 return
             for key, entry in body.get("items", {}).items():
                 self._items[int(key)] = Item.from_json(entry) if entry else None
+            for key, entry in body.get("spells", {}).items():
+                self._spells[int(key)] = entry if isinstance(entry, dict) else None
         except (OSError, ValueError, TypeError):
-            self._items = {}
+            self._items, self._spells = {}, {}
 
     def save_cache(self):
         if not self.cache_file or not self._dirty:
             return
         body = {"version": self.VERSION, "root": self._root_stamp(),
-                "items": {str(key): (item.to_json() if item else None) for key, item in sorted(self._items.items())}}
+                "items": {str(key): (item.to_json() if item else None) for key, item in sorted(self._items.items())},
+                "spells": {str(key): entry for key, entry in sorted(self._spells.items())}}
         try:
             with open(self.cache_file + ".tmp", "w", encoding="utf-8") as f:
                 json.dump(body, f)
@@ -474,6 +517,30 @@ class GearLibrary:
         self._items[template_id] = item
         self._dirty = True
         return item
+
+    def spell(self, template_id):
+        """{"name", "school"} for a spell template id (what a deck holds), or None.
+
+        The name is the spell template's own name, which is what the deck page lists and adds
+        by: 82556199 is "Ghoul", 1731857280 "Dark Sprite" (checked against Wizard's deck read
+        from memory and from the deck page, 2026-11-24)."""
+        template_id = int(template_id) & 0xFFFFFFFF
+        if template_id in self._spells:
+            return self._spells[template_id]
+        found = None
+        if self.game_data:
+            try:
+                name = self.file_for(template_id)
+                if name and name.startswith("Spells/"):
+                    fields = props(load_object(self._root().read(name)))
+                    spell_name = as_text(fields.get(P_SPELL_TEMPLATE_NAME))
+                    if spell_name:
+                        found = {"name": spell_name, "school": as_text(fields.get(P_SPELL_SCHOOL))}
+            except Exception:
+                found = None
+        self._spells[template_id] = found
+        self._dirty = True
+        return found
 
     def close(self):
         self.save_cache()

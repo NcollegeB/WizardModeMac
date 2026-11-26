@@ -529,6 +529,59 @@ class Failures(DeckUpdateCase):
         self.assertFalse(await deck_update.step(World()))
         deck_update.request_rebuild("harmless before the engine has configured it")
 
+    async def test_a_rebuild_waits_while_another_side_task_has_a_window_open(self):
+        self.start(auto=True, dryRun=False)
+        world = World(in_deck={"Dark Sprite": 4})
+        self.state["side_task"] = "auto equip"
+        self.assertEqual(await self.settle(world), [False] * 4)
+        self.assertEqual(world.opens, 0)
+        self.state["side_task"] = None
+        self.assertTrue(await deck_update.step(world))
+
+
+class CopyForAutoEquip(DeckUpdateCase):
+    """copy_into_worn_deck: after auto equip puts another deck on, his old deck's cards go into it."""
+
+    async def test_the_worn_deck_ends_up_holding_exactly_the_given_cards(self):
+        self.start()  # deck updates off: the copy does not depend on them
+        world = World(in_deck={"Fire Cat": 2, "Banshee": 1}, capacity=20)
+        outcome = await deck_update.copy_into_worn_deck(world, {"Ghoul": 3, "Banshee": 3, "Pixie": 2, "Death Trap": 2})
+        self.assertEqual(world.deck(), {"Ghoul": 3, "Banshee": 3, "Pixie": 2, "Death Trap": 2})
+        self.assertTrue(outcome["matches"])
+        self.assertEqual(outcome["filled"], [], "nothing past the given cards, though the deck has room")
+        self.assertFalse(world.page, "the page is closed again")
+        self.assertFalse(deck_update._run["busy"])
+        self.assertEqual(self.last("deck_copied")["target"], {"Ghoul": 3, "Banshee": 3, "Pixie": 2, "Death Trap": 2})
+
+    async def test_a_card_is_copied_only_as_often_as_the_deck_allows(self):
+        self.start()
+        world = World(capacity=20, copies=2)
+        outcome = await deck_update.copy_into_worn_deck(world, {"Ghoul": 3, "Pixie": 2})
+        self.assertEqual(world.deck(), {"Ghoul": 2, "Pixie": 2})
+        self.assertTrue(outcome["matches"])
+
+    async def test_cards_the_page_does_not_list_are_reported(self):
+        self.start()
+        world = World(capacity=20)
+        outcome = await deck_update.copy_into_worn_deck(world, {"Ghoul": 1, "Vampire": 2})
+        self.assertEqual(outcome["notListed"], ["Vampire"])
+        self.assertEqual(world.deck(), {"Ghoul": 1})
+
+    async def test_never_while_a_rebuild_runs(self):
+        self.start()
+        deck_update._run["busy"] = True
+        with self.assertRaises(deck_update.Interrupted):
+            await deck_update.copy_into_worn_deck(World(), {"Ghoul": 1})
+
+    async def test_a_duel_in_the_middle_is_an_interruption_and_the_page_closes(self):
+        self.start()
+        world = World(capacity=20)
+        world.duel_after_clicks = 2
+        with self.assertRaises(deck_update.Interrupted):
+            await deck_update.copy_into_worn_deck(world, {"Ghoul": 3, "Banshee": 3})
+        self.assertFalse(world.page)
+        self.assertFalse(deck_update._run["busy"])
+
 
 if __name__ == "__main__":
     unittest.main()

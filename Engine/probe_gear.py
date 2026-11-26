@@ -20,8 +20,14 @@ import auto_equip
 import gear_chooser
 import gear_data
 
+_spells = gear_data.GearLibrary()
+
+
+def library_spell(template):
+    return _spells.spell(template)
+
 GAME_LOG = r"C:\ProgramData\KingsIsle Entertainment\Wizard101\Bin\WizardClient.log"
-TABS = ("Hat", "Robe", "Shoes", "Weapon", "Athame", "Amulet", "Ring")
+TABS = ("Deck", "Hat", "Robe", "Shoes", "Weapon", "Athame", "Amulet", "Ring")
 
 
 OUT = None
@@ -175,6 +181,9 @@ async def main():
             say(" ", json.dumps(entry, sort_keys=True, default=str))
         raw = await game.raw_items()
         say("  usable entries:", None if raw is None else len(raw))
+        cards = await game.deck_cards()
+        say("--- the deck he wears, from memory:", None if cards is None else
+            {f"{(library_spell(template) or {}).get('name') or template}": count for template, count in cards.items()})
         raw = raw or []
         with contextlib.suppress(Exception):
             equipment = await c.client_object.try_get_equipment_behavior()

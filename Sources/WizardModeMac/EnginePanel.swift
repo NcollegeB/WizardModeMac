@@ -311,7 +311,7 @@ struct EnginePanel: View {
                     }
                     Card(title: "Gear", systemImage: nil) {
                         Toggle(isOn: $session.flags.autoEquip) {
-                            OptionLabel(title: "Wear the best gear", detail: "Damage first, from what is in the backpack",
+                            OptionLabel(title: "Wear the best gear", detail: "Damage first; decks by card room, keeping his cards",
                                         systemImage: "shield.lefthalf.filled", school: .balance)
                         }
                         Toggle(isOn: $session.flags.autoEquipDryRun) {

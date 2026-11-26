@@ -7,7 +7,7 @@ It is off by default and starts as a dry run that only reports what it would put
 ## What it will and will not do
 
 - It only ever presses two things in the backpack: an item's row and the Equip button. It never buys, sells, trashes, feeds or sockets anything.
-- It fills seven slots: hat, robe, boots, wand, athame, amulet, ring. Decks are left alone on purpose (each deck item holds its own cards, so swapping it would throw away the deck in use), and so are pets and mounts.
+- It fills seven gear slots (hat, robe, boots, wand, athame, amulet, ring) and the deck. Decks are compared and swapped their own way, so that his cards are never lost; see [Decks](#decks). Pets and mounts are left alone.
 - An item is chosen only when the game's own requirements for it (level, school) are understood and met. A requirement of a kind the code does not know makes the item ineligible.
 - The item being worn stays unless another one gives more damage, or the same damage and at least one point and two percent more of everything else.
 - Nothing is pressed during a duel, a dialogue or a loading screen, with a monster within 1500 units, or while you have the backpack open yourself.
@@ -68,6 +68,32 @@ The user's own test case: of Wizard's hats, Helm of Nightmares (+3 Death damage,
 
 Every comparison is written to the event log as a `gear_plan` event: each candidate per slot, its number, whether the wizard may wear it and why not.
 
+## Decks
+
+Asked for on 2026-11-25 ("with dmg first for deck weight"). A deck is compared with the one he wears in this order, and the first difference decides:
+
+1. damage, as for all gear (few decks give any);
+2. card room: how many cards the deck holds, then how many copies of a spell of his own school, then how many copies of any other spell;
+3. treasure card slots;
+4. everything else, as one number, with the same margin as other gear.
+
+A deck he may not use (level, school) is never chosen, nor one that limits how many pips a spell may cost (13 decks in the game do, none in Wizard City). A deck whose own school is another school's is read as allowing his spells only the copies it allows other spells. With no deck worn, any deck he may use goes on.
+
+The card limits come from the game's files: a deck item carries a `BasicDeckBehavior` whose properties are `m_maxSpells`, `m_schoolMaxInstances`, `m_genericMaxInstances`, `m_maxTreasureCards`, `m_schoolMaxRank`, `m_genericMaxRank`, `m_primarySchoolName`, `m_defaultDeck` and `m_maxArchmasteryPoints`. The files store only hashes of the names; the names were found by matching those hashes (`string_id(type) + djb2(name)`, the same function that gives `m_objectName` its known hash) against the property names in the game client. Wizard's Starter Deck holds 14 cards, 3 copies of any spell, 5 treasure cards; the Novice Death Deck (level 10, Death only, sold in the Shopping District) holds 20, 3 and 8.
+
+### Keeping his cards
+
+Every deck item keeps its own cards, so the old deck never loses anything. What matters is that the new deck is not empty when he goes into his next duel:
+
+1. Before the swap, the cards in the deck he wears are read from memory (the deck's `SpellData` list: template id and copies).
+2. When the new deck is empty, the game itself asks "Would you like to copy the spells from your old deck to your empty deck?" (title "Equipping Empty Deck", `GUI2.lang` 416 and 417). That is answered Yes. Any other box after Equip is answered No and logged.
+3. Afterwards the new deck's cards are read from memory. Every card of the old deck must be in it, as many copies as the new deck allows (a Life spell in a Death wizard's deck counts as another school's spell; a deck that cannot hold them all must be full of them).
+4. If they are not there (the new deck was not empty, or the question did not come), the backpack is closed and the deck update copies them through the deck page (`deck_update.copy_into_worn_deck`: the same add, remove and read-back steps it uses for its own rebuilds, without topping the deck up). The template ids are turned into the names the deck page uses through the game's files (82556199 is Ghoul).
+5. If that fails three times, or is not possible, the old deck goes back on, its cards are checked, and the new deck is not offered again. A copy cut short by a duel goes on at the next look, also after an engine restart (`run/auto-equip-deck.json`).
+6. Finally the deck update is asked to look again; when it is switched on, it fills the extra room with the best cards for the bigger deck.
+
+Events: `gear_box` (the question and the answer), `gear_deck_copied` (by "the game" or "the deck page", with the cards), `gear_deck_restored`; the deck update adds `deck_copied`.
+
 ## How it equips
 
 With Questing on, the check runs between quest steps (`engine.guarded_auto_quest_solo`), so a backpack visit and a teleport never overlap; with Questing off it runs from a loop of its own. A visit presses B, clicks the slot's tab (`Tab_Hat` … `Tab_Ring`), finds the row that carries the item's name, selects it, presses `Equip_Item` (never when the game shows it greyed out), and closes the backpack with B. Window names are from the game's `GUI/InventorySpellbookPage.gui`; the rows are the eight windows the game's own equipment tutorial (`Scripts/Tutorials/Equipment/TutorialEquipment.lua`) calls `Item_1` … `Item_8`.
@@ -109,5 +135,6 @@ Every swap was confirmed in memory and judged "better" from the totals, with the
 ## Not done
 
 - Buying gear. The feature only uses what the wizard already owns.
-- Deck items (a bigger deck at level 10 would be worth having; that belongs with the deck update feature).
+- Treasure cards in the old deck's side deck stay with the old deck; only the main deck's spells are copied.
+- Deck swaps are tested offline only so far: Wizard owns one deck. A live test needs a second one in the backpack, for example the Novice Death Deck from the Shopping District.
 - Set bonuses and socketed jewels are not counted.
