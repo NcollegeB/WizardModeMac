@@ -272,6 +272,12 @@ public enum ActivityText {
         case "zone_search_skipped":
             return ActivityLine(.quest, "Zone search skipped", text("objective").flatMap(cleanObjective) ?? "",
                                 fold: "zone_search_skipped")
+        case "membership_wall":
+            // The user (2026-11-26): a clear line when he hits the paywall, since they will
+            // then get a membership or switch to side quests.
+            let place = text("place").flatMap(cleanObjective) ?? text("zone").flatMap(prettyZone) ?? "this area"
+            return ActivityLine(.problem, "Membership paywall reached at \(place). Questing stopped.",
+                                "Nothing was bought. Get a membership or switch to side quests.")
         case "collectible_found":
             return ActivityLine(.quest, "Found \(text("wanted") ?? "the quest item")",
                                 (event["at"] as? String).map { "at \(point($0))" } ?? "")

@@ -2355,8 +2355,10 @@ async def stop_at_membership_wall(client, source, text="", button=None, **detail
     flags["questing"] = client.questing_status = False
     emit("membership_wall", source=source, zone=zone, objective=objective[:120], place=place,
          text=worlds.plain(text)[:300], closed_with=button, **details)
-    notify(f"Your wizard reached a membership wall: “{place}” needs a membership or crowns. "
-           "Questing stopped there and nothing was bought.")
+    # The user's wording (2026-11-26): "like you have hit a wall ... membership paywall", since
+    # they will then either get a membership or start on side quests.
+    notify(f"Membership paywall reached at “{place}”. Questing stopped and nothing was bought. "
+           "Get a membership or switch to side quests.")
     with contextlib.suppress(Exception):
         # Not left beside the gate among mobs with no engine attached: they pull a wizard
         # who stands still into duels.
