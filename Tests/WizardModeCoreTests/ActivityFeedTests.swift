@@ -211,4 +211,16 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(feed.entries.last?.title, "Click at (399, 1)")
         XCTAssertTrue(feed.entries.allSatisfy { $0.title.hasPrefix("Click at (") && $0.title.hasSuffix(", 1)") })
     }
+
+    func testStuckDiagnosisAndWorldTripLines() {
+        var memory = ActivityText.Memory()
+        let stuck = ActivityText.describeEvent(["kind": "stuck_diagnosed", "cause": "wrong_world", "action": "go_home",
+                                                "words": "he was in Grizzleheim Lite, taken out of Wizard City; taking him back",
+                                                "objective": "Talk To Professor Winthrop in Altar of Kings"], memory: &memory)
+        XCTAssertEqual(stuck?.title, "Stuck: he was in Grizzleheim Lite, taken out of Wizard City; taking him back")
+        let trip = ActivityText.describeEvent(["kind": "world_trip", "world": "Krokotopia"], memory: &memory)
+        XCTAssertEqual(trip?.title, "Heading to Krokotopia for its side quests")
+        let failed = ActivityText.describeEvent(["kind": "world_trip_failed", "world": "DragonSpire", "name": "Dragonspyre", "why": "the Spiral door's map did not open"], memory: &memory)
+        XCTAssertEqual(failed?.title, "Could not reach Dragonspyre")
+    }
 }
