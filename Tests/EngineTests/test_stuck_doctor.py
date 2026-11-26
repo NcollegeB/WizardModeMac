@@ -36,6 +36,16 @@ class Diagnose(unittest.TestCase):
                                         box_buttons=["Yes", "No"]))
         self.assertEqual(d["action"], "decline_box")
 
+    def test_a_quest_offer_gets_accept(self):
+        # The user, 2026-11-26: "accept every quest it can".
+        d = stuck_doctor.diagnose(facts(box_text="Would you like to take the quest Colossal Trouble?",
+                                        box_buttons=["Accept", "Decline"]))
+        self.assertEqual(d["action"], "accept_quest")
+
+    def test_a_box_that_sells_gets_no_yes(self):
+        d = stuck_doctor.diagnose(facts(box_text="Sell this item?", box_buttons=["Yes", "No"]))
+        self.assertEqual(d["action"], "decline_box")
+
     def test_a_box_with_no_safe_answer_is_reported(self):
         d = stuck_doctor.diagnose(facts(box_text="Choose one", box_buttons=["Fire", "Ice"]))
         self.assertEqual(d["action"], "report_box")
@@ -95,7 +105,7 @@ class Diagnose(unittest.TestCase):
         self.assertNotEqual(d["action"], "go_home")
 
     def test_every_action_has_words(self):
-        for action in ("close_box", "decline_box", "report_box", "close_windows", "go_home", "switch_side_quest",
+        for action in ("close_box", "accept_quest", "decline_box", "report_box", "close_windows", "go_home", "switch_side_quest",
                        "find_quest", "restart_loops", "reset_position"):
             self.assertIn(action, stuck_doctor.ACTIONS)
 

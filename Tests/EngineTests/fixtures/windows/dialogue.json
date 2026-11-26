@@ -1,0 +1,22 @@
+{
+ "name": "dialogue",
+ "seen": "the dialogue loop answers it",
+ "source": "Deimos advance_dialog_path",
+ "tree": {
+  "name": "wndDialogMain",
+  "children": [
+   {
+    "name": "txtMessage",
+    "text": "Welcome, young Wizard."
+   },
+   {
+    "name": "btnRight"
+   }
+  ]
+ },
+ "expect": {
+  "kind": "dialogue",
+  "action": "leave",
+  "rule": "dialogue"
+ }
+}

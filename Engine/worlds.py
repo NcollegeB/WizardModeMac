@@ -181,8 +181,6 @@ def travel_zones(zone_map_lines, world) -> set:
 WALL_WINDOWS = ("PayToPlay", "AccessPassOffer", "buyAccessPassWindow", "subscribeBG")
 # Buttons only an offer for an area has: Pay by Zone with crowns, or rent the area.
 AREA_BUTTONS = ("btnAccessPass", "btnRentAccessPass")
-# The only buttons ever pressed on such a window, in this order.
-DECLINE_BUTTONS = ("btnNoThanks", "btnCancel")
 # Big window trees that never hold one: not walked, to keep the look every few seconds cheap.
 NOT_WALKED = ("windowHUD",)
 # The game's own words for an area it wants paid for (GUI.lang AccessPassZones, PayToPlay,
@@ -191,10 +189,8 @@ NOT_WALKED = ("windowHUD",)
 WALL_PHRASES = ("pay by zone", "upgrade to a membership", "access pass holders", "only available to subscribers",
                 "zone is for subscribers only", "premium zone", "unlocks these premium areas",
                 "accesspasszones", "gui_premiumarea", "subscriberonlyzone")
-# Labels of message box buttons that may close a wall, and words that keep a button from ever
-# being pressed.
-DECLINE_LABELS = ("no thanks", "not now", "cancel", "close", "no", "exit", "ok")
-NEVER_LABELS = ("buy", "purchase", "pay", "unlock", "upgrade", "subscribe", "member", "crowns", "yes", "accept", "rent")
+# Which button declines a wall, and which may never be pressed, is window_policy.py's
+# (NEVER_PRESS): only a No Thanks, Cancel or Close kind of button, or a lone OK.
 
 _TAG = re.compile(r"<[^>]*>")
 
@@ -220,15 +216,9 @@ def decline_label(labels) -> int | None:
     """Index of the button to press on a message box that is a wall, or None: a No Thanks or
     Cancel kind of button, never one that buys, subscribes or agrees to anything. An OK is
     pressed only when it is the only button."""
-    cleaned = [plain(label).lower().strip() for label in labels]
-    safe = [i for i, label in enumerate(cleaned) if not any(word in label.split() for word in NEVER_LABELS)]
-    for wanted in DECLINE_LABELS:
-        if wanted == "ok" and len(labels) != 1:
-            continue
-        for i in safe:
-            if cleaned[i] == wanted:
-                return i
-    return None
+    import window_policy   # it reads this module's wall words, so it is imported when needed
+
+    return window_policy.pick_button([("", plain(label)) for label in labels])
 
 
 async def _name(window) -> str:
@@ -274,7 +264,9 @@ async def find_wall(root, max_depth=4, max_windows=800):
 
 
 async def _describe_wall(panel, panel_name, limit=300):
-    texts, buttons, names, decline, looked = [], [], set(), {}, 0
+    import window_policy
+
+    texts, buttons, names, handles, looked = [], [], set(), [], 0
     stack = [panel]
     while stack and looked < limit:
         window = stack.pop()
@@ -287,19 +279,19 @@ async def _describe_wall(panel, panel_name, limit=300):
             text = ""
             with contextlib.suppress(Exception):
                 text = plain(await child.maybe_text())
-            if name.lower().startswith("btn") or name.lower().endswith(("button", "btn")):
-                buttons.append(name)
-                if name in DECLINE_BUTTONS and name not in decline:
-                    decline[name] = child
+            if window_policy.is_button(name):
+                buttons.append((name, text))
+                handles.append(child)
             elif text:
                 texts.append(text)
             stack.append(child)
-    if panel_name == "buyAccessPassWindow" and "AccessPassWindow" not in names and "btnBuy" not in buttons:
+    window = window_policy.Window(name=panel_name, texts=tuple(texts), buttons=tuple(buttons), names=frozenset(names))
+    kind = window_policy.classify(window)
+    if kind == window_policy.CONFIRM:
         # The game's confirm boxes (ConfirmWith3DView.gui, ConfirmWithWordWindow.gui) reuse this
         # name for a Confirm or Delete question. Not a wall, and not the engine's to answer.
         return None
-    choice = next((name for name in DECLINE_BUTTONS if name in decline), None)
-    area = (panel_name == "buyAccessPassWindow" or any(name in AREA_BUTTONS for name in buttons)
-            or any(is_wall_text(text) for text in texts))
-    return {"panel": panel_name, "decline": decline.get(choice), "decline_name": choice, "texts": texts[:12],
-            "buttons": buttons[:20], "area": area}
+    choice = window_policy.pick_button(buttons)
+    return {"panel": panel_name, "decline": handles[choice] if choice is not None else None,
+            "decline_name": buttons[choice][0] if choice is not None else None, "texts": texts[:12],
+            "buttons": [name for name, _ in buttons][:20], "area": kind == window_policy.WALL}
