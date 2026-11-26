@@ -232,6 +232,7 @@ def read_control(client):
 # Deimos calls a potion "needed" below 55%. A low-level wizard that walked into the
 # Rattlebones fight at 66% beat the boss and then lost to his minion, so the guard
 # starts earlier and fills nearly all the way.
+DOOR_CLEARANCE = 260.0   # a door volume is a sphere of about 200; walk no nearer than this
 RECOVER_BELOW = 0.70
 RECOVER_UNTIL = 0.95
 # Mana too (the user, 2026-11-25: "he is out of mana rn"). He had walked into Triton Avenue with
@@ -771,6 +772,25 @@ class NavWalker:
     def nearest(self, xyz):
         return min(range(len(self.vertices)), key=lambda i: (self.vertices[i].x - xyz.x) ** 2 + (self.vertices[i].y - xyz.y) ** 2)
 
+    goal = None
+    _doors = None
+
+    def door_on_the_way(self, here, x, y):
+        """The name of a door volume of this zone (from its own volumes.xml) that the straight
+        walk from here to (x, y) would pass through, other than the door at the trip's goal;
+        None when the way is clear."""
+        if self._doors is None:
+            self._doors = {}
+            with contextlib.suppress(Exception):
+                self._doors = {name: spot for name, spot in zone_volumes.volumes(self.zone).items()
+                               if zone_volumes.is_door_name(name)}
+        for name, (cx, cy, _cz) in self._doors.items():
+            if self.goal is not None and ((cx - self.goal.x) ** 2 + (cy - self.goal.y) ** 2) ** 0.5 < 500:
+                continue   # the door this trip is meant to take
+            if zone_volumes.segment_distance(here.x, here.y, x, y, cx, cy) < DOOR_CLEARANCE:
+                return name
+        return None
+
     def route(self, start, goal):
         import heapq
         best, back, queue = {start: 0.0}, {}, [(0.0, start)]
@@ -808,6 +828,17 @@ class NavWalker:
         if ((here.x - x) ** 2 + (here.y - y) ** 2) ** 0.5 < 60:
             return
         before = ((here.x - x) ** 2 + (here.y - y) ** 2) ** 0.5
+        door = self.door_on_the_way(here, x, y)
+        if door is not None:
+            # Walking this leg would cross another door's volume and change zones. Arriving in
+            # The Commons from Nightside, the walk to the Ravenwood gate went straight back
+            # through the Nightside portal, six times in two minutes, and the client was lost
+            # (2026-11-26 09:07Z). Hop over the leg instead.
+            mac_adapter.trail("door_skipped", door=door, to=f"({x:.0f},{y:.0f})")
+            with contextlib.suppress(Exception):
+                await mac_adapter._hop_teleport(self.client, XYZ(x, y, z if z is not None else here.z))
+            self.legs += 1
+            return
         mac_adapter.trail("walk", start=f"({here.x:.0f},{here.y:.0f})", to=f"({x:.0f},{y:.0f})")
         await self.client.goto(x, y)
         self.legs += 1
@@ -957,6 +988,7 @@ def walking_teleport(client):
                 if state.setdefault("transit_walks", 0) < 5:
                     emit("walking_through", zone=zone, to=[round(xyz.x), round(xyz.y), round(xyz.z)], legs=len(route))
                 state["transit_walks"] += 1
+                walker.goal = xyz
                 for index in route:
                     if await client.zone_name() != zone:
                         return

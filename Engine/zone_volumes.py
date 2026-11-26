@@ -138,3 +138,22 @@ def zone_display_name(zone: str, game_data: str | None = None) -> str | None:
         if text:
             return re.sub(r"<[^>]*>", "", text).strip()
     return None
+
+
+_DOOR_WORDS = ("teleport", "zoneentry", "zone entry", "door", "portal", "exit", "entrance", "gate")
+
+
+def is_door_name(name: str) -> bool:
+    """A volume whose name says it moves the wizard to another zone ("TeleportVol_...",
+    "TheCommonsZoneEntry", "Teleport to Fire Cave", "Exit"...)."""
+    low = (name or "").lower()
+    return any(word in low for word in _DOOR_WORDS)
+
+
+def segment_distance(ax, ay, bx, by, px, py) -> float:
+    """Distance from point p to the segment a-b, on the ground plane."""
+    dx, dy = bx - ax, by - ay
+    length2 = dx * dx + dy * dy
+    t = 0.0 if length2 == 0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / length2))
+    cx, cy = ax + t * dx, ay + t * dy
+    return ((px - cx) ** 2 + (py - cy) ** 2) ** 0.5
