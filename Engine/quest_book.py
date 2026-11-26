@@ -47,9 +47,14 @@ def world_from_zone(zone) -> str:
     return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", first).lower().strip()
 
 
-def pick_side_quest(entries, world="wizard city", skip=(), skip_tracked=False):
-    """The first entry that is a side quest in `world` and not in `skip` (names), or None.
-    With skip_tracked, the quest tracked now is passed over too (it led to a paywall)."""
+def pick_side_quest(entries, world, skip=(), skip_tracked=False):
+    """The first entry that is a side quest in `world` (as the book writes it, "krokotopia")
+    and not in `skip` (names), or None. With skip_tracked, the quest tracked now is passed over
+    too (it led to a paywall). No world is assumed: the caller reads it from the book's title
+    or from the zone he is in (track_side_quest)."""
+    world = (world or "").lower().strip()
+    if not world:
+        return None
     for e in entries:
         if e["main"] or e.get("finder") or e["name"] in skip or (skip_tracked and e.get("active")):
             continue
