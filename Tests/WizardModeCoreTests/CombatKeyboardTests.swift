@@ -10,11 +10,13 @@ private final class CombatKeyDriver {
     var delay = false
     var continuation: CheckedContinuation<OfficialKeyReceipt, Error>?
     var stops = 0
+    var keyDuration: TimeInterval = 0
     var entered: CheckedContinuation<Void, Never>?
     lazy var engine = CombatKeyboard(performKey: { [unowned self] key, _, evidence in
         keys.append(key); self.evidence.append(evidence)
         entered?.resume(); entered = nil
         if delay { return try await withCheckedThrowingContinuation { continuation = $0 } }
+        now = now.addingTimeInterval(keyDuration)
         return receipt(key)
     }, stopKeys: { [unowned self] in
         stops += 1
@@ -93,14 +95,14 @@ final class CombatKeyboardTests: XCTestCase {
         XCTAssertEqual(first.sentKey, .focusNext); XCTAssertFalse(first.acceptedCast)
         _ = try await advance(d, 0.3, frame: frame(0.3))
         _ = try await advance(d, 1.0, frame: frame(1.0))
-        let held = try await advance(d, 2.6, frame: frame(2.6))
+        let held = try await advance(d, 5.1, frame: frame(5.1))
         XCTAssertEqual(d.keys, [.focusNext]); XCTAssertFalse(held.waitingForObservation)
     }
     func testPreexistingHoverCannotAuthorizeSpaceWithoutNavigationResponse() async throws {
         let d = CombatKeyDriver()
         let first = try await advance(d, 0)
         XCTAssertEqual(first.sentKey, .focusNext)
-        for t in [0.3, 0.6, 0.9, 1.2, 2.6] { _ = try await advance(d, t) }
+        for t in [0.3, 0.6, 0.9, 1.2, 5.1] { _ = try await advance(d, t) }
         XCTAssertEqual(d.keys, [.focusNext])
     }
     func testTwoFreshTypedFocusFramesAfterNavigationThenOneSelect() async throws {
@@ -151,7 +153,7 @@ final class CombatKeyboardTests: XCTestCase {
         let target = frame(0.9, names: [], extra: [line("Select a target", x: 0.4, y: 0.6)], pass: false)
         let waiting = try await advance(d, 0.9, frame: target)
         XCTAssertTrue(waiting.waitingForObservation); XCTAssertEqual(d.keys, [.focusNext, .selectFocused])
-        let timeout = try await advance(d, 3.7, frame: frame(3.7, names: [], pass: false))
+        let timeout = try await advance(d, 5.7, frame: frame(5.7, names: [], pass: false))
         XCTAssertFalse(timeout.waitingForObservation); XCTAssertEqual(d.keys.count, 2)
     }
     func testManualMoveNeverReplacedEvenAfterUnready() async throws {
@@ -210,4 +212,83 @@ final class CombatKeyboardTests: XCTestCase {
             XCTAssertTrue(d.keys.isEmpty)
         }
     }
+    func testObservationDeadlineStartsAfterKeyReleaseReceipt() async throws {
+        let d = CombatKeyDriver(); d.keyDuration = 1
+        _ = try await advance(d, 0, frame: frame(0))
+        let within = try await advance(d, 5.5, frame: frame(5.5))
+        XCTAssertTrue(within.waitingForObservation)
+        let expired = try await advance(d, 6.1, frame: frame(6.1))
+        XCTAssertFalse(expired.waitingForObservation); XCTAssertEqual(d.keys, [.focusNext])
+    }
+    func testFinalFocusMismatchRequiresFreshOwnedNavigationProof() async throws {
+        let d = CombatKeyDriver()
+        _ = try await advance(d, 0, frame: frame(0)); _ = try await advance(d, 0.3)
+        _ = try await advance(d, 0.6, fresh: frame(0.6, focus: focus(x: 0.6)))
+        XCTAssertEqual(d.keys, [.focusNext])
+        let navigation = try await advance(d, 0.9)
+        XCTAssertEqual(navigation.sentKey, .focusNext)
+        _ = try await advance(d, 1.2, frame: frame(1.2, focus: focus("Thunder Snake")))
+        let select = try await advance(d, 1.5, frame: frame(1.5, focus: focus("Thunder Snake")))
+        XCTAssertEqual(select.sentKey, .selectFocused)
+    }
+    func testRegressingRoundDoesNotEraseTurnReservation() async throws {
+        let d = CombatKeyDriver(); try await prime(d)
+        _ = try await advance(d, 0.9, state: state(round: 2))
+        let stale = try await advance(d, 1.2, state: state(round: 1))
+        XCTAssertFalse(stale.waitingForObservation)
+        XCTAssertEqual(d.keys, [.focusNext, .selectFocused, .focusNext])
+    }
+
+    func testRecreatedWindowInSameGameProcessCannotResetAttemptedTurn() async throws {
+        let d = CombatKeyDriver(); try await prime(d)
+        let changed = try await advance(d, 0.9, frame: frame(0.9, focus: focus(), id: 99))
+        XCTAssertFalse(changed.waitingForObservation)
+        _ = try await advance(d, 1.2, frame: frame(1.2, focus: focus(), id: 99))
+        XCTAssertEqual(d.keys, [.focusNext, .selectFocused])
+    }
+
+    private func targetFrame(_ t: Double, mode: String = "players", enemy: String = "Lost Soul") -> WizardFrame {
+        frame(t, names: [], extra: [line("highlighted \(mode) to select target", x: 0.3, y: 0.6, width: 0.4)],
+              enemy: enemy, pass: false)
+    }
+    func testOwnedCardSelectAndTwoPlayerTargetFramesAllowOneNoncommittingUp() async throws {
+        let d = CombatKeyDriver(); try await prime(d)
+        let first = try await advance(d, 0.9, frame: targetFrame(0.9))
+        XCTAssertNil(first.sentKey)
+        let second = try await advance(d, 1.2, frame: targetFrame(1.2))
+        XCTAssertEqual(second.sentKey, .focusAbove)
+        for t in [1.5, 1.8, 2.1] { _ = try await advance(d, t, frame: targetFrame(t)) }
+        XCTAssertEqual(d.keys, [.focusNext, .selectFocused, .focusAbove])
+        let accepted = try await advance(d, 2.4, frame: targetFrame(2.4),
+                                         state: state(selection: "Cast Spell", casts: 1))
+        XCTAssertTrue(accepted.acceptedCast)
+    }
+    func testTeamOrUnknownTargetAndWrongEnemyNeverNavigateOrSelect() async throws {
+        for mode in ["team", "unknown"] {
+            let d = CombatKeyDriver(); try await prime(d)
+            for t in [0.9, 1.2] { _ = try await advance(d, t, frame: targetFrame(t, mode: mode)) }
+            XCTAssertEqual(d.keys, [.focusNext, .selectFocused])
+        }
+        let d = CombatKeyDriver(); try await prime(d)
+        for t in [0.9, 1.2] { _ = try await advance(d, t, frame: targetFrame(t, enemy: "Skeletal Pirate")) }
+        XCTAssertEqual(d.keys, [.focusNext, .selectFocused])
+    }
+    func testPlayerTargetPhaseWithoutOwnedCardSelectDoesNotNavigate() async throws {
+        let d = CombatKeyDriver()
+        for t in [0.0, 0.3, 0.6] { _ = try await advance(d, t, frame: targetFrame(t)) }
+        XCTAssertTrue(d.keys.isEmpty)
+    }
+    func testTargetPhaseMustSurviveFinalRefreshAndStopsWithoutFocusedEnemy() async throws {
+        let changed = CombatKeyDriver(); try await prime(changed)
+        _ = try await advance(changed, 0.9, frame: targetFrame(0.9))
+        let rejected = try await advance(changed, 1.2, frame: targetFrame(1.2), fresh: targetFrame(1.2, mode: "team"))
+        XCTAssertFalse(rejected.waitingForObservation)
+        XCTAssertEqual(changed.keys, [.focusNext, .selectFocused])
+        let d = CombatKeyDriver(); try await prime(d)
+        _ = try await advance(d, 0.9, frame: targetFrame(0.9)); _ = try await advance(d, 1.2, frame: targetFrame(1.2))
+        let expired = try await advance(d, 6.3, frame: targetFrame(6.3))
+        XCTAssertFalse(expired.waitingForObservation)
+        XCTAssertEqual(d.keys, [.focusNext, .selectFocused, .focusAbove])
+    }
+
 }

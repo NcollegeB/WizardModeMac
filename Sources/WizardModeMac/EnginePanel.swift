@@ -1,0 +1,456 @@
+import CoreGraphics
+import Security
+import SwiftUI
+import WizardModeCore
+
+/// Front end for the Deimos engine: live On/Off toggles, a status readout and the live activity log.
+@MainActor
+final class EngineSession: ObservableObject {
+    @Published var flags: EngineFlags { didSet { if flags != oldValue { flagsChanged() } } }
+    @Published private(set) var status: EngineStatus?
+    @Published private(set) var running = false
+    @Published private(set) var message = ""
+    @Published var autoLogin: Bool { didSet { UserDefaults.standard.set(autoLogin, forKey: Self.autoLoginKey) } }
+    /// The screen watchdog runs in this app while the engine runs. On unless turned off.
+    @Published var screenWatch: Bool {
+        didSet {
+            UserDefaults.standard.set(screenWatch, forKey: Self.screenWatchKey)
+            if screenWatch, !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
+            if !screenWatch { watchdog?.clear(); screenLine = "" }
+        }
+    }
+    @Published private(set) var screenLine = ""
+    private static let screenWatchKey = "screenWatch"
+    private let watchdog: ScreenWatchdog?
+    private var lastCrashBox: String?
+    private var lastGhost: UInt32?
+    private var ghostWatchUntil = Date.distantPast
+    @Published private(set) var savedUsername: String?
+    @Published var usernameField = ""
+    @Published var passwordField = ""
+    private let keychain = LoginKeychain()
+    private static let autoLoginKey = "autoLogin"
+    private let engine: DeimosEngine?
+    private var stopping = false
+    private var adopting = false
+    private var lastLocalEdit = Date.distantPast
+    private var lastNoticeID = 0.0
+    /// Starts the engine again after it stops on its own (see EngineRestartPolicy).
+    private var restarts = EngineRestartPolicy()
+    private var restartAt: Date?
+    private static let defaultsKey = "engineFlags"
+
+    init() {
+        if let data = UserDefaults.standard.data(forKey: Self.defaultsKey),
+           let saved = try? JSONDecoder().decode(EngineFlags.self, from: data) { flags = saved }
+        else { flags = EngineFlags() }
+        autoLogin = UserDefaults.standard.bool(forKey: Self.autoLoginKey)
+        screenWatch = UserDefaults.standard.object(forKey: Self.screenWatchKey) as? Bool ?? true
+        let saved = LoginKeychain().savedUsername()
+        savedUsername = saved
+        usernameField = saved ?? ""
+        engine = EngineLayout.locate().map { DeimosEngine(layout: $0) }
+        watchdog = engine.map { ScreenWatchdog(runDirectory: $0.runDirectory) }
+        if engine == nil { message = EngineError.notInstalled.localizedDescription }
+    }
+
+    var canStart: Bool { engine != nil && !running }
+
+    func start() {
+        restartAt = nil
+        guard let engine else { return }
+        var login: GameLogin?
+        if autoLogin {
+            let found = keychain.loadWithStatus()
+            login = found.login
+            if login == nil {
+                message = found.status == errSecItemNotFound
+                    ? "Automatic login is on but no login is saved."
+                    : "The Keychain would not hand over the saved login (status \(found.status)). Save it again from this window, then press Start."
+                return
+            }
+        }
+        do {
+            try engine.start(flags: flags, login: login)
+            stopping = false; running = true; message = "Starting the engine…"
+        } catch { message = error.localizedDescription }
+    }
+
+    func saveLogin() {
+        let username = usernameField.trimmingCharacters(in: .whitespaces)
+        guard !username.isEmpty, !passwordField.isEmpty else { message = "Enter both the username and the password."; return }
+        do {
+            try keychain.save(GameLogin(username: username, password: passwordField))
+            passwordField = ""
+            savedUsername = username
+            message = "Login saved in your Keychain."
+        } catch { message = "Could not save to the Keychain: \(error.localizedDescription)" }
+    }
+
+    func forgetLogin() {
+        keychain.delete()
+        savedUsername = nil; passwordField = ""; autoLogin = false
+        message = "Saved login removed."
+    }
+
+    func stop() {
+        restartAt = nil
+        guard let engine, running else { return }
+        engine.requestStop()
+        stopping = true
+        message = status?.battle == true ? "Finishing the current duel, then detaching…" : "Detaching from the game…"
+    }
+
+    func poll() async {
+        while !Task.isCancelled {
+            refresh()
+            if let at = restartAt, Date() >= at {
+                restartAt = nil
+                if !running { start() }
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+    }
+
+    /// Every three seconds while the engine runs: look at the game window and write what is
+    /// on it for the engine. It only looks; the engine does any clicking.
+    func watchScreen() async {
+        while !Task.isCancelled {
+            // After the engine stops because the game closed, keep looking for a while: a client
+            // that dies can leave its Mac window on screen with nothing behind it.
+            let afterClose = Date() < ghostWatchUntil
+            if (running || afterClose), screenWatch, let watchdog {
+                let hasClient = running && status?.phase != "waiting for the game"
+                let report = await watchdog.tick(engineHasClient: hasClient)
+                screenLine = report.summary
+                if let box = report.crashDialog, box != lastCrashBox {
+                    Self.notify("Wizard101 crashed and shows a \u{201C}\(box)\u{201D} box. The engine will close it" + (autoLogin ? " and start the game again." : "."))
+                }
+                lastCrashBox = report.crashDialog
+                if let ghost = report.ghost, ghost.windowID != lastGhost {
+                    lastGhost = ghost.windowID
+                    await handleGhost(ghost)
+                }
+            } else if !screenLine.isEmpty {
+                watchdog?.clear(); screenLine = ""; lastCrashBox = nil; lastGhost = nil
+            }
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+        }
+    }
+
+    /// The game process behind this window is gone; only its Mac window is left.
+    private func handleGhost(_ ghost: GhostWindow) async {
+        guard flags.restartFrozenGame, autoLogin else {
+            Self.notify("Wizard101 has died but left its window on screen. Quit that window (Force Quit if needed)" +
+                        (running ? "; the engine is waiting for a fresh game." : "."))
+            return
+        }
+        let closed = await ScreenWatchdog.close(ghost)
+        Self.notify(closed ? "Closed a dead Wizard101 window. Automatic login starts the game again."
+                           : "Wizard101 has died but left a window this app could not close. Force Quit it.")
+    }
+
+    private func refresh() {
+        guard let engine else { return }
+        let latest = engine.status()
+        let alive = engine.isRunning
+        if alive { status = latest }
+        if alive, !running {
+            // An engine started earlier (or from a terminal) is still attached: show its toggles, not ours.
+            running = true
+            if let latest, latest.phase == "running" {
+                adopting = true
+                flags = latest.flags(over: flags)
+                adopting = false
+            }
+        }
+        if !alive, running {
+            let asked = stopping || latest?.stopReason == "stop file"
+            running = false; stopping = false
+            message = latest?.stopReason.map { "Stopped: \($0)" } ?? "Stopped"
+            let said = latest?.stopReason.map { "The engine stopped: \($0)" } ?? "The engine stopped unexpectedly."
+            if !asked, restarts.shouldRestart(reason: latest?.stopReason, enabled: flags.restartFrozenGame && autoLogin) {
+                // Nothing drives the wizard while the engine is stopped, so it is started again.
+                restartAt = Date().addingTimeInterval(EngineRestartPolicy.delay)
+                message += ". Starting it again in a minute."
+                Self.notify(said + ". Starting it again in a minute.")
+            } else if !asked { Self.notify(said) }
+            if latest?.stopReason?.contains("closed") == true { ghostWatchUntil = Date().addingTimeInterval(180) }
+        }
+        if alive, let notice = latest?.notice, notice.id != lastNoticeID {
+            // A notice from before this window opened is old news.
+            if Date().timeIntervalSince1970 - notice.id < 60 { Self.notify(notice.text) }
+            lastNoticeID = notice.id
+        }
+        if alive, let latest, latest.phase == "running", Date().timeIntervalSince(lastLocalEdit) > 2 {
+            // Toggles changed somewhere else (a terminal, another window): show what the engine has.
+            let current = latest.flags(over: flags)
+            if current != flags { adopting = true; flags = current; adopting = false }
+        }
+        guard alive, !stopping, let latest else { return }
+        switch latest.phase {
+        case "waiting for the game": message = "Waiting for Wizard101. Open the game and enter the world."
+        case "starting the game and logging in": message = "Starting Wizard101 and logging in…"
+        case "attaching": message = "Attaching to the game…"
+        case "waiting for a wizard to enter the world": message = "Waiting for you to pick a wizard and enter the world."
+        case "running":
+            message = latest.stuck != nil ? latest.stuck!
+                : latest.battle == true ? "In a duel"
+                : latest.teamUp != nil ? latest.teamUp!
+                : latest.recovering == true ? "Recovering health before the next fight" : "Running in the background"
+        case "stopping": message = "Detaching from the game…"
+        default: break
+        }
+    }
+
+    /// Posted through the system's script runner, which needs no permission prompt of its own.
+    static func notify(_ text: String) {
+        let quoted = text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let run = Process()
+        run.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        run.arguments = ["-e", "display notification \"\(quoted)\" with title \"WizardModeMac\" sound name \"Glass\""]
+        try? run.run()
+    }
+
+    private func flagsChanged() {
+        if let data = try? JSONEncoder().encode(flags) { UserDefaults.standard.set(data, forKey: Self.defaultsKey) }
+        guard running, !adopting, let engine else { return }
+        lastLocalEdit = Date()
+        do { try engine.setFlags(flags) } catch { message = error.localizedDescription }
+    }
+}
+
+struct EnginePanel: View {
+    @ObservedObject var session: EngineSession
+    @StateObject private var activity = ActivityModel()
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    header
+                    statusCard
+                    Card(title: "Automation", systemImage: nil) {
+                        Toggle(isOn: $session.flags.questing) {
+                            OptionLabel(title: "Questing", detail: "Teleports to each quest goal", systemImage: "map.fill", school: .myth)
+                        }
+                        Picker("Getting around", selection: $session.flags.travelMode) {
+                            Text("Teleport").tag("jump")
+                            Text("Short hops").tag("hops")
+                            Text("Walk").tag("walk")
+                        }
+                        .pickerStyle(.segmented).padding(.leading, 38)
+                        .help("Teleport: one jump straight to the goal. Short hops: teleports of at most 1,500 units that never overshoot. Walk: on foot along the zone's paths, with one jump where walking can't get there. Changes apply at once.")
+                        Toggle(isOn: $session.flags.combat) {
+                            OptionLabel(title: "Combat", detail: "Plays every duel by itself", systemImage: "flame.fill", school: .fire)
+                        }
+                        Toggle(isOn: $session.flags.smartCombat) {
+                            Text("Pick cards and targets by enemy health").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
+                        }
+                        .disabled(!session.flags.combat).padding(.leading, 38)
+                        Picker("Combat style", selection: $session.flags.combatMode) {
+                            Text("Balanced").tag("auto")
+                            Text("Fast").tag("fast")
+                            Text("Safe").tag("safe")
+                            Text("Boss").tag("boss")
+                        }
+                        .pickerStyle(.segmented)
+                        .disabled(!session.flags.combat || !session.flags.smartCombat).padding(.leading, 38)
+                        Toggle(isOn: $session.flags.dialogue) {
+                            OptionLabel(title: "Dialogue", detail: "Clicks through NPC talk", systemImage: "text.bubble.fill", school: .ice)
+                        }
+                        Toggle(isOn: $session.flags.sideQuests) {
+                            Text("Accept side quests").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
+                        }
+                        .disabled(!session.flags.dialogue).padding(.leading, 38)
+                    }
+                    Card(title: "Health", systemImage: nil) {
+                        Toggle(isOn: $session.flags.potions) {
+                            OptionLabel(title: "Potions", detail: "Drinks and buys potions", systemImage: "drop.fill", school: .storm)
+                        }
+                        Toggle(isOn: $session.flags.healthGuard) {
+                            OptionLabel(title: "Recover before fights", detail: "Potion, wisps or rest below 70% health or 30% mana",
+                                        systemImage: "heart.fill", school: .life)
+                        }
+                        Toggle(isOn: $session.flags.teamUpAfterLoss) {
+                            OptionLabel(title: "Team Up after a boss loss", detail: "Rematch with other wizards, solo after 5 min",
+                                        systemImage: "person.3.fill", school: .balance)
+                        }
+                        .help("Off by default. After a lost duel, the next sigil on that quest is entered through Team Up. If no team forms in 5 minutes, he goes in alone.")
+                    }
+                    Card(title: "Spell training", systemImage: nil) {
+                        Toggle(isOn: $session.flags.spellTraining) {
+                            OptionLabel(title: "Learn school spells", detail: "Visits the trainer when a new spell opens up",
+                                        systemImage: "book.closed.fill", school: .death)
+                        }
+                        Toggle(isOn: $session.flags.spellTrainingDryRun) {
+                            Text("Dry run: only report what it would learn").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
+                        }
+                        .disabled(!session.flags.spellTraining).padding(.leading, 38)
+                        if session.flags.spellTraining, let note = session.status?.spellTrainingNote, !note.isEmpty {
+                            Label(note, systemImage: "sparkles")
+                                .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.inkSoft)
+                                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                        }
+                    }
+                    Card(title: "Screen watch", systemImage: nil) {
+                        Toggle(isOn: $session.screenWatch) {
+                            OptionLabel(title: "Watch the screen", detail: "Closes pop-ups and spots a frozen game",
+                                        systemImage: "eye.fill", school: .storm)
+                        }
+                        Toggle(isOn: $session.flags.restartFrozenGame) {
+                            Text("Restart the game if it freezes, dies or stays stuck").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
+                        }
+                        .disabled(!session.autoLogin).padding(.leading, 38)
+                        .help("Needs automatic login. The game is closed and started again after three minutes of a still screen and no progress, when it has died but left its window, or when three restarts of questing, combat and dialogue did not get the wizard moving on his objective (twice per objective at most), or when Play and a fresh login did not get him back from the character screen. The engine itself is started again a minute after it stops on an error (three times an hour at most). Freezes and dead windows also need the screen watch.")
+                        if !session.screenLine.isEmpty {
+                            Label(session.screenLine, systemImage: "eye")
+                                .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.inkSoft)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    Card(title: "Gear", systemImage: nil) {
+                        Toggle(isOn: $session.flags.autoEquip) {
+                            OptionLabel(title: "Wear the best gear", detail: "Damage first, from what is in the backpack",
+                                        systemImage: "shield.lefthalf.filled", school: .balance)
+                        }
+                        Toggle(isOn: $session.flags.autoEquipDryRun) {
+                            Text("Dry run: only report what it would put on").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
+                        }
+                        .disabled(!session.flags.autoEquip).padding(.leading, 38)
+                        if session.flags.autoEquip, let note = session.status?.autoEquipNote, !note.isEmpty {
+                            Label(note, systemImage: "sparkles")
+                                .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.inkSoft)
+                                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                        }
+                    }
+                    DeckSection(engineRunning: session.running)
+                    loginCard
+                    Text("Runs in the background on the official game. Changes apply at once. Stays in Wizard City, one wizard, no speed changes. It hooks the game client, which can get an account banned.")
+                        .font(Theme.body(11, .medium)).foregroundStyle(Theme.onSky.opacity(0.85)).lift()
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 6)
+                }
+                .padding(18)
+            }
+            .scrollIndicators(.never)
+            .frame(width: 370)
+            Rectangle().fill(LinearGradient(colors: [.white.opacity(0), .white.opacity(0.6), .white.opacity(0)], startPoint: .top, endPoint: .bottom))
+                .frame(width: 1)
+            ActivityLogView(model: activity, engineLive: session.running)
+                .frame(minWidth: 480)
+        }
+        .background(AeroBackdrop())
+        .environment(\.colorScheme, .dark)
+        .toggleStyle(OnOffToggleStyle())
+        .tint(Theme.deepSky)
+        .frame(minWidth: 920, minHeight: 640)
+        .task { await session.poll() }
+        .task { await activity.run() }
+        .task { await session.watchScreen() }
+    }
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            // A glass orb.
+            ZStack {
+                Circle().fill(RadialGradient(colors: [Theme.hex(0x7FE3FF), Theme.hex(0x1E9BE0), Theme.hex(0x0B4F8A)],
+                                             center: UnitPoint(x: 0.5, y: 0.85), startRadius: 2, endRadius: 34))
+                Ellipse()
+                    .fill(LinearGradient(colors: [.white.opacity(0.85), .white.opacity(0.05)], startPoint: .top, endPoint: .bottom))
+                    .frame(width: 36, height: 22)
+                    .offset(y: -11)
+                Image(systemName: "wand.and.stars")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .shadow(color: Theme.hex(0x0B4F8A, 0.9), radius: 1.5)
+            }
+            .frame(width: 48, height: 48)
+            .overlay(Circle().strokeBorder(.white.opacity(0.9), lineWidth: 1.5))
+            .shadow(color: Theme.hex(0x00304D, 0.4), radius: 6, y: 3)
+            VStack(alignment: .leading, spacing: 0) {
+                Text("WizardModeMac")
+                    .font(Theme.title(23))
+                    .foregroundStyle(Theme.onSky)
+                    .lift()
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                Text("Deimos for the Mac game").font(Theme.body(11.5, .medium)).foregroundStyle(Theme.onSky.opacity(0.9)).lift()
+            }
+            Spacer(minLength: 4)
+            StatusPill(state: RunState(running: session.running, status: session.status))
+        }
+    }
+
+    private var statusCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 3) {
+                Label(session.status?.displayZone ?? "Not attached", systemImage: "mappin.and.ellipse")
+                    .font(Theme.body(14.5, .bold)).foregroundStyle(Theme.ink)
+                if let objective = session.status?.displayObjective {
+                    Label(objective, systemImage: "scroll.fill")
+                        .font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.School.ice.deep)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                }
+            }
+            .halo()
+            if let health = session.status?.health, let maximum = session.status?.maxHealth {
+                MeterBar(label: "Health", value: health, maximum: maximum, systemImage: "heart.fill", school: .fire)
+            }
+            if session.status?.level != nil || session.status?.mana != nil {
+                HStack(spacing: 6) {
+                    if let level = session.status?.level { Chip(text: "Level \(level)", systemImage: "star.fill", school: .myth) }
+                    if let mana = session.status?.mana { Chip(text: "Mana \(mana)", systemImage: "drop.fill", school: .ice) }
+                }
+            }
+            if let teamUp = session.status?.teamUp {
+                Chip(text: teamUp, systemImage: "person.3.fill", school: .balance)
+            }
+            if !session.message.isEmpty {
+                Label(session.message, systemImage: "sparkles")
+                    .font(Theme.body(12.5, .medium)).foregroundStyle(Theme.ink)
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
+            if session.running {
+                Button { session.stop() } label: { Label("Stop", systemImage: "stop.fill") }
+                    .buttonStyle(GemButtonStyle(school: .fire))
+                    .keyboardShortcut(.cancelAction)
+            } else {
+                Button { session.start() } label: { Label("Start", systemImage: "play.fill") }
+                    .buttonStyle(GemButtonStyle(school: .life))
+                    .keyboardShortcut(.defaultAction).disabled(!session.canStart)
+            }
+        }
+    }
+
+    private var loginCard: some View {
+        Card(title: "Automatic login", systemImage: nil) {
+            Toggle(isOn: $session.autoLogin) {
+                OptionLabel(title: "Log in by itself", detail: "Starts the game and recovers after a crash",
+                            systemImage: "key.fill", school: .balance)
+            }
+            .disabled(session.savedUsername == nil || session.running)
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 8) {
+                    TextField("Username", text: $session.usernameField).textContentType(.username)
+                    SecureField("Password", text: $session.passwordField).textContentType(.password)
+                    HStack {
+                        if session.savedUsername != nil {
+                            Button("Forget") { session.forgetLogin() }.disabled(session.running)
+                        }
+                        Spacer()
+                        Button("Save in Keychain") { session.saveLogin() }.disabled(session.passwordField.isEmpty)
+                    }
+                    Text("The password is stored only in your macOS Keychain and handed straight to the game. Starting the game this way skips the launcher's update step.")
+                        .font(Theme.body(11, .medium)).foregroundStyle(Theme.inkSoft).fixedSize(horizontal: false, vertical: true)
+                }
+                .textFieldStyle(.roundedBorder)
+                .font(Theme.body(12.5, .medium))
+                .padding(.top, 6)
+            } label: {
+                Text(session.savedUsername.map { "Saved in Keychain for \($0)" } ?? "Save a login")
+                    .font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
+            }
+            .tint(Theme.deepSky)
+        }
+    }
+}

@@ -1,0 +1,133 @@
+# Smarter combat: a round planner with modes
+
+Not in upstream Deimos. On by default. In the app, under Combat:
+"Pick targets by enemy health" (off = stock Deimos combat exactly) and
+"Combat style" (Balanced, Fast, Safe, Boss). From the terminal:
+`--engine-set smartCombat=off` or `combatMode=fast|safe|boss|auto`; the engine
+takes `--no-smart-combat` and `--combat-mode`. A mode change applies from the
+next fight.
+
+The reasoning, with the spell numbers read from the installed game, is in the
+"Solo combat strategy for Wizard" doc linked from PR #4.
+
+## What stock Deimos v3.14.1 does with the default config
+
+* `@ enemy` is always the first enemy in the duel's member list.
+* `any<damage>` casts the first matching card in hand, not the strongest and
+  not one that would finish an enemy.
+* Blades and traps fire whenever one is in hand, with no check of what is
+  already hanging. Identical blades and traps do not stack, so repeat casts are
+  wasted turns (the user saw the same trap go on one enemy three times, and a
+  135-health minion trapped three times).
+* Heals only under 25% and only when nothing above it is castable.
+
+## How the planner decides (Engine/combat_brain.py)
+
+Each round, after reading health, pips, everything hanging on every member and
+the castable cards:
+
+1. **Survival.** Heal when health is at or under the mode's heal line, unless an
+   attack in hand can kill an enemy and health is above the critical line. Safe
+   mode also shields when there is no heal.
+2. **Lookahead.** Try every useful action (each attack on each enemy, area
+   attacks, each trap on each enemy that does not already have it, a blade that
+   is not already up, or waiting), simulate 2 rounds ahead (3 with a boss or in
+   Boss mode), and score the sequence: expected damage (accuracy times damage,
+   capped at the enemy's health), plus a bonus per kill, minus the damage each
+   enemy still standing is assumed to deal (bosses double), with later rounds
+   discounted. Blades and traps multiply, identical ones do not stack, and the
+   next matching hit uses them up. A pip is gained every round, so a free trap
+   can bank a pip for a bigger spell. Cards are not used up in the lookahead,
+   because decks hold copies and a card is drawn each round.
+3. **Ties** go to hitting, then to setting up, then to waiting. Hits prefer the
+   weaker enemy and minions; traps prefer the enemy that will live longer.
+
+Kill checks use the lowest roll of ranged spells (Dark Sprite 65 of 65 to 105)
+with a 5% margin, because gear damage, enemy resistance and criticals are not
+read. Ranged spells are stored as one wrapper with five possible values, read
+as one roll, not summed.
+
+| Mode | Lookahead | Later round worth | Kill bonus | Threat per enemy | Heal under | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| Balanced (auto) | 2, 3 with boss | 85% | 80 | 40 | 40% | default |
+| Fast | 2 | 75% | 80 | 30 | 30% | buffing must beat hitting by 15% |
+| Safe | 2, 3 with boss | 85% | 150 | 80 | 55% | shields under 50%, avoids Feint |
+| Boss | 3 | 95% | 120 | 40 | 40% | lets set-up pay off |
+
+## How it steers Deimos (Engine/smart_combat.py)
+
+The planner returns one action. The config's priority lines are walked as
+usual: the line that can cast the planned card is pointed at the planned card
+and target, lines that would cast something else are skipped. The default
+config gains `any<heal> @ self` and `any<ward> @ self` (the mode decides when).
+A player's own config is never changed, and the planner only plans actions that
+config has an unconditional line for. Enchant, willcast, `enemy(2)`, named,
+multi-target, aura and gambit/clear/echo/swap/req_met lines behave as upstream.
+If the plan is "defer" (an attack's damage is unreadable) or any read fails, the
+round is stock.
+
+## Events
+
+`combat_plan` once per hand state: mode, action, card, target, reason, the top
+five options with scores, health, pips, and each enemy's health and trap count.
+`combat_mode` when the mode changes. `smart_combat_unavailable` if the module
+failed to load and stock combat ran.
+
+## Tests
+
+* `python3 -m unittest discover -s Tests/EngineTests`: planner tests, including
+  both of the user's reported fights.
+* With `loguru` and `lark` installed (a venv is enough) the same command also
+  runs stand-in duels through the real pinned `SprintyCombat` and config parser
+  (Windows-only modules stubbed), comparing stock and smart choices.
+
+## Live check, 2026-11-23 (Firecat Alley, Wizard level 7, Balanced mode)
+
+Three fights ran from this branch with no errors, and the engine detached cleanly afterwards.
+Confirmed reading correctly: enemy health, Wizard's pips, traps hanging on enemies
+(the count went from 0 to 1 after Death Trap), and card damage through the ranged
+wrapper (one Dark Sprite took a Fodder from 150 to 43).
+
+| Fight | What it did |
+| --- | --- |
+| Rotting Fodder 150 | 1 pip: Death Trap (free, banks a pip); 2 pips: trapped Ghoul killed it |
+| Rotting Fodder 150 | Dark Sprite, then Dark Sprite finished it at 43 |
+| Bastilla Gravewynd 440 (boss) + Fire Elf Hunter 150 | killed the Hunter first in two Dark Sprites, then trap, Ghoul, trap on Bastilla; healed at 10%; **lost** |
+
+The loss showed two gaps:
+
+- A trapped Ghoul did only 113 to Bastilla (about 224 expected), so she likely resists Death. Enemy resistances are not read yet.
+- She hit for about 190 a round while the threat guess was 40. Fixed after the test: the planner now
+  records the biggest health drop between rounds in the fight, uses it as the threat when that is worse
+  than the mode's guess, and heals as soon as health is under two such hits. Wizard also had no heal
+  in hand at 20%; the deck needs heals (see the deck update work).
+
+## Learning what enemies really take
+
+Enemy school resistances are not read from memory (the per-school stat lists'
+order and their offsets for monsters are unverified). Instead the planner learns
+them: after each planned hit it compares the health the enemy actually lost with
+the estimate (blades and traps included), and keeps a per-enemy-name, per-school
+factor, blended 50/50 with what was known and clamped to 0.2 to 2.5. Misses and
+kills teach nothing. The factor also absorbs Wizard's own gear boost. It lasts
+for the life of the engine, so the second fight against the same kind of enemy
+starts informed. Each update is logged as `combat_learned`.
+
+## Potions in a duel (last resort)
+
+The user's rule: drink only if Wizard would otherwise be one-shot. The planner
+chooses "potion" when health is at or under the worst round of damage seen so far
+in this fight, no heal card can be cast, the flask holds at least one full potion,
+and the fight can't be won right now by killing the last enemy. The adapter clicks
+the HUD potion button (`WorldView/windowHUD/btnPotions`, the same path Deimos uses
+outside duels) at the start of the round. Drinking uses the turn. If the button
+isn't visible or the flask doesn't go down within 2 seconds, the round falls back
+to stock. Logged as `combat_potion`. Not yet confirmed live: that the button is
+clickable during the planning phase.
+
+## Not yet verified
+
+Not confirmed yet: the school and size of hanging effects, accuracy, pip cost
+(`pip_cost().spell_rank()`), and the heal-on-big-hits fix in a live fight. Not modelled
+yet: enemy school resist and boost, enemy shields' schools when choosing which
+school to hit with, critical hits, and discarding dead cards to draw better ones.

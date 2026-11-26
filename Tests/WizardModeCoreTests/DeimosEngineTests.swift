@@ -1,0 +1,174 @@
+import XCTest
+@testable import WizardModeCore
+
+final class DeimosEngineTests: XCTestCase {
+    private func temporaryDirectory() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("engine tests " + UUID().uuidString)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
+    }
+
+    private func install(_ layout: EngineLayout) throws {
+        let files = FileManager.default
+        for file in [layout.runner, layout.script, layout.runtime.appendingPathComponent("pyrun.exe"),
+                     layout.source.appendingPathComponent("libs/wizwalker/wizwalker/__init__.py")] {
+            try files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            files.createFile(atPath: file.path, contents: Data())
+        }
+    }
+
+    func testLaunchArgumentsCarryTheStartingToggles() {
+        XCTAssertEqual(EngineFlags().launchArguments, ["--questing", "--combat", "--dialogue"])
+        XCTAssertEqual(EngineFlags(questing: false, combat: true, dialogue: false, sideQuests: false, potions: false, healthGuard: false).launchArguments,
+                       ["--combat", "--no-side-quests", "--no-potions", "--no-health-guard"])
+        XCTAssertEqual(EngineFlags(restartFrozenGame: true).launchArguments.last, "--restart-frozen-game")
+        XCTAssertEqual(EngineFlags(teamUpAfterLoss: true).launchArguments, ["--questing", "--combat", "--dialogue", "--team-up-after-loss"])
+        XCTAssertEqual(EngineFlags(spellTraining: true).launchArguments, ["--questing", "--combat", "--dialogue", "--spell-training"],
+                       "spell training starts as a dry run")
+        XCTAssertEqual(EngineFlags(spellTraining: true, spellTrainingDryRun: false).launchArguments,
+                       ["--questing", "--combat", "--dialogue", "--spell-training", "--spell-training-live"])
+        XCTAssertEqual(EngineFlags(autoEquip: true).launchArguments, ["--questing", "--combat", "--dialogue", "--auto-equip"],
+                       "auto equip starts as a dry run")
+        XCTAssertEqual(EngineFlags(autoEquip: true, autoEquipDryRun: false).launchArguments,
+                       ["--questing", "--combat", "--dialogue", "--auto-equip", "--auto-equip-live"])
+        XCTAssertEqual(EngineFlags(smartCombat: false).launchArguments, ["--questing", "--combat", "--dialogue", "--no-smart-combat"])
+        XCTAssertEqual(EngineFlags(combatMode: "boss").launchArguments, ["--questing", "--combat", "--dialogue", "--combat-mode", "boss"])
+        XCTAssertEqual(EngineFlags(combatMode: "nonsense").combatMode, "auto")
+        XCTAssertEqual(EngineFlags(travelMode: "walk").launchArguments, ["--questing", "--combat", "--dialogue", "--travel-mode", "walk"])
+        XCTAssertEqual(EngineFlags(travelMode: EngineFlags.defaultTravelMode).launchArguments, ["--questing", "--combat", "--dialogue"],
+                       "the engine starts with the same default")
+        XCTAssertEqual(EngineFlags(travelMode: "fly").travelMode, EngineFlags.defaultTravelMode)
+    }
+
+    func testAutoEquipIsOffAndDryByDefault() throws {
+        XCTAssertFalse(EngineFlags().autoEquip)
+        XCTAssertTrue(EngineFlags().autoEquipDryRun)
+        let older = try JSONDecoder().decode(EngineFlags.self, from: Data(#"{"questing": true, "healthGuard": false}"#.utf8))
+        XCTAssertEqual(older, EngineFlags(healthGuard: false), "settings saved before auto equip existed still load, with it off")
+        let text = #"{"phase": "running", "updated": 1795400000.5, "questing": true, "combat": false, "autoEquip": true, "autoEquipDryRun": true, "autoEquipNote": "Dry run: would equip Hat: Helm of Nightmares"}"#
+        let status = try JSONDecoder().decode(EngineStatus.self, from: Data(text.utf8))
+        XCTAssertEqual(status.autoEquipNote, "Dry run: would equip Hat: Helm of Nightmares")
+        XCTAssertEqual(status.flags(over: EngineFlags(potions: false)),
+                       EngineFlags(questing: true, combat: false, potions: false, autoEquip: true, autoEquipDryRun: true))
+    }
+
+    func testSpellTrainingIsOffAndDryByDefault() throws {
+        XCTAssertFalse(EngineFlags().spellTraining)
+        XCTAssertTrue(EngineFlags().spellTrainingDryRun)
+        let older = try JSONDecoder().decode(EngineFlags.self, from: Data(#"{"questing": true, "healthGuard": false}"#.utf8))
+        XCTAssertEqual(older, EngineFlags(healthGuard: false), "settings saved before spell training existed still load, with it off")
+        let text = #"{"phase": "running", "updated": 1795400000.5, "questing": true, "combat": false, "spellTraining": true, "spellTrainingDryRun": true, "spellTrainingNote": "Dry run: would learn Ghoul from Malorn Ashthorn (free)"}"#
+        let status = try JSONDecoder().decode(EngineStatus.self, from: Data(text.utf8))
+        XCTAssertEqual(status.spellTrainingNote, "Dry run: would learn Ghoul from Malorn Ashthorn (free)")
+        XCTAssertEqual(status.flags(over: EngineFlags(potions: false)),
+                       EngineFlags(questing: true, combat: false, potions: false, spellTraining: true, spellTrainingDryRun: true))
+    }
+
+    func testControlFileUsesTheKeysTheEngineReads() throws {
+        let root = try temporaryDirectory()
+        let engine = DeimosEngine(layout: .checkout(root), runDirectory: root.appendingPathComponent("run"))
+        try engine.setFlags(EngineFlags(questing: true, combat: false, dialogue: true, sideQuests: false))
+        let object = try JSONSerialization.jsonObject(with: Data(contentsOf: engine.controlFile)) as? [String: Any]
+        XCTAssertEqual(object?.filter { $0.key != "combatMode" && $0.key != "travelMode" } as? [String: Bool],
+                       ["questing": true, "combat": false, "dialogue": true, "sideQuests": false, "potions": true, "healthGuard": true,
+                        "restartFrozenGame": false, "teamUpAfterLoss": false, "spellTraining": false, "spellTrainingDryRun": true,
+                        "autoEquip": false, "autoEquipDryRun": true, "smartCombat": true])
+        XCTAssertEqual(object?["combatMode"] as? String, "auto")
+        XCTAssertEqual(object?["travelMode"] as? String, EngineFlags.defaultTravelMode)
+        let older = try JSONDecoder().decode(EngineFlags.self, from: Data(#"{"questing": false, "combat": true, "dialogue": true, "sideQuests": true}"#.utf8))
+        XCTAssertEqual(older, EngineFlags(questing: false), "settings saved before the potion toggle existed still load")
+    }
+
+    func testStatusWrittenByTheEngineDecodes() throws {
+        let text = #"{"phase": "running", "stopReason": null, "updated": 1795400000.5, "pid": 812, "questing": true, "combat": true, "dialogue": true, "sideQuests": true, "zone": "WizardCity/WC_Streets/Interiors/WC_Unicorn_HedgeMaze", "objective": "Open Bone Cage in Unicorn Way <Yoffset;-8><image;GUI/QuestButtons/Art_HD_WC_BoneCage.dds;32;32;FFFFFFFF>", "battle": false, "health": 386, "maxHealth": 503, "mana": 19, "level": 3}"#
+        let status = try JSONDecoder().decode(EngineStatus.self, from: Data(text.utf8))
+        XCTAssertEqual(status.displayZone, "Wizard City · Unicorn Hedge Maze")
+        XCTAssertEqual(status.displayObjective, "Open Bone Cage in Unicorn Way")
+        XCTAssertEqual(status.health, 386)
+        XCTAssertTrue(status.isLive(now: Date(timeIntervalSince1970: 1795400003)))
+        XCTAssertFalse(status.isLive(now: Date(timeIntervalSince1970: 1795400030)), "a stale file is not a running engine")
+    }
+
+    func testStatusBeforeAttachHasNoGameFields() throws {
+        let status = try JSONDecoder().decode(EngineStatus.self, from: Data(#"{"phase": "waiting for the game", "stopReason": null, "updated": 10, "questing": true, "combat": true, "dialogue": true, "sideQuests": true}"#.utf8))
+        XCTAssertNil(status.displayZone); XCTAssertNil(status.displayObjective)
+        var stopped = status; stopped.phase = "stopped"
+        XCTAssertFalse(stopped.isLive(now: Date(timeIntervalSince1970: 10)))
+    }
+
+    func testLocatePrefersOverrideThenBundleThenCheckout() throws {
+        let root = try temporaryDirectory()
+        let checkout = root.appendingPathComponent("checkout"), resources = root.appendingPathComponent("App.app/Contents/Resources")
+        let executable = checkout.appendingPathComponent(".build/arm64-apple-macosx/debug/WizardModeMac")
+        XCTAssertNil(EngineLayout.locate(resources: resources, executable: executable, environment: [:], pinnedRootFile: nil))
+        try install(.checkout(checkout))
+        XCTAssertEqual(EngineLayout.locate(resources: resources, executable: executable, environment: [:], pinnedRootFile: nil), .checkout(checkout))
+        try install(.bundled(resources.appendingPathComponent("DeimosEngine")))
+        XCTAssertEqual(EngineLayout.locate(resources: resources, executable: executable, environment: [:], pinnedRootFile: nil),
+                       .bundled(resources.appendingPathComponent("DeimosEngine")))
+        let other = root.appendingPathComponent("other"); try install(.checkout(other))
+        XCTAssertEqual(EngineLayout.locate(resources: resources, executable: executable, environment: ["WIZARDMODE_ENGINE_ROOT": other.path]),
+                       .checkout(other))
+        let pin = root.appendingPathComponent("engine-root"); try (other.path + "\n").write(to: pin, atomically: true, encoding: .utf8)
+        XCTAssertEqual(EngineLayout.locate(resources: resources, executable: executable, environment: [:], pinnedRootFile: pin), .checkout(other))
+    }
+
+    func testProcessArgumentsAndEnvironment() throws {
+        let root = try temporaryDirectory()
+        let layout = EngineLayout.bundled(root.appendingPathComponent("DeimosEngine"))
+        let engine = DeimosEngine(layout: layout, runDirectory: root.appendingPathComponent("run"),
+                                  gameApp: URL(fileURLWithPath: "/Applications/Wizard101.app"))
+        let arguments = engine.arguments(flags: EngineFlags(questing: true, combat: true, dialogue: false, sideQuests: true))
+        XCTAssertEqual(Array(arguments.prefix(2)), [layout.runner.path, layout.script.path])
+        XCTAssertEqual(arguments.suffix(4), ["--max-minutes", "0", "--questing", "--combat"])
+        for (flag, file) in [("--events", engine.eventsFile), ("--stop", engine.stopFile), ("--control", engine.controlFile), ("--status", engine.statusFile), ("--screen-report", engine.screenReportFile)] {
+            let index = try XCTUnwrap(arguments.firstIndex(of: flag))
+            XCTAssertEqual(arguments[index + 1], file.path)
+        }
+        let environment = engine.environment(base: ["PATH": "/usr/bin"])
+        XCTAssertEqual(environment["DEIMOS_RUNTIME"], layout.runtime.path)
+        XCTAssertEqual(environment["DEIMOS_SRC"], layout.source.path)
+        XCTAssertEqual(environment["WIZARD101_APP"], "/Applications/Wizard101.app")
+        XCTAssertEqual(environment["PATH"], "/usr/bin")
+    }
+
+    func testLoginTravelsOnlyThroughStdin() throws {
+        let root = try temporaryDirectory()
+        let engine = DeimosEngine(layout: .checkout(root), runDirectory: root.appendingPathComponent("run"))
+        let secret = "pa\"ss\\word é"
+        let login = GameLogin(username: "someone", password: secret)
+        let arguments = engine.arguments(flags: EngineFlags(), withLogin: true)
+        XCTAssertEqual(arguments.last, "--credentials-stdin")
+        XCTAssertFalse(arguments.contains { $0.contains("someone") || $0.contains("word") })
+        XCTAssertEqual(engine.environment(base: [:], withLogin: true)["DEIMOS_STDIN"], "pass")
+        XCTAssertNil(engine.environment(base: ["DEIMOS_STDIN": "pass"], withLogin: false)["DEIMOS_STDIN"])
+        XCTAssertFalse(engine.environment(base: [:], withLogin: true).values.contains { $0.contains("word") })
+        XCTAssertEqual(login.engineLine.last, 0x0A)
+        XCTAssertEqual(login.engineLine.filter { $0 == 0x0A }.count, 1, "exactly one line")
+        let decoded = try JSONSerialization.jsonObject(with: login.engineLine) as? [String: String]
+        XCTAssertEqual(decoded, ["username": "someone", "password": secret])
+    }
+
+    func testKeychainRoundTripInAScratchService() throws {
+        let keychain = LoginKeychain(service: "io.github.NcollegeB.WizardModeMac.tests." + UUID().uuidString)
+        defer { keychain.delete() }
+        XCTAssertNil(keychain.savedUsername()); XCTAssertNil(keychain.load())
+        do { try keychain.save(GameLogin(username: "first", password: "one")) }
+        catch { throw XCTSkip("Keychain is not available in this environment: \(error)") }
+        try keychain.save(GameLogin(username: "second", password: "two"))
+        XCTAssertEqual(keychain.savedUsername(), "second")
+        XCTAssertEqual(keychain.load(), GameLogin(username: "second", password: "two"))
+        keychain.delete()
+        XCTAssertNil(keychain.load())
+    }
+
+    func testStartRefusesWithoutEngineFilesAndStopOnlyWritesAFile() throws {
+        let root = try temporaryDirectory()
+        let engine = DeimosEngine(layout: .checkout(root), runDirectory: root.appendingPathComponent("run"))
+        XCTAssertThrowsError(try engine.start(flags: EngineFlags())) { XCTAssertEqual($0 as? EngineError, .notInstalled) }
+        XCTAssertFalse(engine.isRunning)
+        engine.requestStop()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: engine.stopFile.path))
+    }
+}

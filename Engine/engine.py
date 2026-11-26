@@ -1,0 +1,3159 @@
+"""Headless Deimos for one wizard on the official Mac client.
+
+The loop bodies below are the single-client paths of Deimos.py v3.14.1
+(combat_loop, dialogue_loop, questing_loop, is_client_in_combat_loop) with the
+GUI, hotkeys and multi-client branches removed. Decisions are made by the
+unmodified Quester, SprintyCombat and combat config from the pinned source.
+
+usage: engine.py --events out.jsonl --stop stopfile [--questing] [--combat] [--dialogue]
+                 [--no-side-quests] [--until-objective-changes] [--max-minutes N]
+                 [--control control.json] [--status status.json] [--spell-training [--spell-training-live]]
+                 [--auto-equip [--auto-equip-live]]
+                 [--screen-report watchdog.json] [--restart-frozen-game]
+
+--questing/--combat/--dialogue are the starting toggle values. While the engine
+runs, the control file can change them: {"questing": true, "combat": true,
+"dialogue": false, "sideQuests": true}. The status file is rewritten about twice
+a second for a front end to display. --max-minutes 0 means no time limit.
+
+--credentials-stdin reads one JSON line {"username", "password"} from stdin. With
+it the engine starts the game client itself, logs in, presses Play, and does so
+again (at most three times an hour) if the client closes or crashes.
+
+Differences from Deimos on Windows, all intentional for this user:
+- one client only, no speedhack;
+- questing keeps going beyond Wizard City (Krokotopia and on) until a membership wall, the
+  game's pay-to-play window for an area, pressing only No Thanks or Cancel there. It never
+  uses a Spiral door itself: it stops there too. See worlds.py.
+Potions follow the Deimos defaults (use them, and buy refills in the Commons with
+in-game gold) unless --no-potions is given or the control file turns them off.
+- spell training (not in Deimos, off unless --spell-training): at the levels where the
+  wizard's own school trainer in Ravenwood has a free spell for him, go there and learn it.
+  A dry run that buys nothing unless --spell-training-live is given. See spell_training.py.
+- auto equip (not in Deimos, off unless --auto-equip): when the backpack or the level changes,
+  compare the gear the wizard owns and put on what is better, damage first. A dry run that
+  only reports unless --auto-equip-live is given. See auto_equip.py.
+- health guard (not in Deimos, on unless --no-health-guard): below 70% health the
+  wizard stops questing, collects health wisps, and rests where health regenerates
+  (using the game's own dorm teleport in Wizard City, and its Go To Hub key to the
+  world's hub elsewhere, if nothing else helps) until back at 95%.
+  Deimos alone walks a low-level wizard without potions straight back into the fight.
+- Team Up after a loss (not in Deimos, off unless --team-up-after-loss): after the
+  wizard loses a duel, the next time questing enters a sigil on the same objective it
+  presses the sigil's Team Up button instead of X, waits up to five minutes for a
+  team, and enters alone if none forms.
+- screen watchdog (not in Deimos): see screen_watch.py. The app reports pop-ups, a still
+  screen and Wine crash boxes; the engine closes the pop-ups and crash boxes and, with
+  --restart-frozen-game and automatic login, restarts a frozen client.
+"""
+import argparse
+import asyncio
+import contextlib
+import ctypes
+import json
+import os
+import re
+import sys
+import time
+import traceback
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bootstrap  # noqa: E402,F401
+import mac_adapter  # noqa: E402,F401
+import autologin  # noqa: E402
+import screen_watch  # noqa: E402
+import stuck_policy  # noqa: E402
+import idle_policy  # noqa: E402
+import auto_equip  # noqa: E402
+import deck_update  # noqa: E402
+import spell_training  # noqa: E402
+import world_state  # noqa: E402
+import travel  # noqa: E402
+import worlds  # noqa: E402
+
+from loguru import logger  # noqa: E402
+from wizwalker import XYZ, Keycode, utils  # noqa: E402
+from wizwalker.constants import Primitive  # noqa: E402
+from wizwalker.client import Client  # noqa: E402
+from wizwalker.extensions.wizsprinter.sprinty_combat import SprintyCombat  # noqa: E402
+
+import src.questing as questing_module  # noqa: E402
+import src.utils as deimos_utils  # noqa: E402
+from src.config_combat import StrCombatConfigProvider, default_config  # noqa: E402
+from src.paths import (  # noqa: E402
+    advance_dialog_path, cancel_multiple_quest_menu_path, cancel_spell_vendor, decline_quest_path,
+    exit_equipment_shop_path, exit_recipe_shop_path, exit_reagent_shop_path, exit_snack_shop_path, exit_tc_vendor,
+    play_button_path, potion_exit_path, quest_name_path,
+)
+from src.paths import (  # noqa: E402
+    close_real_friend_list_button_path, close_spellbook_path, exit_pet_leveled_up_button_path,
+    exit_skipped_pet_leveled_up_path, exit_true_friend_window, exit_won_pet_leveled_up_path,
+)
+from src.questing import Quester  # noqa: E402
+from src.sprinty_client import SprintyClient  # noqa: E402
+from src.utils import (  # noqa: E402
+    click_window_by_path, exit_menus, get_window_from_path, is_free, is_visible_by_path,
+    override_wiz_install_using_handle,
+)
+from src.paths import potion_shop_base_path  # noqa: E402
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--events", required=True)
+parser.add_argument("--stop", required=True)
+parser.add_argument("--questing", action="store_true")
+parser.add_argument("--combat", action="store_true")
+parser.add_argument("--dialogue", action="store_true")
+parser.add_argument("--no-side-quests", action="store_true")
+parser.add_argument("--no-potions", action="store_true")
+parser.add_argument("--no-health-guard", action="store_true")
+parser.add_argument("--no-smart-combat", action="store_true")
+parser.add_argument("--combat-mode", default="auto", choices=["auto", "fast", "safe", "boss"])
+parser.add_argument("--team-up-after-loss", action="store_true")
+parser.add_argument("--team-up-lost-to", metavar="OBJECTIVE",
+                    help="count a loss on this objective that happened before the engine attached")
+parser.add_argument("--travel-mode", choices=travel.MODES, default=travel.DEFAULT,
+                    help="how he moves inside a zone: one jump, short hops, or on foot (travel.py)")
+parser.add_argument("--team-up-test", metavar="PLACE",
+                    help="test aid: go to PLACE (a Wizard City street with a Team Up sigil), queue there and fight with the team")
+parser.add_argument("--until-objective-changes", action="store_true")
+parser.add_argument("--max-minutes", type=float, default=30)
+parser.add_argument("--control")
+parser.add_argument("--status")
+parser.add_argument("--credentials-stdin", action="store_true")
+parser.add_argument("--screen-report", help="watchdog.json written by the app's screen watchdog")
+parser.add_argument("--restart-frozen-game", action="store_true")
+parser.add_argument("--spell-training", action="store_true")
+parser.add_argument("--spell-training-live", action="store_true")
+parser.add_argument("--auto-equip", action="store_true")
+parser.add_argument("--auto-equip-live", action="store_true")
+args = parser.parse_args()
+
+# Game text can hold characters the runtime's console encoding lacks; printing one must
+# never take a loop down (it did, in a spell training step, on 2026-11-24).
+for _stream in (sys.stdout, sys.stderr):
+    with contextlib.suppress(Exception):
+        _stream.reconfigure(errors="replace")
+EVENTS = open(args.events, "a", encoding="utf-8")
+mac_adapter.set_trail_file(os.path.join(os.path.dirname(os.path.abspath(args.events)), "actions.log"))
+state = {"stop": None, "phase": "starting"}
+flags = {"questing": args.questing, "combat": args.combat, "dialogue": args.dialogue, "sideQuests": not args.no_side_quests,
+         "potions": not args.no_potions, "healthGuard": not args.no_health_guard,
+         "restartFrozenGame": args.restart_frozen_game,
+         "smartCombat": not args.no_smart_combat,
+         "teamUpAfterLoss": args.team_up_after_loss}
+# Spell training at the school's trainer (spell_training.py). Off unless asked for, and a dry
+# run that buys nothing unless --spell-training-live is given or the control file says so.
+flags.update(spellTraining=args.spell_training, spellTrainingDryRun=not args.spell_training_live)
+# Auto equip (auto_equip.py). Off unless asked for, and a dry run that only reports unless
+# --auto-equip-live is given or the control file says so.
+flags.update(autoEquip=args.auto_equip, autoEquipDryRun=not args.auto_equip_live)
+settings = {"combatMode": args.combat_mode, "travelMode": args.travel_mode}   # non-toggle choices from the front end
+
+
+def apply_travel_mode(name) -> bool:
+    """Jump, hops or walk (travel.py): the longest single teleport follows the choice."""
+    changed = travel.set_mode(name)
+    mac_adapter.MAX_TELEPORT_HOP = travel.hop_limit()
+    settings["travelMode"] = travel.mode()
+    return changed
+
+
+apply_travel_mode(args.travel_mode)
+
+
+def emit(kind, **data):
+    now = time.time()
+    data.update(kind=kind, t=time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + f".{int(now * 1000) % 1000:03d}Z")
+    EVENTS.write(json.dumps(data, sort_keys=True, default=str) + "\n")
+    EVENTS.flush()
+    print(kind, {k: v for k, v in data.items() if k not in ("kind", "t")}, flush=True)
+
+
+def write_status(**fields):
+    if not args.status:
+        return
+    body = {"phase": state["phase"], "stopReason": state["stop"], "updated": time.time(), "pid": os.getpid(),
+            "recovering": recovery["active"], "autoLogin": bool(state.get("autoLogin")),
+            "stuck": stuck["text"], "notice": state.get("notice"),
+            "teamUp": team_up["status"]}
+    body.update(flags)
+    body.update(settings)
+    body.update(spell_training.status())
+    body.update(auto_equip.status())
+    body.update(fields)
+    tmp = args.status + ".tmp"
+    with contextlib.suppress(OSError):
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(body, f)
+        os.replace(tmp, args.status)
+
+
+def read_control(client):
+    """Apply toggle changes written by the front end."""
+    if not args.control:
+        return
+    try:
+        stamp = os.path.getmtime(args.control)
+    except OSError:
+        return
+    if stamp == state.get("control_stamp"):
+        return
+    state["control_stamp"] = stamp
+    try:
+        with open(args.control, encoding="utf-8") as f:
+            wanted = json.load(f)
+    except (OSError, ValueError):
+        state["control_stamp"] = None  # half-written; read it again next time
+        return
+    mode = wanted.get("combatMode")
+    if isinstance(mode, str) and mode in ("auto", "fast", "safe", "boss") and mode != settings["combatMode"]:
+        settings["combatMode"] = mode
+        emit("combat_mode", mode=mode)
+    way = wanted.get("travelMode")
+    if isinstance(way, str) and way in travel.MODES and way != settings["travelMode"]:
+        apply_travel_mode(way)
+        emit("travel_mode", mode=way)
+    changed = {k: bool(wanted[k]) for k in flags if k in wanted and bool(wanted[k]) != flags[k]}
+    if changed:
+        flags.update(changed)
+        client.questing_status = flags["questing"]
+        client.combat_status = flags["combat"]
+        client.use_potions = client.buy_potions = flags["potions"]
+        emit("flags", **flags)
+
+
+# Deimos calls a potion "needed" below 55%. A low-level wizard that walked into the
+# Rattlebones fight at 66% beat the boss and then lost to his minion, so the guard
+# starts earlier and fills nearly all the way.
+RECOVER_BELOW = 0.70
+RECOVER_UNTIL = 0.95
+# Mana too (the user, 2026-11-25: "he is out of mana rn"). He had walked into Triton Avenue with
+# 6 of 100 mana, could cast nothing and lost. Below 30% the guard holds questing as it does for
+# health, and lets go at 80%: a potion if he has one, then mana wisps, then rest in the Commons.
+MANA_RECOVER_BELOW = 0.30
+MANA_RECOVER_UNTIL = 0.80
+DORM_BUTTON = ["WorldView", "windowHUD", "compassAndTeleporterButtons", "GotoDormButton"]
+PASS_THROUGH_ZONES = {"WizardCity/WC_Ravenwood"}
+REST_ZONES = {"WizardCity/WC_Hub"}
+# Outside the dorm's world the dorm button would take him out of that world for good (the way
+# back is the Spiral door, which the engine never uses). There the game's own Go To Hub key
+# (InputBindings.xml: GoHub = End) takes him to that world's hub, and he rests where it put him.
+GO_HUB_KEY = Keycode.END
+recovery = {"active": False, "last_hp": 0, "last_mp": 0, "last_gain": 0.0, "dorm_tried": 0.0, "left_the_street": False,
+            "potion_tried": False}
+
+
+async def vitals(client):
+    """(health, max health, mana, max mana)."""
+    return (await client.stats.current_hitpoints(), await client.stats.max_hitpoints(),
+            await client.stats.current_mana(), await client.stats.max_mana())
+
+
+def vitals_low(health, max_health, mana, max_mana) -> str | None:
+    """Why the guard should step in ("health", "mana"), or None."""
+    if max_health > 0 and health / max_health < RECOVER_BELOW:
+        return "health"
+    if max_mana > 0 and mana / max_mana < MANA_RECOVER_BELOW:
+        return "mana"
+    return None
+
+
+def vitals_restored(health, max_health, mana, max_mana) -> bool:
+    return (max_health <= 0 or health / max_health >= RECOVER_UNTIL) and (max_mana <= 0 or mana / max_mana >= MANA_RECOVER_UNTIL)
+
+
+async def health_guard(client) -> bool:
+    """True while questing should hold so the wizard can get health and mana back."""
+    if not flags["healthGuard"]:
+        recovery["active"] = False
+        return False
+    health, maximum, mana, max_mana = await vitals(client)
+    if maximum <= 0:
+        return False
+    now = time.time()
+    if not recovery["active"]:
+        why = vitals_low(health, maximum, mana, max_mana)
+        if why is None:
+            return False
+        recovery.update(active=True, last_hp=health, last_mp=mana, last_gain=now, left_the_street=False, potion_tried=False)
+        emit("health_recovery_start", health=health, max=maximum, mana=mana, max_mana=max_mana, low=why,
+             zone=await client.zone_name())
+    if vitals_restored(health, maximum, mana, max_mana):
+        recovery["active"] = False
+        emit("health_recovery_done", health=health, max=maximum, mana=mana, max_mana=max_mana)
+        return False
+    if not await is_free(client):
+        return True
+    if not recovery["potion_tried"] and flags["potions"]:
+        # A potion fills both, and is the quickest way back.
+        recovery["potion_tried"] = True
+        with contextlib.suppress(Exception):
+            if await client.stats.potion_charge() >= 1:
+                await deimos_utils.use_potion(client)
+                await asyncio.sleep(2)
+                health, maximum, mana, max_mana = await vitals(client)
+                emit("potion_drunk", health=health, mana=mana, potions_left=await client.stats.potion_charge())
+                return True
+    if mana > recovery["last_mp"]:
+        recovery.update(last_mp=mana, last_gain=now)  # mana coming back counts as progress too
+    recovery["last_mp"] = max(recovery["last_mp"], mana)
+    zone = await client.zone_name()
+    if zone in PASS_THROUGH_ZONES:
+        # No mobs here and health comes back slowly; the way on leads through the
+        # Commons, where it comes back about three times faster and the guard holds.
+        recovery.update(last_hp=health, last_gain=now)
+        return False
+    if zone not in REST_ZONES and zone != recovery.get("hub_zone") and not recovery["left_the_street"]:
+        # Where there are mobs, standing still to recover gets the wizard pulled into the
+        # next duel (it happened: 361 health, pulled in, down to 46). Take the safe wisps at
+        # once, and if that is not enough leave for the dorm (another world's hub, outside
+        # the dorm's world) straight away.
+        recovery["left_the_street"] = True
+        sprinter = SprintyClient(client)
+        wisps = await safe_wisps(sprinter, health, maximum, mana, max_mana)
+        emit("health_wisps", count=len(wisps), health=health, mana=mana)
+        for wisp in wisps[:8]:
+            if not await is_free(client):
+                return True
+            await client.teleport(await wisp.location())
+            await asyncio.sleep(0.4)
+        if wisps:
+            await asyncio.sleep(1)
+        health, maximum, mana, max_mana = await vitals(client)
+        if not vitals_restored(health, maximum, mana, max_mana) and await is_free(client):
+            await go_to_safety(client, health)
+        recovery.update(last_hp=health, last_mp=mana, last_gain=time.time())
+        return True
+    if health > recovery["last_hp"]:
+        recovery.update(last_hp=health, last_gain=now)  # regenerating here, or a wisp landed
+        return True
+    recovery["last_hp"] = health
+    if now - recovery["last_gain"] < 6:
+        return True
+    sprinter = SprintyClient(client)
+    wisps = await safe_wisps(sprinter, health, maximum, mana, max_mana)
+    if wisps:
+        emit("health_wisps", count=len(wisps), health=health, mana=mana)
+        for wisp in wisps[:8]:
+            if not await is_free(client):
+                break
+            await client.teleport(await wisp.location())
+            await asyncio.sleep(0.4)
+        recovery["last_gain"] = now - 3  # give the wisps a moment before trying anything else
+        return True
+    if health / maximum >= RECOVER_UNTIL and max_mana > 0 and mana / max_mana < MANA_RECOVER_UNTIL:
+        # Health is back but mana is not, and mana does not come back by resting (2026-11-25:
+        # 0 of 100 for minutes in the Commons while health refilled). With no potion and no gold
+        # for one, mana wisps are the way: go where they are.
+        if now - recovery["last_gain"] > 20 and now - recovery.get("mana_run_at", 0) > MANA_RUN_RETRY_SECONDS:
+            recovery["mana_run_at"] = now
+            if not await mana_run(client):
+                notify("Your wizard is out of mana and found no mana wisps to take. He is resting and will look again.")
+            recovery["last_gain"] = time.time()
+        return True
+    if now - recovery["last_gain"] > 20 and now - recovery["dorm_tried"] > 180:
+        # Nothing heals here. The dorm is a Wizard City zone where health comes back; in
+        # another world the hub is the place (and if he stands in it already, he waits).
+        await go_to_safety(client, health)
+        recovery["last_gain"] = time.time()
+    return True
+
+
+# Streets next to the Commons with mana wisps lying about, nearest first.
+MANA_STREETS = ("unicorn way", "firecat alley", "triton avenue")
+MANA_RUN_RETRY_SECONDS = 180
+MANA_STREET_SECONDS = 180
+
+
+async def mana_run(client) -> bool:
+    """Go to a street with mana wisps and take the safe ones (2,000 units from any mob)
+    until mana is back to MANA_RECOVER_UNTIL. True when it is.
+
+    Those streets are Wizard City's. From another world only the Spiral door leads there, so
+    there Deimos's own potion trip does it instead: home to the Commons, buy, drink one at the
+    vendor, and Recall back to the mark it set before leaving."""
+    from wizwalker.extensions.wizsprinter.wiz_navigator import toZoneDisplayName
+    health, maximum, mana, max_mana = await vitals(client)
+    zone = await client.zone_name()
+    emit("mana_run", mana=mana, max_mana=max_mana, zone=zone)
+    sprinter = SprintyClient(client)
+    if not worlds.same_world(zone, DORM):
+        if not flags["potions"]:
+            return False
+        await bounded_refill_potions(client, mark=True)
+        health, maximum, mana, max_mana = await vitals(client)
+        return max_mana > 0 and mana / max_mana >= MANA_RECOVER_UNTIL
+    for street in MANA_STREETS:
+        if state["stop"] is not None or not flags["questing"]:
+            return False
+        previous_teleport = client.__dict__.get("teleport")
+        client.teleport = walking_teleport(client)
+        try:
+            await asyncio.wait_for(toZoneDisplayName([client], "WC " + street), 300)
+        except Exception as exc:  # noqa: BLE001
+            emit("mana_run_travel_failed", street=street, error=type(exc).__name__)
+        finally:
+            if previous_teleport is None:
+                client.__dict__.pop("teleport", None)
+            else:
+                client.teleport = previous_teleport
+        deadline = time.time() + MANA_STREET_SECONDS
+        taken = 0
+        while time.time() < deadline and state["stop"] is None:
+            health, maximum, mana, max_mana = await vitals(client)
+            if max_mana <= 0 or mana / max_mana >= MANA_RECOVER_UNTIL:
+                emit("mana_run_done", mana=mana, max_mana=max_mana, wisps=taken, zone=await client.zone_name())
+                return True
+            if not await is_free(client):
+                await asyncio.sleep(1)  # a duel on the way: the combat loop has it
+                continue
+            here = await client.body.position()
+            wisps = await sprinter.find_safe_entities_from(await sprinter.get_mana_wisps())
+            if not wisps:
+                await asyncio.sleep(10)  # wisps come back after a while
+                continue
+            spots = sorted([await wisp.location() for wisp in wisps], key=lambda w: w.distance(here))
+            await client.teleport(spots[0])
+            taken += 1
+            await asyncio.sleep(1.5)
+        emit("mana_run_street_done", street=street, mana=mana, wisps=taken)
+    return False
+
+
+async def safe_wisps(sprinter, health, maximum, mana, max_mana):
+    """The wisps worth taking, away from mobs: health wisps while health is short, mana wisps while mana is."""
+    found = []
+    if maximum > 0 and health / maximum < RECOVER_UNTIL:
+        found += await sprinter.get_health_wisps()
+    if max_mana > 0 and mana / max_mana < MANA_RECOVER_UNTIL:
+        found += await sprinter.get_mana_wisps()
+    return await sprinter.find_safe_entities_from(found) if found else []
+
+
+async def go_to_dorm(client, health):
+    """The game's own dorm teleport: out of wherever this is, into a zone with no mobs."""
+    recovery["dorm_tried"] = time.time()
+    zone = await client.zone_name()
+    emit("health_go_to_dorm", health=health, zone=zone)
+    await click_window_by_path(client, DORM_BUTTON, True)
+    for _ in range(40):
+        await asyncio.sleep(0.5)
+        if await client.zone_name() not in (zone, None) and not await client.is_loading():
+            break
+
+
+async def go_to_hub(client, health):
+    """The game's own Go To Hub key: to the hub of the world he is in. Where it puts him is
+    remembered as the place to rest in that world."""
+    recovery["dorm_tried"] = time.time()
+    zone = await client.zone_name()
+    emit("health_go_to_hub", health=health, zone=zone)
+    await client.send_key(GO_HUB_KEY, 0.1)
+    for _ in range(40):
+        await asyncio.sleep(0.5)
+        now = await client.zone_name()
+        if now not in (zone, None) and not await client.is_loading():
+            recovery["hub_zone"] = now
+            emit("hub_reached", zone=now)
+            break
+
+
+async def go_to_safety(client, health, from_the_hub_too=False):
+    """Out of wherever this is, into a zone with no mobs, without leaving the world he is in:
+    the dorm in the dorm's world (Wizard City), the world's hub anywhere else. In the hub
+    already he stays (from_the_hub_too: off the map, where only the game's teleport helps)."""
+    zone = await client.zone_name()
+    if worlds.same_world(zone, DORM) or not worlds.world_of(zone):
+        await go_to_dorm(client, health)
+    elif from_the_hub_too or zone != recovery.get("hub_zone"):
+        await go_to_hub(client, health)
+    else:
+        recovery["dorm_tried"] = time.time()
+
+
+_auto_quest_solo = Quester.auto_quest_solo
+WALK_IN_TRANSIT = os.environ.get("ENGINE_WALK_IN_TRANSIT", "1") == "1"
+# Passing through a zone: "jump" lands short of each door and walks in; "walk" follows the nav
+# graph. It follows the travel mode (travel.py) unless ENGINE_TRANSIT says otherwise.
+
+
+DORM = "WizardCity/Interiors/WC_Housing_Dorm_Interior"
+
+
+async def leave_dorm(client) -> bool:
+    """Walk out of the dorm room, as Deimos's navigate_to_ravenwood does after teleporting home.
+
+    Deimos's potion refill begins by teleporting home and waiting for the loading screen. A
+    wizard who is already in his dorm never gets one and the refill waits forever (seen at
+    level 6, the level where Deimos starts buying potions). So nothing of Deimos's runs in
+    the dorm: the wizard is walked to the door first.
+    """
+    if not await is_free(client):
+        return False
+    dorm_fails = state.get("dorm_fails", 0)
+    if time.time() - state.get("dorm_seen", 0) > 120:
+        state["dorm_seen"] = time.time()
+    settle = state["dorm_seen"] + mac_adapter.ZONE_CHANGE_GAP_SECONDS - time.time()
+    if settle > 0:
+        await asyncio.sleep(settle)  # just arrived: let the zone change finish on the server first
+    emit("leaving_dorm", earlier_failures=dorm_fails)
+    # Start from where the game puts a wizard who arrives in the dorm. Walking to the door
+    # from anywhere else can end outside the room (2026-11-23: he stood in the sky past the
+    # floor edge and every retry backed him further out).
+    await client.teleport(XYZ(29.56, 4.14, 0.0))
+    await asyncio.sleep(1)
+    if dorm_fails >= 2:
+        # Still inside after two tries: arrive afresh with the game's own dorm teleport.
+        state["dorm_fails"] = 0
+        await click_window_by_path(client, DORM_BUTTON, True)
+        await asyncio.sleep(6)
+    await client.goto(70.15016174316406, 9.419374465942383)
+    # Deimos then walks backwards, which only leads out of the door if he faces the way he
+    # would after walking here from the arrival point. Coming from anywhere else he backs
+    # into a wall, so the facing is set, not assumed.
+    with contextlib.suppress(Exception):
+        await client.body.write_yaw(utils.calculate_perfect_yaw(XYZ(29.56, 4.14, 0.0), XYZ(70.15, 9.42, 0.0)))
+    started = time.time()
+    while not await client.is_loading() and await client.zone_name() == DORM and time.time() - started < 20:
+        await client.send_key(Keycode.S, 0.1)
+    for _ in range(40):
+        if await client.zone_name() not in (DORM, None) and not await client.is_loading():
+            state["dorm_fails"] = 0
+            return True
+        await asyncio.sleep(0.5)
+    state["dorm_fails"] = dorm_fails + 1
+    emit("leaving_dorm_failed", failures=state["dorm_fails"])
+    return False
+
+
+spell_training.configure(emit=emit, state=state, flags=flags, run_dir=os.path.dirname(os.path.abspath(args.events)),
+                         dorm_button=DORM_BUTTON, leave_dorm=leave_dorm)
+
+
+auto_equip.configure(emit=emit, state=state, flags=flags, run_dir=os.path.dirname(os.path.abspath(args.events)))
+
+
+async def guarded_auto_quest_solo(self, *args_, **kwargs):
+    if await self.client.zone_name() == DORM:
+        await leave_dorm(self.client)
+        return
+    if state.pop("reset_position", False) and await is_free(self.client):
+        # Second restart on the same objective: go home (the world's hub outside Wizard
+        # City) and come back out, so the next attempt does not start from the spot that
+        # led nowhere.
+        await go_to_safety(self.client, await self.client.stats.current_hitpoints(), from_the_hub_too=True)
+        return
+    # Inside a Team Up instance the team is waiting on him and the dorm is not an option:
+    # resting there left him standing still after the live test, so the guard stands aside.
+    if team_up["joining"]:  # walking to the team's fight; Deimos would teleport him there
+        await asyncio.sleep(1)
+        return
+    if not in_team_up_instance(await self.client.zone_name()) and await health_guard(self.client):
+        return
+    if await spell_training.step(self.client):
+        return
+    # After training, so the trainer's window and the spellbook are never open together.
+    if await deck_update.step(self.client):
+        return
+    # The backpack is a page of the same book as the deck, so one after the other.
+    if await auto_equip.step(self.client):
+        return
+    objective = await read_objective(self.client) or ""
+    if WALK_IN_TRANSIT and " in " in objective and not in_objective_zone(await self.client.zone_name(), objective):
+        # Only passing through this zone: walk to its doors instead of jumping onto them.
+        # Team Up's wrapper may sit on the client: put it back afterwards, not drop it.
+        previous_teleport = self.client.__dict__.get("teleport")
+        self.client.teleport = walking_teleport(self.client)
+        try:
+            return await _auto_quest_solo(self, *args_, **kwargs)
+        finally:
+            if previous_teleport is None:
+                self.client.__dict__.pop("teleport", None)
+            else:
+                self.client.teleport = previous_teleport
+    return await _auto_quest_solo(self, *args_, **kwargs)
+
+
+Quester.auto_quest_solo = guarded_auto_quest_solo
+
+# Deimos treats "the quest arrow has no position" as a collect quest and searches the
+# whole zone by teleporting under it point by point. The arrow can also read empty for
+# a moment on an ordinary quest; on 2026-11-22 that sent the wizard on a zone-wide
+# search during "Talk To Olivia Dawnwillow" and the client died in the middle of it.
+# Objectives that always have an arrow do not start that search.
+ARROW_QUEST_PREFIXES = ("talk ", "go to ", "leave ", "enter ")
+_auto_collect_rewrite = Quester.auto_collect_rewrite
+# Off: all three client losses whose last actions are known (2026-11-22 Olivia Dawnwillow,
+# 2026-11-23 22:22Z Triton Avenue, 22:41Z Dark Cave) happened inside this search, a second
+# or two after one of its grid teleports. Until that is understood the wizard does not do
+# it; a quest that truly needs it shows up as a stall instead of a dead client.
+ZONE_SEARCH = os.environ.get("ENGINE_ZONE_SEARCH", "slow") != "off"  # ground points only, in the quest's own zone, paused after each jump
+SEARCH_JUMP_PAUSE = 2.0
+SEARCH_ON_FOOT = os.environ.get("ENGINE_SEARCH_ON_FOOT", "1") == "1"  # runs of teleports are what kills the client
+
+
+COLLECTIBLES_FILE = os.path.join(os.path.dirname(os.path.abspath(args.events)), "collectibles.json")
+
+
+def known_collectibles():
+    try:
+        with open(COLLECTIBLES_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def remember_collectible(zone, wanted, where):
+    known = known_collectibles()
+    spots = known.setdefault(f"{zone}|{wanted}", [])
+    if all(abs(x - where.x) + abs(y - where.y) > 200 for x, y, _ in spots):
+        spots.append([round(where.x, 1), round(where.y, 1), round(where.z, 1)])
+        with contextlib.suppress(OSError):
+            with open(COLLECTIBLES_FILE, "w", encoding="utf-8") as f:
+                json.dump(known, f)
+
+
+async def visit_known_collectibles(quester, client, walker):
+    """Go straight to places where this quest's item has been seen before.
+
+    A search from the zone entrance kept ending in the first duel circle, far from the
+    items (2026-11-24: cogs 18,000 units up the street, four trips, none got there).
+    """
+    wanted = (await quester.get_collect_quest_object_name() or "").strip().lower()
+    spots = known_collectibles().get(f"{await client.zone_name()}|{wanted}", [])
+    here = await client.body.position()
+    for x, y, z in sorted(spots, key=lambda p: (p[0] - here.x) ** 2 + (p[1] - here.y) ** 2):
+        if walker.tried.get((round(x / 100), round(y / 100)), 0) > 3:
+            continue
+        waited = time.time()
+        while not await is_free(client) and time.time() - waited < 300:
+            await asyncio.sleep(0.5)
+        emit("visiting_known_collectible", wanted=wanted, at=[x, y, z])
+        mac_adapter.walk_last_stretch = True
+        try:
+            await type(client).teleport(client, XYZ(x, y, z))
+        finally:
+            mac_adapter.walk_last_stretch = False
+        await asyncio.sleep(3)
+        await collect_by_name(quester, client, walker)
+
+
+class CollectibleTaken(Exception):
+    """Ends a zone search early: the item was found by name and picked up."""
+
+
+async def collect_by_name(quester, client, walker):
+    """Deimos's matcher misses some collectibles that are right there.
+
+    2026-11-24: a cog lay a few hundred units from the wizard, label "COG" on screen, and
+    the search walked past it. Its display name could not be looked up, and the fallback
+    compares the whole object name ("...TritonCog...") to "cog" with a threshold it just
+    fails. Here an object counts when the quest's item word is part of its object name or
+    its display name.
+    """
+    wanted = (await quester.get_collect_quest_object_name() or "").strip().lower()
+    if len(wanted) < 3:
+        return
+    skip = ("player", "wisp", "duelcircle", "basic positional", "basic ambient", "teleportpad")
+    for entity in await client.get_base_entity_list():
+        names = []
+        with contextlib.suppress(Exception):
+            template = await entity.object_template()
+            names.append(str(await template.object_name()))
+            with contextlib.suppress(Exception):
+                names.append(await client.cache_handler.get_langcode_name(await template.display_name()))
+        text = " ".join(n for n in names if n).lower()
+        if not text or any(word in text for word in skip):
+            continue
+        if wanted in text.replace("_", " ").replace("-", " ") or wanted in text:
+            where = await entity.location()
+            emit("collectible_found", wanted=wanted, names=names, at=str(where))
+            remember_collectible(await client.zone_name(), wanted, where)
+            spot = (round(where.x / 100), round(where.y / 100))
+            walker.tried[spot] = walker.tried.get(spot, 0) + 1
+            if walker.tried[spot] > 3:
+                continue
+            # Deimos's collect_entity refuses when a mob is anywhere near ("not safe") and
+            # these cogs lie beside duel circles, so it never tried. Walk up and press X; a
+            # duel on the way is fought by the combat loop and the walk resumes.
+            before = await read_objective(client)
+            walker.collecting = True
+            taken = False
+            try:
+                from src.paths import npc_range_path
+                for attempt in range(3):
+                    waited = time.time()
+                    while not await is_free(client) and time.time() - waited < 300:
+                        await asyncio.sleep(0.5)
+                    here = await client.body.position()
+                    if here.distance(where) > 250:
+                        # One jump straight to it. Walking there proved unreliable (ledges,
+                        # long graph edges); a single jump is the small risk worth taking.
+                        await asyncio.sleep(3)  # not straight out of a duel: that jump was pulled back
+                        mac_adapter.walk_last_stretch = True  # land short of it and walk up, as at zone doors
+                        try:
+                            await type(client).teleport(client, where)
+                        finally:
+                            mac_adapter.walk_last_stretch = False
+                        await asyncio.sleep(4)
+                        back = await client.body.position()
+                        if back.distance(where) > 600 and await is_free(client):
+                            # Landed, then pulled back to where he was: the server does not
+                            # have him where the client shows him (seen with him in the void
+                            # under Triton Avenue). Nothing works from such a spot; start
+                            # over from the dorm, which puts him somewhere real.
+                            emit("teleport_snapped_back", target=str(where), now=str(back))
+                            state.setdefault("travel_tried", {}).clear()
+                            await go_to_safety(client, await client.stats.current_hitpoints(), from_the_hub_too=True)
+                            raise CollectibleTaken()
+                    for _ in range(20):
+                        if await is_visible_by_path(client, npc_range_path):
+                            break
+                        await asyncio.sleep(0.1)
+                    if await is_visible_by_path(client, npc_range_path):
+                        for _ in range(5):
+                            await client.send_key(Keycode.X, 0.1)
+                    await asyncio.sleep(2)
+                    waited = time.time()
+                    while not await is_free(client) and time.time() - waited < 300:
+                        await asyncio.sleep(0.5)
+                    now = await read_objective(client)
+                    if now and before and now != before:
+                        taken = True
+                        break
+            finally:
+                walker.collecting = False
+            emit("collectible_tried", taken=taken, objective=(await read_objective(client) or "")[:60])
+            if taken:
+                raise CollectibleTaken()
+
+
+class NavWalker:
+    """Walks the wizard along the zone's own navigation graph (zone.nav vertices and edges)."""
+
+    def __init__(self, client, vertices, edges):
+        self.client, self.vertices = client, vertices
+        self.links = {i: set() for i in range(len(vertices))}
+        for a, b in edges:
+            if a in self.links and b in self.links:
+                self.links[a].add(b)
+                self.links[b].add(a)
+        self.legs, self.skipped, self.started, self.zone = 0, 0, time.time(), None
+        self.blocked, self.last_jump, self.jumps = 0, 0.0, 0
+        self.on_arrival, self.collecting, self.tried = None, False, {}
+
+    @classmethod
+    async def for_zone(cls, client):
+        from src.teleport_math import load_wad, parse_nav_data
+        wad = await load_wad(await client.zone_name())
+        vertices, edges = parse_nav_data(await wad.get_file("zone.nav"))
+        walker = cls(client, vertices, edges)
+        walker.zone = await client.zone_name()
+        return walker
+
+    def nearest(self, xyz):
+        return min(range(len(self.vertices)), key=lambda i: (self.vertices[i].x - xyz.x) ** 2 + (self.vertices[i].y - xyz.y) ** 2)
+
+    def route(self, start, goal):
+        import heapq
+        best, back, queue = {start: 0.0}, {}, [(0.0, start)]
+        while queue:
+            cost, here = heapq.heappop(queue)
+            if here == goal:
+                break
+            if cost > best.get(here, float("inf")):
+                continue
+            for other in self.links[here]:
+                step = cost + self.vertices[here].distance(self.vertices[other])
+                if step < best.get(other, float("inf")):
+                    best[other], back[other] = step, here
+                    heapq.heappush(queue, (step, other))
+        if goal not in back and goal != start:
+            return None  # not connected in the graph
+        path = [goal]
+        while path[-1] != start:
+            path.append(back[path[-1]])
+        return path[::-1]
+
+    async def leg(self, x, y, z=None):
+        waited = time.time()
+        while not await is_free(self.client) and time.time() - waited < 300:
+            await asyncio.sleep(0.5)  # a duel or a dialogue on the way: the other loops handle it
+        # The health guard runs between quest steps, and a search is one long step. Leave
+        # the search when health is low so the guard can act (2026-11-24: 65 of 675 after
+        # a duel, then walked straight into the next one).
+        if flags["healthGuard"]:
+            maximum = await self.client.stats.max_hitpoints()
+            if maximum > 0 and await self.client.stats.current_hitpoints() / maximum < RECOVER_BELOW:
+                emit("search_left_for_health", health=await self.client.stats.current_hitpoints())
+                raise CollectibleTaken()
+        here = await self.client.body.position()
+        if ((here.x - x) ** 2 + (here.y - y) ** 2) ** 0.5 < 60:
+            return
+        before = ((here.x - x) ** 2 + (here.y - y) ** 2) ** 0.5
+        mac_adapter.trail("walk", start=f"({here.x:.0f},{here.y:.0f})", to=f"({x:.0f},{y:.0f})")
+        await self.client.goto(x, y)
+        self.legs += 1
+        if not await is_free(self.client):
+            return  # pulled into a duel on the way; not the terrain's fault
+        now = await self.client.body.position()
+        after = ((now.x - x) ** 2 + (now.y - y) ** 2) ** 0.5
+        if after > 150 and after > before * 0.6:
+            # A wall or a ledge: the graph says the two points connect, the ground disagrees
+            # (2026-11-24: fourteen walks into the same ledge). One jump over it, never a run
+            # of them.
+            self.blocked += 1
+            mac_adapter.trail("walk_blocked", left=round(after))
+            if time.time() - self.last_jump > 20:
+                self.last_jump = time.time()
+                await type(self.client).teleport(self.client, XYZ(x, y, now.z if z is None else z))
+
+    async def walk_to(self, xyz, *_args, **_kwargs):
+        if await self.client.zone_name() != self.zone:
+            return  # walked through a door: the rest of this search belongs to another zone
+        here = await self.client.body.position()
+        start = self.nearest(here)
+        route = self.route(start, self.nearest(xyz))
+        if route is None or self.vertices[start].distance(here) > 1500:
+            # No known way there on foot. A straight line across the map ends in walls and
+            # doors (2026-11-24: 37,000 units in one leg, out through the Haunted Cave door).
+            # One jump takes him into that part of the zone (never several in a row); the
+            # points after it are then walked.
+            if time.time() - self.last_jump > 20 and await is_free(self.client):
+                self.last_jump = time.time()
+                self.jumps += 1
+                await type(self.client).teleport(self.client, self.vertices[self.nearest(xyz)])
+                await asyncio.sleep(3)
+            else:
+                self.skipped += 1
+            return
+        for index in route:
+            if await self.client.zone_name() != self.zone:
+                return
+            point = self.vertices[index]
+            await self.leg(point.x, point.y, point.z)
+        end = self.vertices[self.nearest(xyz)]
+        if ((end.x - xyz.x) ** 2 + (end.y - xyz.y) ** 2) ** 0.5 < 900:
+            await self.leg(xyz.x, xyz.y)  # the last stretch off the graph, e.g. up to a collectible
+        if self.on_arrival and not self.collecting:
+            await self.on_arrival()
+
+
+def navigator_data(name):
+    """The lines of one of wizsprinter's traversalData files (zoneMap.txt, displayZones.txt)."""
+    key = "navigator_" + name
+    if key not in state:
+        import wizwalker.extensions.wizsprinter.wiz_navigator as navigator
+        state[key] = []
+        with contextlib.suppress(OSError):
+            path = os.path.join(os.path.dirname(os.path.abspath(navigator.__file__)), "traversalData", name)
+            with open(path, encoding="utf-8", errors="replace") as f:
+                state[key] = f.readlines()
+    return state[key]
+
+
+def known_travel_zones(zone):
+    """The zones of the world `zone` is in that the navigator's map lists."""
+    return worlds.travel_zones(navigator_data("zoneMap.txt"), worlds.world_of(zone))
+
+
+def display_zones():
+    if "display_zones" not in state:
+        state["display_zones"] = worlds.parse_display_zones(navigator_data("displayZones.txt"))
+    return state["display_zones"]
+
+
+def in_objective_zone(zone, objective):
+    """True when the objective's place ("... in Haunted Cave") is the zone he stands in.
+
+    Inside a building the zone is a numbered part of the street ("WC_HauntedCave_T1"), and
+    a building is never only passed through, so every interior counts as the objective's.
+    (2026-11-25: Lord Nightshade's cave counted as a street to pass through, and he walked
+    into its wall for minutes instead of teleporting to the boss.) Any world's prefix is
+    dropped from the zone's name, and its display name counts too ("the oasis" for KT_Hub).
+    """
+    if "/Interiors/" in (zone or ""):
+        return True
+    return worlds.zone_named_in(zone, objective, display_zones())
+
+
+def walking_teleport(client):
+    """A stand-in for client.teleport that walks along the zone's navigation graph.
+
+    Used while passing through zones on the way to an objective. Every teleport is a small
+    chance of losing the client, and the jumps onto zone doors were the worst of them: on
+    r815378 the jump to Olde Town's door killed the client twice running (2026-11-25), and
+    three losses on 11-24 came from the jump to Ravenwood's. Walking takes longer and has
+    never cost a client. Where the graph has no way there, the jump lands short of the
+    target and walks the last stretch.
+    """
+    walkers = {}
+
+    async def walk(xyz, *_args, **_kwargs):
+        zone = await client.zone_name()
+        # ENGINE_TRANSIT overrides; otherwise transit follows the travel mode the user picked.
+        transit = os.environ.get("ENGINE_TRANSIT") or ("walk" if travel.mode() == "walk" else "jump")
+        if transit == "jump":
+            # The user's choice (2026-11-25): teleporting is far faster than walking without a
+            # mount. The jump lands short of the door it aims at and walks the last steps in,
+            # which is what made the Ravenwood door safe on 11-24.
+            mac_adapter.walk_last_stretch = True
+            try:
+                await type(client).teleport(client, xyz)
+            finally:
+                mac_adapter.walk_last_stretch = False
+            # The landing short of a door can fail: twice on 2026-11-25 at the Commons' gate to
+            # the Shopping District he ended up against a wall and stayed there. Then the rest
+            # of the way is walked along the graph.
+            try:
+                stranded = (await client.zone_name() == zone and not await client.is_loading()
+                            and not await client.in_battle() and (await client.body.position()).distance(xyz) > 600)
+            except Exception:
+                stranded = False
+            if not stranded:
+                return
+            mac_adapter.trail("transit_walks_the_rest", zone=zone, to=f"({xyz.x:.0f},{xyz.y:.0f})")
+        try:
+            if zone not in walkers:
+                walkers[zone] = await NavWalker.for_zone(client)
+            walker = walkers[zone]
+            here = await client.body.position()
+            start = walker.nearest(here)
+            route = walker.route(start, walker.nearest(xyz))
+            if route is not None and walker.vertices[start].distance(here) <= 1500:
+                if state.setdefault("transit_walks", 0) < 5:
+                    emit("walking_through", zone=zone, to=[round(xyz.x), round(xyz.y), round(xyz.z)], legs=len(route))
+                state["transit_walks"] += 1
+                for index in route:
+                    if await client.zone_name() != zone:
+                        return
+                    point = walker.vertices[index]
+                    await walker.leg(point.x, point.y, point.z)
+                if await client.zone_name() == zone:
+                    await walker.leg(xyz.x, xyz.y, xyz.z)  # the last steps, into a door if there is one
+                return
+        except CollectibleTaken:
+            return  # health is low: the guard takes over on the next quest step
+        except Exception as exc:
+            mac_adapter.trail("walk_failed", zone=zone, error=type(exc).__name__)
+        mac_adapter.walk_last_stretch = True
+        try:
+            await type(client).teleport(client, xyz)
+        finally:
+            mac_adapter.walk_last_stretch = False
+
+    return walk
+
+
+async def travel_to_quest_zone(client, objective):
+    """A collect quest has no arrow, so nothing in Deimos's questing leads to its zone.
+
+    wizsprinter's navigator (the one behind Deimos's zone commands) knows the way between
+    zones; it is asked for the zone the objective names ("... in Triton Avenue"), looked up
+    among the zones of the world he is in. A zone in another world is never asked for: the
+    navigator would walk to the Spiral door and use it.
+    """
+    place = objective.split(" in ")[-1].split("(")[0].split("<")[0].strip()
+    if not place or time.time() - state.get("travel_tried", {}).get(place, 0) < 300:
+        return
+    zone = await client.zone_name()
+    if zone not in known_travel_zones(zone):
+        # From a zone its map does not list (the library, a cave) the navigator presses the
+        # go-home key over and over, straight through the loading screen, and the zone
+        # change never completes (2026-11-24, twice). Start from the dorm instead (the
+        # world's hub outside Wizard City): the way from there is on its map.
+        if time.time() - state.get("travel_via_dorm", 0) > 120 and await is_free(client):
+            state["travel_via_dorm"] = time.time()
+            emit("travel_via_dorm", start=zone)
+            await go_to_safety(client, await client.stats.current_hitpoints(), from_the_hub_too=True)
+        return
+    state.setdefault("travel_tried", {})[place] = time.time()
+    target = worlds.zone_for_place(display_zones(), worlds.world_of(zone), place)
+    if target is None:
+        emit("travel_to_quest_zone_unknown", place=place, zone=zone)
+        return
+    emit("travel_to_quest_zone", place=place, start=zone, target=target)
+    from wizwalker.extensions.wizsprinter.wiz_navigator import toZone
+    result = None
+    previous_teleport = client.__dict__.get("teleport")  # Team Up's wrapper, if installed
+    client.teleport = walking_teleport(client)
+    try:
+        result = await asyncio.wait_for(toZone([client], target), 600)
+    except (asyncio.TimeoutError, KeyboardInterrupt, Exception) as exc:
+        if asyncio.current_task().cancelling():
+            raise asyncio.CancelledError() from None
+        result = type(exc).__name__
+    finally:
+        # Also on a cancellation (a stall restart or a stop): left on, every later
+        # teleport of the run would walk.
+        if previous_teleport is None:
+            client.__dict__.pop("teleport", None)
+        else:
+            client.teleport = previous_teleport
+    emit("travel_to_quest_zone_done", place=place, result=result, zone=await client.zone_name())
+
+
+async def guarded_auto_collect_rewrite(self, client):
+    objective = (await read_objective(client) or "").lower()
+    plain_defeat = objective.startswith("defeat ") and " collect " not in objective
+    zone = await client.zone_name() or ""
+    # "WC_Triton" in "... in Triton Avenue", "KT_Hub" by its name "the oasis"; a building of
+    # the street is not the street.
+    in_quest_zone = worlds.zone_named_in(zone, objective, display_zones(), numbered_parts=False)
+    if objective.startswith(ARROW_QUEST_PREFIXES) or plain_defeat or not ZONE_SEARCH or not in_quest_zone:
+        # Deimos searches whatever zone the wizard stands in; searching Ravenwood for
+        # cogs that lie in Triton Avenue only adds risk.
+        if state.get("search_skip_reported") != (objective, zone):
+            state["search_skip_reported"] = (objective, zone)
+            emit("zone_search_skipped", objective=objective, zone=zone, in_quest_zone=in_quest_zone)
+        if ZONE_SEARCH and not in_quest_zone and " in " in objective and not (objective.startswith(ARROW_QUEST_PREFIXES) or plain_defeat):
+            await travel_to_quest_zone(client, objective)
+        await asyncio.sleep(2)
+        return
+    emit("zone_search", objective=objective, zone=zone)
+    # Experiment and precaution in one: the losses came a second or two after a search
+    # jump, with the scan of everything nearby started at once. Let the place load first.
+    # Five client losses in a row happened a few jumps into this search, whatever the points
+    # and the pace (2026-11-23/24). So the search does not jump at all: for its duration the
+    # client's teleport is replaced by walking along the zone's navigation graph, the way a
+    # player would cover the street. Slower, and nothing a player's client is not built for.
+    if not SEARCH_ON_FOOT:
+        # With teleports made by direct placement (mac_adapter, 2026-11-24) the search jumps
+        # again, onto ground points only and with a pause after each jump.
+        mac_adapter.after_teleport_pause = SEARCH_JUMP_PAUSE
+        started = time.time()
+        try:
+            return await _auto_collect_rewrite(self, client)
+        finally:
+            mac_adapter.after_teleport_pause = 0.0
+            emit("zone_search_done", on_foot=False, seconds=round(time.time() - started))
+    walker = await NavWalker.for_zone(client)
+    walker.on_arrival = lambda: collect_by_name(self, client, walker)
+    # Another wrapper may already sit on this client (Team Up installs one); it is put
+    # back afterwards rather than dropped along with the walker.
+    previous_teleport = client.__dict__.get("teleport")
+    client.teleport = walker.walk_to
+    try:
+        await collect_by_name(self, client, walker)  # it may already be in sight
+        await visit_known_collectibles(self, client, walker)
+        return await _auto_collect_rewrite(self, client)
+    except CollectibleTaken:
+        return
+    finally:
+        if previous_teleport is None:
+            client.__dict__.pop("teleport", None)
+        else:
+            client.teleport = previous_teleport
+        emit("zone_search_done", on_foot=True, legs=walker.legs, blocked=walker.blocked, jumps=walker.jumps, unreachable=walker.skipped, seconds=round(time.time() - walker.started))
+
+
+# The search visits each point 550 units under the ground "to avoid pull / detection".
+# Under this runtime a wizard below the map is exactly where the client is fragile, so
+# the points are raised by the same amount and the search stays on the surface.
+_get_zone_chunks = Quester.get_zone_chunks
+
+
+async def surface_zone_chunks(self):
+    """Search points that are real walkable ground.
+
+    Deimos lays a grid over the zone's bounding box at height 0 and teleports to every cell,
+    most of which are off the map. Each of the client losses whose last actions are known
+    came a second or two after one of those jumps. Here every cell is replaced by the
+    zone's own navigation point nearest to it, cells with no ground nearby are dropped,
+    and the list is ordered so each jump is to the nearest point not yet visited.
+    """
+    from src.teleport_math import parse_nav_data
+    cells = await _get_zone_chunks(self)
+    wad = await self.load_wad(await self.client.zone_name())
+    vertices, _ = parse_nav_data(await wad.get_file("zone.nav"))
+    points = []
+    for cell in cells:
+        near = min(vertices, key=lambda v: (v.x - cell.x) ** 2 + (v.y - cell.y) ** 2, default=None)
+        if near is None or ((near.x - cell.x) ** 2 + (near.y - cell.y) ** 2) ** 0.5 > 3200:
+            continue
+        if all(near.distance(other) > 800 for other in points):
+            points.append(near)
+    ordered, here = [], await self.client.body.position()
+    while points:
+        nearest = min(points, key=lambda v: v.distance(here))
+        points.remove(nearest)
+        ordered.append(nearest)
+        here = nearest
+    emit("zone_search_points", cells=len(cells), on_ground=len(ordered))
+    return [XYZ(point.x, point.y, point.z + 550) for point in ordered]  # Deimos subtracts 550 again
+
+
+Quester.get_zone_chunks = surface_zone_chunks
+
+
+Quester.auto_collect_rewrite = guarded_auto_collect_rewrite
+
+
+# Deimos's potion refill has four waits with no limit: the teleport home, the vendor's
+# shop opening, the potion count going up (it never does without the gold for one), and
+# the recall afterwards (it never happens without a mark). On 2026-11-22 the wizard stood
+# at the vendor pressing Fill All and Buy until the engine was stopped by hand. The trip
+# now gets a time limit, and after a failed trip potions are left alone for a while.
+POTION_TRIP_SECONDS = 120
+POTION_RETRY_SECONDS = 20 * 60
+HUB = "WizardCity/WC_Hub"
+POTION_GOLD_STEP = 100
+POTION_MEMORY = os.path.join(os.path.dirname(os.path.abspath(args.events)), "potion-backoff.json")
+_refill_potions = deimos_utils.refill_potions
+
+
+async def bounded_refill_potions(client, mark=False, recall=True, original_zone=None):
+    if time.time() < state.get("potions_retry_at", 0):
+        return
+    # A trip that failed for lack of gold is not repeated until there is clearly more gold.
+    # The amount is kept in a file so a restart of the engine does not forget it.
+    with contextlib.suppress(Exception):
+        with open(POTION_MEMORY, encoding="utf-8") as f:
+            short_at = json.load(f).get("gold")
+        if short_at is not None and await client.stats.current_gold() < short_at + POTION_GOLD_STEP:
+            state["potions_retry_at"] = time.time() + 60
+            return
+    before = await client.stats.potion_charge()
+    started_in = await client.zone_name()
+    if started_in == HUB:
+        recall = False  # as Deimos's own auto_potions_force_buy does: there is nowhere to recall to
+    emit("potion_trip", potions=before, zone=started_in, recall=recall)
+    try:
+        await asyncio.wait_for(_refill_potions(client, mark=mark, recall=recall, original_zone=original_zone),
+                               POTION_TRIP_SECONDS)
+        emit("potion_trip_done", potions=await client.stats.potion_charge())
+        with contextlib.suppress(OSError):
+            os.remove(POTION_MEMORY)
+        return
+    except (asyncio.TimeoutError, KeyboardInterrupt) as exc:
+        # buy_potions turns every failure, a cancellation included, into KeyboardInterrupt.
+        if asyncio.current_task().cancelling():
+            raise asyncio.CancelledError() from None
+        failure = type(exc).__name__
+    state["potions_retry_at"] = time.time() + POTION_RETRY_SECONDS
+    seen = {"failure": failure}
+    with contextlib.suppress(Exception):
+        seen.update(potions=await client.stats.potion_charge(), max=await client.stats.potion_max(),
+                    gold=await client.stats.current_gold(), zone=await client.zone_name(),
+                    shop_open=await is_visible_by_path(client, potion_shop_base_path))
+    with contextlib.suppress(Exception):
+        shop = await get_window_from_path(client.root_window, potion_shop_base_path)
+        if shop:
+            seen["shop_windows"] = [await child.name() for child in await shop.children()][:30]
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(exit_menus(client, [potion_exit_path]), 10)
+    if seen.get("potions", 1) < 1 and "gold" in seen:
+        with contextlib.suppress(OSError):
+            with open(POTION_MEMORY, "w", encoding="utf-8") as f:
+                json.dump({"gold": seen["gold"]}, f)
+    emit("potion_trip_gave_up", retry_in_minutes=POTION_RETRY_SECONDS // 60, needs_gold_above=seen.get("gold", 0) + POTION_GOLD_STEP, **seen)
+    if mark and recall and not worlds.same_world(await client.zone_name(), started_in):
+        # The trip left another world for the Commons and stopped before Deimos's Recall.
+        # Without it he would stay in Wizard City, and only the Spiral door leads back.
+        await recall_to_mark(client, started_in)
+
+
+async def recall_to_mark(client, wanted):
+    """The game's Recall (Page Up): back to the mark the potion trip set in `wanted`'s world."""
+    for _ in range(3):
+        zone = await client.zone_name()
+        await client.send_key(Keycode.PAGE_UP, 0.1)
+        for _ in range(40):
+            await asyncio.sleep(0.5)
+            if await client.zone_name() not in (zone, None) and not await client.is_loading():
+                break
+        if worlds.same_world(await client.zone_name(), wanted):
+            emit("potion_trip_recalled", zone=await client.zone_name())
+            return True
+    emit("potion_trip_recall_failed", zone=await client.zone_name(), wanted=wanted)
+    return False
+
+
+POTION_BUY_SECONDS = 30  # at the vendor; the walk there is covered by the trip limit
+_buy_potions = deimos_utils.buy_potions
+
+
+async def bounded_buy_potions(client, recall=True, original_zone=None):
+    await asyncio.wait_for(_buy_potions(client, recall, original_zone=original_zone), POTION_BUY_SECONDS)
+
+
+deimos_utils.buy_potions = bounded_buy_potions
+deimos_utils.refill_potions = bounded_refill_potions
+questing_module.refill_potions = bounded_refill_potions
+
+
+class UpstreamInterrupt(Exception):
+    """Deimos raised KeyboardInterrupt from inside one of the loops."""
+
+
+async def contained(loop):
+    """Keep a KeyboardInterrupt raised by Deimos inside the task that raised it.
+
+    asyncio lets KeyboardInterrupt straight out of the event loop. When that happened
+    during a stop, the engine died with every hook still in the game client, and the
+    game had to be restarted before anything could attach again.
+    """
+    try:
+        return await loop
+    except KeyboardInterrupt as exc:
+        if asyncio.current_task().cancelling():
+            raise asyncio.CancelledError() from None
+        raise UpstreamInterrupt("Deimos raised KeyboardInterrupt") from exc
+
+
+async def cancel_all(tasks, patience=20.0) -> bool:
+    """Cancel and wait. Deimos has bare `except:` blocks that can swallow one cancellation, so ask again."""
+    pending = {task for task in tasks if not task.done()}
+    deadline = time.time() + patience
+    while pending and time.time() < deadline:
+        for task in pending:
+            task.cancel()
+        _, pending = await asyncio.wait(pending, timeout=2)
+    for task in tasks:
+        if task.done() and not task.cancelled():
+            task.exception()  # looked at, so asyncio does not log it as never retrieved
+    return not pending
+
+
+# "Stuck" is decided by the watchdog and acted on by the session: every loop is started
+# afresh, not questing alone, because the wait that never ends can be in any of them.
+# The limits and the escalation (restart the loops, then the game) are in stuck_policy.py.
+STUCK_SHOWN_SECONDS = 20
+STUCK_RESTARTS_BEFORE_FAILED = stuck_policy.RESTARTS_BEFORE_FAILED
+stuck = {"text": None, "failed": False, "at": 0.0, "count": 0, "objective": None, "game_restarts": 0}
+
+
+def notify(text):
+    """A line for the front end to show as a macOS notification."""
+    state["notice"] = {"id": time.time(), "text": text}
+
+
+GAME_LOG = r"C:\ProgramData\KingsIsle Entertainment\Wizard101\Bin\WizardClient.log"
+
+
+def keep_game_log():
+    """The game starts a new log at every launch, so the end of a dead client's log is saved first."""
+    try:
+        with open(GAME_LOG, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 400_000))
+            tail = f.read()
+        name = "lost-" + time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + ".log"
+        with open(os.path.join(os.path.dirname(os.path.abspath(args.events)), name), "wb") as out:
+            out.write(tail)
+        return name
+    except OSError:
+        return None
+
+
+QUIET_REALM = os.environ.get("ENGINE_QUIET_REALM", "1") == "1"
+REALM_LOAD = ("perfect", "normal", "busy", "crowded", "full")
+
+
+async def go_to_quiet_realm(client):
+    """Once per login: move to the least crowded realm on the list, or the last one.
+
+    The steps are Deimos's own (its multi-client questing sends everyone to one realm):
+    the spell book's Realms page, a realm button, Go To Realm. Asked for by the user on
+    2026-11-24: fewer players around means fewer popups and less loading on arrival.
+    """
+    from src.paths import check_spellbook_open_path, close_spellbook_path
+    if not await is_free(client):
+        return
+    started = time.time()
+    while not await is_visible_by_path(client, check_spellbook_open_path) and time.time() - started < 10:
+        await client.send_key(Keycode.ESC, 0.1)
+        await asyncio.sleep(0.4)
+    seen = []
+    try:
+        for _ in range(3):
+            with contextlib.suppress(ValueError):
+                await client.mouse_handler.click_window_with_name("RealmsButton")
+            await asyncio.sleep(0.3)
+        for index in range(0, 24):
+            for button in await client.root_window.get_windows_with_name(f"btnRealm{index}"):
+                if not await button.is_visible():
+                    continue
+                texts = []
+                pending = [button]
+                while pending and len(texts) < 6:
+                    window = pending.pop()
+                    with contextlib.suppress(Exception):
+                        text = (await window.maybe_text()).replace("<center>", "").replace("</center>", "").strip()
+                        if text:
+                            texts.append(text)
+                    with contextlib.suppress(Exception):
+                        pending.extend(await window.children())
+                seen.append((index, button, " | ".join(texts)))
+        if not seen:
+            emit("quiet_realm", result="no realm buttons found")
+            return
+
+        def load(entry):
+            words = entry[2].lower()
+            return next((rank for rank, word in enumerate(REALM_LOAD) if word in words), len(REALM_LOAD))
+
+        known = [entry for entry in seen if load(entry) < len(REALM_LOAD)]
+        choice = min(known, key=lambda entry: (load(entry), -entry[0])) if known else seen[-1]
+        emit("quiet_realm", realms=[(i, t) for i, _, t in seen], chosen=choice[0], chosen_text=choice[2])
+        for _ in range(3):
+            await client.mouse_handler.click_window(choice[1])
+            await asyncio.sleep(0.2)
+        for _ in range(3):
+            if await client.is_loading():
+                break
+            with contextlib.suppress(ValueError):
+                await client.mouse_handler.click_window_with_name("btnGoToRealm")
+            await asyncio.sleep(0.6)
+        await asyncio.sleep(2)
+        waited = time.time()
+        while await client.is_loading() and time.time() - waited < 60:
+            await asyncio.sleep(0.25)
+    finally:
+        with contextlib.suppress(Exception):
+            if await is_visible_by_path(client, close_spellbook_path):
+                await click_window_by_path(client, close_spellbook_path, True)
+
+
+TEAM_UP_BUTTON = ["WorldView", "NPCRangeWin", "imgBackground", "TeamUpButton"]
+TEAM_UP_HOLD_FILE = os.path.join(os.path.dirname(os.path.abspath(args.events)), "hold_at_team_up")
+TEAM_UP_HOLD_SECONDS = 180
+
+
+async def watch_team_up(client, key_name):
+    """Runs before every key. Reports a sigil that offers Team Up, and can hold the X that enters it.
+
+    Asked for on 2026-11-24 so the Team Up work can take over at the right moment: with the
+    file run/hold_at_team_up present, X is held back for up to three minutes (or until the
+    engine is told to stop) once the Team Up button is on screen.
+    """
+    if key_name != "X" or not await is_visible_by_path(client, TEAM_UP_BUTTON):
+        return
+    spot = (await client.zone_name(), await read_objective(client))
+    if state.get("team_up_seen") != spot:
+        state["team_up_seen"] = spot
+        hold = os.path.exists(TEAM_UP_HOLD_FILE)
+        emit("team_up_available", zone=spot[0], objective=(spot[1] or "")[:80], holding=hold)
+        notify("A Team Up sigil is in front of your wizard" + (": waiting before entering." if hold else "."))
+        waited = time.time()
+        while hold and state["stop"] is None and not os.path.exists(args.stop) and time.time() - waited < TEAM_UP_HOLD_SECONDS \
+                and os.path.exists(TEAM_UP_HOLD_FILE):
+            await asyncio.sleep(0.5)
+        if hold and (state["stop"] is not None or os.path.exists(args.stop)):
+            raise asyncio.CancelledError()  # stopping: do not enter
+
+
+mac_adapter.before_key = watch_team_up
+
+
+def request_stop(reason):
+    if state["stop"] is None:
+        state["stop"] = reason
+        emit("stop_requested", reason=reason)
+
+
+async def init_client_attrs(client):
+    """Deimos._init_client_attrs for a solo client."""
+    client.combat_status = flags["combat"]
+    client.questing_status = flags["questing"]
+    client.sigil_status = False
+    client.auto_pet_status = False
+    client.feeding_pet_status = False
+    client.use_team_up = False
+    client.dance_hook_status = False
+    client.entity_detect_combat_status = False
+    client.invincible_combat_timer = False
+    client.just_entered_combat = None
+    client.just_left_combat = False
+    client.helper_clients = []
+    client.client_being_helped = None
+    client.original_location_before_combat = None
+    client.duel_circle_joinable = True
+    client.in_solo_zone = False
+    client.wizard_name = None
+    client.character_level = await client.stats.reference_level()
+    client.discard_duplicate_cards = True
+    client.kill_minions_first = False
+    client.automatic_team_based_combat = False
+    client.latest_drops = ""
+    client.combat_config = default_config
+    client.use_potions = flags["potions"]
+    client.buy_potions = flags["potions"]
+    client.client_to_follow = None
+    client.in_combat = False
+    install_team_up(client)
+
+
+# Team Up after a loss. Not in Deimos: its questing always presses X at a sigil, and
+# its use_team_up setting is read only by Auto Sigil farming (src/sigil.py). The
+# user's rule is solo play, with this one opt-in exception: once the wizard has lost
+# a duel, the next sigil on the same objective is entered through the game's Team Up
+# button. If no team forms within TEAM_UP_WAIT the queue is left and he goes in alone.
+# Deimos's own team_up waits for a team forever.
+TEAM_UP_BUTTON = ["WorldView", "NPCRangeWin", "imgBackground", "TeamUpButton"]  # Deimos src/paths.py
+TEAM_UP_CONFIRM = ["WorldView", "TeamUpConfirmationWindow", "TeamUpConfirmationBackground", "TeamUpButton"]
+TEAM_UP_WAIT = 300
+TEAM_UP_ARMED_FOR = 45 * 60
+TEAM_UP_JOIN_FIGHT_FOR = 180
+team_up = {"armed": None, "waiting": False, "status": None, "instance": None, "task": None,
+           "joining": False, "largest_team": None, "sigil": None, "tried": set()}
+if args.team_up_lost_to:
+    # A loss under an engine that came before this one (the main run hands the game over
+    # right after losing to a boss). Arms Team Up exactly as note_duel_outcome would have.
+    team_up["armed"] = {"objective": args.team_up_lost_to, "at": time.time(), "zone": None}
+
+
+def in_team_up_instance(zone) -> bool:
+    """True while the wizard is still inside the instance a Team Up loaded him into."""
+    if team_up["instance"] and zone not in (team_up["instance"], None):
+        emit("team_up_instance_left", instance=team_up["instance"], zone=zone)
+        team_up["instance"] = None
+    return bool(team_up["instance"]) and zone == team_up["instance"]
+
+
+async def join_team_fight(client, teammates):
+    """After a Team Up loads in, go to the fight instead of waiting at the entrance.
+
+    Live test 2026-11-23: the team loaded into Bastilla Gravewynd's instance and Wizard stood
+    at the entrance until the user walked him in. Teammates usually start the duel at the
+    boss; touching that duel circle joins it. The target is the nearest mob (Deimos's Auto
+    Sigil does the same after entering), then the quest marker, which points at the boss.
+
+    With other wizards in the team (the Team Up count was 2/4 or more), he walks there, as
+    the user asked: teleporting in front of real players gives the bot away. Teleport is the
+    fallback when walking has not got him into the duel after two tries, and the normal way
+    when he is alone.
+    """
+    team_up["status"] = "Walking to the Team Up fight" if teammates else "Going to the fight"
+    started = time.time()
+    attempt = 0
+    while time.time() - started < TEAM_UP_JOIN_FIGHT_FOR and state["stop"] is None and (flags["questing"] or team_up.get("test")):
+        if await client.in_battle():
+            emit("team_up_fight_joined", seconds=round(time.time() - started), attempts=attempt)
+            return True
+        if not await is_free(client):
+            await asyncio.sleep(0.5)
+            continue
+        attempt += 1
+        walk = teammates and attempt <= 2
+        target, via = None, "closest mob"
+        with contextlib.suppress(Exception):
+            sprinter = SprintyClient(client)
+            mob = await sprinter.find_closest_of_entities(await sprinter.get_mobs())
+            target = await mob.location() if mob else None
+        if target is None or attempt % 3 == 0:
+            with contextlib.suppress(Exception):
+                target, via = await client.quest_position.position(), "quest marker"
+        moved = False
+        if target is not None:
+            with contextlib.suppress(Exception):
+                if walk:
+                    # goto holds W for distance/speed; it is not cancelled (that could leave W
+                    # held down). A duel pull mid-walk just ends the walk inside the duel.
+                    await client.goto(target.x, target.y)
+                else:
+                    await client.teleport(target)
+                moved = True
+        emit("team_up_go_to_fight", attempt=attempt, via=via, how="walk" if walk else "teleport", moved=moved)
+        for _ in range(6):  # step forward so the duel circle takes him in
+            if await client.in_battle():
+                break
+            await client.send_key(Keycode.W, 0.1)
+            await asyncio.sleep(0.4)
+        await asyncio.sleep(1.5)
+    emit("team_up_fight_not_found", seconds=round(time.time() - started), attempts=attempt)
+    return False
+
+
+async def note_duel_outcome(client, before):
+    """Called after every duel. A loss sends the wizard out of the instance with almost no health."""
+    for _ in range(30):  # a loss is followed by a loading screen out of the dungeon
+        if not await client.is_loading():
+            break
+        await asyncio.sleep(0.5)
+    await asyncio.sleep(1)
+    health = await client.stats.current_hitpoints()
+    maximum = await client.stats.max_hitpoints()
+    zone = await client.zone_name()
+    lost = health <= max(1, maximum * 0.05) or (zone not in (before["zone"], None) and health < maximum * 0.5)
+    if not lost:
+        return
+    team_up["armed"] = {"objective": before["objective"], "at": time.time(), "zone": zone}
+    team_up["tried"].clear()
+    team_up["landing_failures"] = 0
+    emit("duel_lost", objective=before["objective"], zone_before=before["zone"], zone_after=zone,
+         health=health, team_up_armed=flags["teamUpAfterLoss"])
+
+
+def trail_team_up(kind, **data):
+    with contextlib.suppress(Exception):
+        mac_adapter.trail("team_up_" + kind, **data)
+
+
+def team_up_armed_for(objective):
+    armed = team_up["armed"]
+    if not armed or time.time() - armed["at"] > TEAM_UP_ARMED_FOR:
+        return False
+    same = (armed["objective"] or "").split("<")[0].strip() == (objective or "").split("<")[0].strip()
+    return same and bool(objective)
+
+
+async def team_up_windows(client):
+    """Names of visible windows that mention Team Up, for the log: the cancel path is unverified."""
+    names = []
+    with contextlib.suppress(Exception):
+        pending = [client.root_window]
+        while pending and len(names) < 40:
+            window = pending.pop()
+            for child in await window.children():
+                if not await child.is_visible():
+                    continue
+                name = await child.name()
+                if "team" in name.lower():
+                    names.append(name)
+                pending.append(child)
+    return names
+
+
+TEAM_COUNT = re.compile(r"\b([1-4])\s*/\s*([2-4])\b")
+
+
+async def team_up_texts(client):
+    """Text of every visible window inside a window whose name mentions Team Up."""
+    texts = []
+    with contextlib.suppress(Exception):
+        pending, inside = [(w, False) for w in await client.root_window.children()], []
+        seen = 0
+        while pending and seen < 600:
+            window, teamed = pending.pop()
+            seen += 1
+            if not await window.is_visible():
+                continue
+            teamed = teamed or "team" in (await window.name()).lower()
+            if teamed:
+                with contextlib.suppress(Exception):
+                    text = (await window.maybe_text()).strip()
+                    if text:
+                        texts.append(text)
+            pending.extend((c, teamed) for c in await window.children())
+    return texts
+
+
+async def team_up_count(client):
+    """(joined, size) from the game's Team Up window, such as 1/4, or None if it shows none."""
+    for text in await team_up_texts(client):
+        match = TEAM_COUNT.search(text.replace("<center>", "").replace("</center>", ""))
+        if match:
+            return int(match.group(1)), int(match.group(2))
+    return None
+
+
+async def leave_team_up_queue(client):
+    """Best effort: click a visible cancel or leave button inside a Team Up window."""
+    with contextlib.suppress(Exception):
+        pending = [w for w in await client.root_window.children() if "team" in (await w.name()).lower()]
+        while pending:
+            window = pending.pop()
+            for child in await window.children():
+                if not await child.is_visible():
+                    continue
+                name, text = (await child.name()).lower(), ""
+                with contextlib.suppress(Exception):
+                    text = (await child.maybe_text()).lower()
+                if any(word in name or word in text for word in ("cancel", "leave", "quit")):
+                    await client.mouse_handler.click_window(child)
+                    return name
+                pending.append(child)
+    return None
+
+
+async def start_team_up(client, original_send_key) -> bool:
+    """Press the sigil's Team Up button and hand the wait to a background task.
+
+    Returns at once, like the X press it replaces. Deimos's sigil step presses X and then
+    waits for a loading screen; in the live test of 2026-11-23 the X press was held until
+    the team had already loaded in, so that wait never ended and questing hung (Wizard
+    stood in the instance until the user walked him to the fight). Now the loading screen
+    comes while Deimos is watching for it, whether a team forms or he enters alone.
+    """
+    if team_up["waiting"] or team_up.get("starting"):
+        return True  # live run 8: the button watcher and the walk-up both pressed it at once
+    team_up["starting"] = True  # set before the first await, so a second caller sees it
+    try:
+        return await _start_team_up(client, original_send_key)
+    finally:
+        team_up["starting"] = False
+
+
+async def _start_team_up(client, original_send_key) -> bool:
+    zone = await client.zone_name()
+    objective = team_up["armed"]["objective"]
+    await click_window_by_path(client, TEAM_UP_BUTTON, True)
+    await asyncio.sleep(0.5)
+    if await is_visible_by_path(client, TEAM_UP_CONFIRM):
+        await click_window_by_path(client, TEAM_UP_CONFIRM, True)
+    team_up["armed"] = None  # one try per loss: if it fails he enters alone, and a second loss arms it again
+    team_up.update(waiting=True, status="Waiting for a Team Up")
+    if team_up.get("test"):
+        notify("Team Up test: your wizard is waiting for a team.")
+    else:
+        notify("Your wizard lost to this boss, so he joined Team Up for the rematch. He goes in alone if no team forms in 5 minutes.")
+    emit("team_up_queue", zone=zone, objective=objective, windows=await team_up_windows(client))
+    team_up["task"] = asyncio.create_task(contained(team_up_wait(client, zone, original_send_key)), name="team_up_wait")
+    return True
+
+
+async def team_up_wait(client, zone, original_send_key):
+    """Wait for the team to load in, then make sure he reaches the fight; or give up and enter alone."""
+    started = time.time()
+    last_count, texts_logged = None, False
+    team_up["largest_team"] = None
+    limit = TEAM_UP_WAIT * (2 if team_up.get("test") else 1)
+    try:
+        while time.time() - started < limit:
+            # The tracker in the app shows how full the team is (user, 2026-11-23: "1/4").
+            count = await team_up_count(client)
+            if count:
+                team_up["largest_team"] = max(team_up.get("largest_team") or 0, count[0])
+            if count != last_count:
+                last_count = count
+                emit("team_up_count", joined=count[0] if count else None, size=count[1] if count else None)
+            if count is None and not texts_logged and time.time() - started > 3:
+                texts_logged = True  # the count's window is not known yet: log what Team Up shows
+                emit("team_up_texts", texts=(await team_up_texts(client))[:20])
+            left_s = int(TEAM_UP_WAIT - (time.time() - started))
+            team_up["status"] = (f"Team Up: {count[0]}/{count[1]} wizards" if count else "Waiting for a Team Up") + \
+                f" · going in alone in {left_s // 60}:{left_s % 60:02d}"
+            if state["stop"] is not None or not (flags["questing"] or team_up.get("test")) or not flags["teamUpAfterLoss"]:
+                left = await leave_team_up_queue(client)
+                emit("team_up_cancelled", waited=round(time.time() - started), left_with=left)
+                return
+            if await client.is_loading() or await client.zone_name() not in (zone, None):
+                while await client.is_loading():
+                    await asyncio.sleep(0.2)
+                team_up["instance"] = await client.zone_name()
+                emit("team_up_joined", zone=team_up["instance"], waited=round(time.time() - started),
+                     health=await client.stats.current_hitpoints())
+                # A Team Up only loads once others have joined, so there are always teammates.
+                # The count read in the queue is not the team size (live run 8 showed 1/3,
+                # then 1/2, and he still loaded in with a team), so it is not used here.
+                # With teammates, questing is held (it would teleport) and he walks to their fight.
+                teammates = True
+                team_up["joining"] = teammates
+                try:
+                    await join_team_fight(client, teammates)
+                finally:
+                    team_up["joining"] = False
+                return
+            await asyncio.sleep(0.5)
+        left = await leave_team_up_queue(client)
+        emit("team_up_gave_up", waited=round(time.time() - started), left_with=left,
+             windows=await team_up_windows(client))
+        if team_up.get("test"):
+            return  # a test only wants a team fight; no solo run
+        notify("No Team Up formed, so your wizard is going in alone.")
+        await asyncio.sleep(1)
+        if await client.zone_name() == zone and await is_free(client):
+            await original_send_key(Keycode.X, 0.1)  # the solo entry Deimos is still waiting for
+            await asyncio.sleep(3)
+            sigil = team_up.get("sigil")
+            if sigil and await is_free(client) and not await client.is_loading():
+                await client.goto(sigil.x, sigil.y)  # a walk-in sigil: X does nothing, stepping on it does
+    finally:
+        team_up.update(waiting=False, status=None, task=None)
+
+
+SIGIL_NEAR = 450        # a teleport ending this close to a sigil is a teleport onto it
+SIGIL_STOP_SHORT = 380  # where he lands instead, then walks in
+SIGIL_STEP = 60
+SIGIL_LAST_STEP = 40
+SIGIL_LANDING_SLACK = 600   # a landing farther than this from where it aimed was undone by the game
+TEAM_UP_LANDING_RETRY = 30  # seconds before another Team Up landing after one was undone    # closer than this he is on the sigil: whatever it does, it does
+
+
+async def sigils_near(client, xyz, radius=SIGIL_NEAR):
+    """Sigil objects within radius of xyz, nearest first (probe_tp.py finds them by name)."""
+    found = []
+    for entity in await client.get_base_entity_list():
+        with contextlib.suppress(Exception):
+            name = await (await entity.object_template()).object_name()
+            if "sigil" not in name.lower():
+                continue
+            where = await entity.location()
+            distance = where.distance(xyz)
+            if distance <= radius:
+                found.append((distance, name, where))
+    return [(name, where) for _, name, where in sorted(found, key=lambda f: f[0])]
+
+
+async def names_near(client, xyz, radius=700):
+    """Object names around a spot, nearest first: to learn what an entrance is called."""
+    found = []
+    for entity in await client.get_base_entity_list():
+        with contextlib.suppress(Exception):
+            where = await entity.location()
+            distance = where.distance(xyz)
+            if distance <= radius:
+                found.append((round(distance), await (await entity.object_template()).object_name()))
+    return sorted(found)[:15]
+
+
+async def team_up_button_loop(client):
+    """Press Team Up the moment its button shows while a Team Up is due, however he got there."""
+    while True:
+        await asyncio.sleep(0.2)
+        with contextlib.suppress(Exception):
+            if (flags["teamUpAfterLoss"] and flags["questing"] and team_up["armed"] and not team_up["waiting"]
+                    and await is_visible_by_path(client, TEAM_UP_BUTTON)
+                    and team_up_armed_for(await read_objective(client)) and await is_free(client)):
+                emit("team_up_button_seen", zone=await client.zone_name())
+                await start_team_up(client, client._team_up_original_send_key)
+
+
+async def approach_sigil_for_team_up(client, original_teleport, original_send_key, sigil_name, sigil):
+    """Land short of a boss sigil and walk up to it, pressing Team Up as soon as it shows.
+
+    Live test 2026-11-24: questing teleported Wizard straight onto Foulgaze's sigil inside an
+    Olde Town interior. Walk-in sigils start the duel on contact, so X was never pressed and
+    Team Up never had a chance; he lost alone again. Returns True once queued.
+    """
+    here = await client.body.position()
+    gap = here.distance(sigil)
+    if gap > SIGIL_STOP_SHORT:
+        scale = SIGIL_STOP_SHORT / gap  # the point on the line from the sigil back towards him
+        landing = XYZ(sigil.x + (here.x - sigil.x) * scale, sigil.y + (here.y - sigil.y) * scale, sigil.z)
+        await original_teleport(landing)
+        await asyncio.sleep(1)
+        if await client.in_battle() or await client.is_loading():
+            return "skip"
+        landed = await client.body.position()
+        if landed.distance(landing) > SIGIL_LANDING_SLACK:
+            # Live run 7 (2026-11-24): a 36,000-unit jump across Triton Avenue was undone by the
+            # game, and walking from there got nowhere. Do not walk, do not give up on this
+            # entrance, and do not jump again at once: a retried refused jump froze the client.
+            emit("team_up_landing_failed", sigil=sigil_name, wanted=round(gap), off_by=round(landed.distance(landing)))
+            team_up["landing_failed_at"] = time.time()
+            team_up["landing_failures"] = team_up.get("landing_failures", 0) + 1
+            return "skip"
+    emit("team_up_sigil_approach", sigil=sigil_name, start=round((await client.body.position()).distance(sigil)))
+    for _ in range(20):
+        if await client.is_loading():
+            # Live run 6 (2026-11-24): from the Shopping District the quest marker is the Olde
+            # Town gate, so walking up to it changes zone. That is not the boss: stay armed.
+            emit("team_up_sigil_no_button", sigil=sigil_name, reason="zone changed")
+            return False
+        if await client.in_battle():
+            emit("team_up_sigil_no_button", sigil=sigil_name, reason="duel started")
+            team_up["armed"] = None
+            return False
+        if await is_visible_by_path(client, TEAM_UP_BUTTON):
+            emit("team_up_sigil_button", sigil=sigil_name,
+                 distance=round((await client.body.position()).distance(sigil)))
+            return await start_team_up(client, original_send_key)
+        gap = (await client.body.position()).distance(sigil)
+        if gap < SIGIL_LAST_STEP or gap > SIGIL_STOP_SHORT + SIGIL_LANDING_SLACK:
+            break  # there, or pushed far off: never walk a long way towards it
+        step = min(SIGIL_STEP, gap - SIGIL_LAST_STEP + 5) / gap
+        here = await client.body.position()
+        await client.goto(here.x + (sigil.x - here.x) * step, here.y + (sigil.y - here.y) * step)
+        await asyncio.sleep(0.4)
+    emit("team_up_sigil_no_button", sigil=sigil_name, reason="walked up and no Team Up button showed")
+    if sigil_name == "quest marker":
+        # A quest marker can be a gate or an NPC rather than the boss's entrance: remember it
+        # and stay armed for the real entrance.
+        team_up["tried"].add(marker_key(await client.zone_name(), sigil))
+    else:
+        team_up["armed"] = None  # this sigil has no Team Up: go in alone rather than walk up again
+    return False
+
+
+ENTRANCE_WORDS = ("sigil", "door", "portal", "entrance", "dungeon", "tower", "gate")
+# Team Up entrances the navigator's map does not reach, from earlier runs' quest markers.
+# Lord Nightshade (2026-11-25): Triton Avenue's door to the Haunted Cave, then the sigil.
+TEAM_UP_ENTRANCES = {
+    "haunted cave": {"via": "triton avenue", "door": (-37005, 3289, 59),
+                     "zone": "WizardCity/WC_Streets/WC_HauntedCave", "sigil": (9156, 11552, -134)},
+}
+
+
+async def entrances_in_zone(client):
+    """Objects named like an entrance, nearest first (sigils_near looks for "sigil" only)."""
+    here = await client.body.position()
+    found = []
+    for entity in await client.get_base_entity_list():
+        with contextlib.suppress(Exception):
+            name = await (await entity.object_template()).object_name()
+            if any(word in name.lower() for word in ENTRANCE_WORDS):
+                where = await entity.location()
+                found.append((where.distance(here), name, where))
+    return [(name, where) for _, name, where in sorted(found, key=lambda f: f[0])]
+
+
+TEAM_UP_TEST_FIGHTS = 3
+TEAM_UP_TEST_MINUTES = 30
+TEAM_UP_TEST_FILE = os.path.join(os.path.dirname(os.path.abspath(args.events)), "team_up_test")
+
+
+def take_team_up_test_request():
+    """The place written in run/team_up_test, if any; the file is used up (one test per request)."""
+    try:
+        with open(TEAM_UP_TEST_FILE, encoding="utf-8") as f:
+            place = f.read().strip()
+        os.remove(TEAM_UP_TEST_FILE)
+        return place or None
+    except OSError:
+        return None
+
+
+async def team_up_test(client, place):
+    """Test aid (--team-up-test PLACE): queue for Team Up at a sigil in PLACE, fight with the team.
+
+    Checks team fights on a new client build without waiting for a loss. On r815378 the hand
+    read empty in the Team Up fight at Lord Nightshade (2026-11-25 09:40Z), so Wizard passed
+    every round. Questing stays off; the queue, the walk to the team's fight and the duels
+    are the code that runs after a loss. If no team forms he does not go in alone. Ends
+    after TEAM_UP_TEST_FIGHTS team fights, when he leaves the instance, or after
+    TEAM_UP_TEST_MINUTES.
+    """
+    team_up["test"] = True
+    flags["teamUpAfterLoss"] = True
+    started = time.time()
+    await asyncio.sleep(8)  # time for a travel mode written to control.json just after the start
+    # Not into mob streets with nothing to cast (2026-11-25: 6 mana, lost in Triton Avenue).
+    if flags["healthGuard"]:
+        waited = time.time()
+        while time.time() - waited < 900 and state["stop"] is None and await health_guard(client):
+            await asyncio.sleep(2)
+    emit("team_up_test", place=place, zone=await client.zone_name(), travel=travel.mode())
+    from wizwalker.extensions.wizsprinter.wiz_navigator import toZoneDisplayName
+    # The way questing's transit goes: on foot in walk mode, else short of each door and walking in.
+    entrance = TEAM_UP_ENTRANCES.get(place.lower())
+    previous_teleport = client.__dict__.get("teleport")
+    client.teleport = walking_teleport(client)
+    # The walk leaves for the health guard below 70% (it hands over to questing, which is off
+    # here), so the guard stands aside for the trip; duels on the way still use potions.
+    guard_before, flags["healthGuard"] = flags["healthGuard"], False
+    try:
+        if (not entrance or await client.zone_name() != entrance["zone"]) and await client.zone_name() not in known_travel_zones(await client.zone_name()):
+            # The navigator's map does not know this zone (a cave, a dungeon street): start from
+            # the dorm, as travel_to_quest_zone does.
+            await go_to_dorm(client, await client.stats.current_hitpoints())
+            for _ in range(80):
+                if await client.zone_name() == DORM and not await client.is_loading():
+                    break
+                await asyncio.sleep(0.5)
+            await asyncio.sleep(3)
+            await leave_dorm(client)
+            for _ in range(80):
+                if await client.zone_name() not in (DORM, None) and not await client.is_loading():
+                    break
+                await asyncio.sleep(0.5)
+        if not entrance or await client.zone_name() != entrance["zone"]:
+            result = await asyncio.wait_for(toZoneDisplayName([client], "WC " + (entrance or {}).get("via", place).lower()), 600)
+            if entrance:
+                # The last door by hand: walked or jumped up to the way the travel mode says.
+                for _ in range(3):
+                    if await client.zone_name() == entrance["zone"]:
+                        break
+                    while await client.in_battle():
+                        await asyncio.sleep(1)
+                    await client.teleport(XYZ(*entrance["door"]))
+                    for _ in range(60):
+                        if await client.zone_name() == entrance["zone"] and not await client.is_loading():
+                            break
+                        await asyncio.sleep(0.5)
+        else:
+            result = "already there"
+    except Exception as exc:  # noqa: BLE001
+        result = type(exc).__name__
+    finally:
+        flags["healthGuard"] = guard_before
+        if previous_teleport is None:
+            client.__dict__.pop("teleport", None)
+        else:
+            client.teleport = previous_teleport
+    zone = await client.zone_name()
+    sigils = await sigils_near(client, await client.body.position(), radius=1e6)
+    if entrance and zone == entrance["zone"]:
+        sigils = [(place, XYZ(*entrance["sigil"]))] + sigils
+    if not sigils:
+        # Some entrances are doors rather than "sigil" objects (Bastilla's in Firecat Alley,
+        # 2026-11-23): try what is named like an entrance, nearest first.
+        sigils = await entrances_in_zone(client)
+    emit("team_up_test_arrived", zone=zone, result=str(result)[:80],
+         sigils=[[name, round(where.x), round(where.y), round(where.z)] for name, where in sigils[:12]])
+    queued = False
+    for name, where in sigils[:8]:
+        for _ in range(3):  # a mob can pull him into a duel on the way up
+            while await client.in_battle() or await client.is_loading():
+                await asyncio.sleep(1)
+            team_up["armed"] = {"objective": await read_objective(client) or "test", "at": time.time(), "zone": zone}
+            team_up["sigil"] = where
+            outcome = await approach_sigil_for_team_up(client, lambda xyz: type(client).teleport(client, xyz),
+                                                      client._team_up_original_send_key, name, where)
+            if outcome is True:
+                queued = True
+                break
+            if not await client.in_battle():
+                break  # no button at this one: try the next sigil
+        if queued:
+            break
+    if not queued:
+        emit("team_up_test_done", result="no Team Up button at any sigil here")
+        return
+    fights, was_in_battle = 0, False
+    while time.time() - started < TEAM_UP_TEST_MINUTES * 60 and state["stop"] is None:
+        await asyncio.sleep(1)
+        battle = await client.in_battle()
+        if battle and not was_in_battle:
+            fights += 1
+            emit("team_up_test_fight", number=fights)
+        was_in_battle = battle
+        if battle or team_up["waiting"]:
+            continue  # in the queue or walking to the first fight: team_up_wait has it
+        if not team_up.get("instance"):
+            emit("team_up_test_done", result="no team formed", fights=fights)
+            return
+        if await client.zone_name() != team_up["instance"]:
+            emit("team_up_test_done", result="left the instance", fights=fights)
+            return
+        if fights >= TEAM_UP_TEST_FIGHTS:
+            emit("team_up_test_done", result=f"fought {fights} team fights", fights=fights)
+            return
+        if not await is_free(client):
+            continue
+        await asyncio.sleep(3)  # the team gathers after a fight
+        team_up["joining"] = True
+        try:
+            joined = await join_team_fight(client, True)
+        finally:
+            team_up["joining"] = False
+        if not joined and not await client.in_battle():
+            emit("team_up_test_done", result="no next fight found", fights=fights)
+            return
+    emit("team_up_test_done", result="time limit", fights=fights)
+
+
+def marker_key(zone, where):
+    return (zone, round(where.x / 100), round(where.y / 100))
+
+
+def install_team_up(client):
+    """Use Team Up instead of entering a boss sigil alone, after a loss there.
+
+    Questing either presses X at a sigil (Bastilla Gravewynd) or teleports straight onto a
+    walk-in sigil (Foulgaze). Both are intercepted while Team Up is armed for the objective.
+    """
+    if getattr(client, "_team_up_installed", False):
+        return
+    original = client.send_key
+    original_teleport = client.teleport
+
+    async def teleport(xyz, *a, **kw):
+        if team_up["waiting"] and not team_up.get("joining"):
+            trail_team_up("teleport_held", reason="waiting in the Team Up queue")
+            return None  # leaving the sigil would lose the queue
+        if (flags["teamUpAfterLoss"] and flags["questing"] and not team_up["joining"]
+                and team_up["armed"] and not await client.in_battle()):
+            with contextlib.suppress(Exception):
+                if team_up_armed_for(await read_objective(client)):
+                    near = await sigils_near(client, xyz)
+                    if not near and not in_team_up_instance(await client.zone_name()):
+                        # Foulgaze (2026-11-24): no "sigil" object, but the user saw Team Up
+                        # there. Doors and other entrances show the button too, so treat
+                        # a teleport onto the quest marker the same way.
+                        with contextlib.suppress(Exception):
+                            marker = await client.quest_position.position()
+                            if (marker.distance(xyz) < SIGIL_NEAR
+                                    and marker_key(await client.zone_name(), marker) not in team_up["tried"]):
+                                near = [("quest marker", marker)]
+                                emit("team_up_nearby", names=await names_near(client, marker))
+                    if near and team_up.get("landing_failures", 0) >= 2:
+                        near = []  # twice undone: leave the way there to questing's own teleport
+                    if near and time.time() - team_up.get("landing_failed_at", 0) < TEAM_UP_LANDING_RETRY:
+                        # The last landing near it was undone: questing's own pace decides the
+                        # next try, and no extra jump is added here.
+                        trail_team_up("teleport_held", reason="last Team Up landing was undone")
+                        return None
+                    if near:
+                        name, where = near[0]
+                        team_up["sigil"] = where
+                        result = await approach_sigil_for_team_up(client, original_teleport, original, name, where)
+                        if result:
+                            return None
+                        if await client.in_battle() or await client.is_loading():
+                            return None
+        return await original_teleport(xyz, *a, **kw)
+
+    client.teleport = teleport
+    client._team_up_original_send_key = original
+
+    async def send_key(*a, **kw):
+        key = kw.get("key", a[0] if a else None)
+        if key == Keycode.X and flags["teamUpAfterLoss"] and flags["questing"] and not team_up["waiting"]:
+            with contextlib.suppress(Exception):
+                if (team_up_armed_for(await read_objective(client))
+                        and await is_visible_by_path(client, TEAM_UP_BUTTON) and await is_free(client)):
+                    if await start_team_up(client, original):
+                        return None
+        if key == Keycode.X and team_up["waiting"]:
+            return None  # queued: a second X would enter the sigil alone
+        return await original(*a, **kw)
+
+    client.send_key = send_key
+    client._team_up_installed = True
+
+
+async def in_combat_loop(client):
+    while True:
+        # A read can fail for a moment while a zone loads. Counted as a loop failure it
+        # restarted every loop, and five of those in ten minutes stop the engine.
+        with contextlib.suppress(Exception):
+            client.in_combat = await client.in_battle()
+        await asyncio.sleep(0.1)
+
+
+def make_battle(client):
+    """Stock Deimos combat, or the damage-aware layer on top of it (smart_combat.py)."""
+    if flags.get("smartCombat"):
+        try:
+            import smart_combat
+            config = smart_combat.smart_config(client.combat_config, default_config)
+            return smart_combat.SmartCombat(client, StrCombatConfigProvider(config), True,
+                                            on_decision=lambda event, **data: emit(event, **data),
+                                            mode=settings["combatMode"])
+        except Exception as exc:
+            emit("smart_combat_unavailable", error=repr(exc))
+    return SprintyCombat(client, StrCombatConfigProvider(client.combat_config), True)
+
+
+async def report_combat_reads(client):
+    """Once per duel, at the first planning phase: what the engine can read of the hand and the
+    members. A new client build can move what these reads depend on (2026-11-25: every card
+    read empty on r815378), and this is where it shows first."""
+    from wizwalker.combat import CombatHandler
+    reader = CombatHandler(client)
+    timeline = asyncio.create_task(card_timeline(client))
+    for _ in range(120):
+        await asyncio.sleep(0.5)
+        try:
+            cards = await reader.get_cards()
+            if not cards:
+                continue
+            hand = []
+            for card in cards:
+                entry = {}
+                for key, read in (("name", card.name), ("castable", card.is_castable), ("enchanted", card.is_enchanted)):
+                    try:
+                        entry[key] = await asyncio.wait_for(read(), 3)
+                    except BaseException as exc:  # noqa: BLE001
+                        if isinstance(exc, asyncio.CancelledError):
+                            raise
+                        entry[key] = f"error: {type(exc).__name__}"
+                with contextlib.suppress(Exception):
+                    window = card._spell_window
+                    entry["bytes1200"] = (await window.read_bytes(await window.read_base_address() + 1200, 24)).hex()
+                hand.append(entry)
+            members = []
+            for member in await reader.get_members():
+                entry = {}
+                for key, read in (("name", member.name), ("health", member.health), ("max", member.max_health),
+                                  ("pips", member.normal_pips), ("power", member.power_pips), ("client", member.is_client)):
+                    try:
+                        entry[key] = await asyncio.wait_for(read(), 3)
+                    except BaseException as exc:  # noqa: BLE001
+                        if isinstance(exc, asyncio.CancelledError):
+                            raise
+                        entry[key] = f"error: {type(exc).__name__}"
+                members.append(entry)
+            emit("combat_reads", hand=hand, members=members, scans=mac_adapter.scan_reports[-6:])
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            emit("combat_reads_failed", error=repr(exc)[:200], scans=mac_adapter.scan_reports[-6:])
+            return
+    emit("combat_reads", hand=[], members=[], scans=mac_adapter.scan_reports[-6:], note="no card windows in 60 s",
+         tree=await describe_duel_windows(client))
+
+
+async def card_timeline(client, seconds=90):
+    """Every half second for the first 90 s of a duel: the hand and the first card as the
+    engine sees them, written down whenever something changes; and once, while the planning
+    window is up, everything under it with its type. Shows where the cards really are."""
+    from wizwalker.constants import Primitive
+    from wizwalker.memory.memory_objects.spell import DynamicGraphicalSpell
+    started, last, rows, planning_dumped = time.time(), None, [], False
+    while time.time() - started < seconds and len(rows) < 40:
+        await asyncio.sleep(0.5)
+        try:
+            hand = card = None
+            for candidate in await client.root_window.get_windows_with_name("Hand"):
+                first = await candidate.get_child_by_name("Card1")
+                if first:
+                    hand, card = candidate, first
+                    break
+            row = {"hand": hex(int(await hand.flags())) if hand else None}
+            if card is not None:
+                base = await card.read_base_address()
+                row.update(card1=hex(int(await card.flags())),
+                           at1104=hex(await card.read_value_from_offset(1104, Primitive.int64)))
+                spells = []
+                for offset in range(1000, 1320, 8):
+                    pointer = await card.read_typed(base + offset, Primitive.int64)
+                    if 0x10000 < pointer < 0x7FFFFFFFFFFF:
+                        with contextlib.suppress(Exception):
+                            template = await DynamicGraphicalSpell(card.hook_handler, pointer).spell_template()
+                            name = await template.name() if template else None
+                            if name and len(name) < 60 and name.isprintable():
+                                spells.append([offset, name])
+                row["spells_at"] = spells[:4]
+            planning = await client.root_window.get_windows_with_name("PlanningPhase")
+            if planning:
+                row["planning"] = hex(int(await planning[0].flags()))
+                if not planning_dumped and int(await planning[0].flags()) & 1:
+                    planning_dumped = True
+                    emit("planning_windows", windows=await window_listing(planning[0]))
+            if row != last:
+                last = row
+                rows.append(dict(row, t=round(time.time() - started, 1)))
+        except Exception as exc:
+            rows.append({"t": round(time.time() - started, 1), "error": repr(exc)[:80]})
+    emit("card_timeline", rows=rows)
+
+
+async def window_listing(window, depth=0, out=None):
+    """Name, type and flags of everything under a window, two hundred at most."""
+    out = [] if out is None else out
+    if depth > 12 or len(out) >= 200:
+        return out
+    with contextlib.suppress(Exception):
+        for child in await window.children():
+            if len(out) >= 200:
+                break
+            with contextlib.suppress(Exception):
+                out.append([depth, await child.name(), await child.maybe_read_type_name(), hex(int(await child.flags()))])
+            await window_listing(child, depth + 1, out)
+    return out
+
+
+async def describe_duel_windows(client):
+    """What the window tree holds when no card can be read: where the hand went."""
+    from wizwalker.constants import Primitive
+    summary = {"root": None, "windows": 0, "card_windows": [], "named": {}}
+    try:
+        summary["root"] = hex(await client.root_window.read_base_address())
+        everything = []
+        await mac_adapter._windows_below(client.root_window, lambda w: _always(), everything)
+        summary["windows"] = len(everything)
+        for window in everything:
+            try:
+                name = await window.name()
+                kind = await window.maybe_read_type_name()
+            except Exception:
+                continue
+            if name in ("Hand", "PlanningPhase", "SpellSelection", "CombatantControl") or kind == "CombatPlanningPhaseWindow":
+                summary["named"].setdefault(name, []).append([kind, int(await window.flags())])
+            if kind == "SpellCheckBox" and len(summary["card_windows"]) < 10:
+                summary["card_windows"].append([name, int(await window.flags()),
+                                                hex(await window.read_value_from_offset(1104, Primitive.int64))])
+    except Exception as exc:
+        summary["error"] = repr(exc)[:160]
+    return summary
+
+
+async def _always():
+    return True
+
+
+async def combat_loop(client):
+    while True:
+        await asyncio.sleep(1)
+        while not (flags["combat"] and await client.in_battle()):
+            await asyncio.sleep(1)
+        if await client.in_battle():
+            logger.debug(f"Client {client.title} in combat, handling combat.")
+            before = {"zone": await client.zone_name(), "objective": state.get("quest_objective")}
+            emit("combat_start", health=await client.stats.current_hitpoints(), position=str(await client.body.position()))
+            battle = make_battle(client)
+            report = asyncio.create_task(report_combat_reads(client))
+            try:
+                await battle.wait_for_combat()
+            finally:
+                report.cancel()
+            emit("combat_end", health=await client.stats.current_hitpoints())
+            with contextlib.suppress(Exception):
+                await note_duel_outcome(client, before)
+
+
+async def dialogue_loop(client):
+    while True:
+        try:
+            if flags["dialogue"] and await is_visible_by_path(client, advance_dialog_path):
+                if await is_visible_by_path(client, decline_quest_path) and not flags["sideQuests"]:
+                    await client.send_key(key=Keycode.ESC)
+                    await asyncio.sleep(0.1)
+                    await client.send_key(key=Keycode.ESC)
+                else:
+                    await client.send_key(key=Keycode.SPACEBAR)
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            raise
+        except Exception:
+            await asyncio.sleep(0.5)  # a window read during a zone load; same reason as in_combat_loop
+        await asyncio.sleep(0.1)
+
+
+QUEST_MENU = ["WorldView", "NPCServicesWin"]
+# This client's spell trainer names its button ExitButton; Deimos's path ends in Exit.
+TRAINER_EXIT = cancel_spell_vendor[:-1] + ["ExitButton"]
+SHOP_EXITS = (exit_recipe_shop_path, exit_equipment_shop_path, cancel_spell_vendor, exit_snack_shop_path,
+              exit_reagent_shop_path, exit_tc_vendor, potion_exit_path, TRAINER_EXIT)
+# Every window the engine knows how to close that can be left open over the world: the shops,
+# the spell book (Esc opens it on its settings page; the realm switch and the deck update use
+# it), the friends list and the pet level-up boxes (Deimos's paths).
+MENU_EXITS = SHOP_EXITS + (close_spellbook_path, close_real_friend_list_button_path, exit_true_friend_window,
+                           exit_pet_leveled_up_button_path, exit_won_pet_leveled_up_path,
+                           exit_skipped_pet_leveled_up_path)
+
+
+async def quest_menu_loop(client):
+    """Some NPCs open a menu of several quests (Sergeant Muldoon offers three streets).
+
+    Deimos only closes that menu, and only in its multi-client path; solo it waits there
+    forever. Here the first option is chosen. If an option opens a shop instead of a
+    conversation, the shop is closed with Deimos's own exit paths and that option is not
+    chosen again.
+    """
+    not_quests = set()
+    while True:
+        await asyncio.sleep(0.5)
+        if not flags["dialogue"] or state.get("side_task"):
+            continue  # a side task (spell training, deck update) is using the NPC or its menu itself
+        try:
+            if not await is_visible_by_path(client, QUEST_MENU):
+                continue
+            menu = await get_window_from_path(client.root_window, QUEST_MENU)
+            options = []
+            for button in await menu.get_windows_with_name("OptionButton"):
+                if await button.is_visible():
+                    options.append((button, (await button.maybe_text()).strip()))
+            choice = next(((b, t) for b, t in options if t and t not in not_quests), None)
+            if choice is None:
+                await click_window_by_path(client, cancel_multiple_quest_menu_path, True)
+                emit("quest_menu_closed", options=[t for _, t in options])
+                await asyncio.sleep(2)
+                continue
+            emit("quest_menu_choice", chosen=choice[1], options=[t for _, t in options])
+            await client.mouse_handler.click_window(choice[0])
+            await asyncio.sleep(2)
+            if not await is_visible_by_path(client, advance_dialog_path):
+                for path in SHOP_EXITS:
+                    if await is_visible_by_path(client, path):
+                        not_quests.add(choice[1])
+                        await exit_menus(client, SHOP_EXITS)
+                        emit("quest_menu_option_was_a_shop", option=choice[1])
+                        break
+        except Exception:
+            continue
+
+
+async def questing_loop(client):
+    client.character_level = await client.stats.reference_level()
+    while True:
+        await asyncio.sleep(1)
+        if client.questing_status:
+            logger.debug(f"Client {client.title} - Handling questing.")
+            questing = Quester(client, [client], None)
+            await questing.auto_quest(False, False)
+
+
+SOCIAL_WORDS = ("friend", "trade", "group", "invite", "join", "spar", "duel", "teleport to", "endorse")
+DECLINE_WORDS = ("no", "decline", "ignore", "cancel", "reject", "not now", "close", "skip", "later", "dismiss", "x")
+# Windows that are not message boxes but still cover the screen after playing with others:
+# the post-Team Up "endorse a wizard" panel and friend request panels (user, 2026-11-23:
+# get them off the screen whenever they appear). Names are matched loosely because the
+# exact window names are not known yet; every one found is logged.
+PANEL_WORDS = ("endorse", "friendrequest", "friendinvite")
+CLOSE_WORDS = ("close", "cancel", "decline", "no", "not now", "skip", "later", "dismiss", "exit", "x", "done")
+
+
+async def close_social_panels(client):
+    """Close visible endorsement and friend request panels. Returns what was clicked."""
+    closed = []
+    pending = [(w, 0) for w in await client.root_window.children()]
+    while pending:
+        window, depth = pending.pop()
+        if not await window.is_visible():
+            continue
+        name = (await window.name()).lower()
+        if any(word in name for word in PANEL_WORDS):
+            buttons, stack = [], [window]
+            while stack and len(buttons) < 40:
+                for child in await stack.pop().children():
+                    if not await child.is_visible():
+                        continue
+                    cname, text = (await child.name()).lower(), ""
+                    with contextlib.suppress(Exception):
+                        text = (await child.maybe_text()).strip().lower()
+                    if "button" in cname or cname.endswith("btn"):
+                        buttons.append((child, cname, text))
+                    stack.append(child)
+            pick = next((b for b in buttons if b[2] in CLOSE_WORDS), None) or next(
+                (b for b in buttons if any(w in b[1] for w in ("close", "cancel", "decline", "exit", "no"))), None)
+            if pick:
+                await client.mouse_handler.click_window(pick[0])
+                closed.append((name, pick[1], pick[2]))
+            elif name not in seen_panels:
+                seen_panels.add(name)
+                emit("social_panel_left_open", window=name, buttons=[(b[1], b[2]) for b in buttons])
+            continue
+        if depth < 3:
+            pending.extend((c, depth + 1) for c in await window.children())
+    return closed
+
+
+seen_panels = set()
+
+
+# Deimos's paths (src/paths.py spiral_door_teleport_path, spiral_door_exit_path).
+SPIRAL_MAP_GO = ["WorldView", "", "messageBoxBG", "ControlSprite", "teleportButton"]
+SPIRAL_MAP_EXIT = ["WorldView", "", "messageBoxBG", "ControlSprite", "cancelButton"]
+
+
+async def close_spiral_map(client) -> bool:
+    """Close the Spiral Map with its Exit button when the engine is the one travelling.
+
+    The engine never uses the Spiral door itself, so the map is never used. On 2026-11-25 it
+    was left open with Krokotopia picked after an X at the Spiral door. While the user travels with
+    questing off, the map is theirs and is left alone (unless the engine pressed X just now)."""
+    if not flags["questing"] and time.time() - mac_adapter.last_key_at("X") > 15:
+        return False
+    if not await is_visible_by_path(client, SPIRAL_MAP_GO):
+        return False
+    await click_window_by_path(client, SPIRAL_MAP_EXIT)
+    return True
+
+
+async def check_membership_wall(client) -> bool:
+    """Close the game's pay-to-play window if one is up; True when it was a membership wall,
+    which ends questing (worlds.py). Only No Thanks or Cancel is ever pressed on it."""
+    wall = await worlds.find_wall(client.root_window)
+    if wall is None:
+        return False
+    if not wall["area"]:
+        # Another offer (energy, castles): closed like any box, at most every half minute.
+        if time.time() - state.get("upsell_closed_at", 0) > 30:
+            state["upsell_closed_at"] = time.time()
+            if wall["decline"] is not None:
+                await client.mouse_handler.click_window(wall["decline"])
+            emit("upsell_closed", panel=wall["panel"], button=wall["decline_name"], texts=wall["texts"])
+        return False
+    if wall["decline"] is not None:
+        await client.mouse_handler.click_window(wall["decline"])
+    await stop_at_membership_wall(client, "window", text=" ".join(wall["texts"]), button=wall["decline_name"],
+                                  panel=wall["panel"], buttons=wall["buttons"])
+    return True
+
+
+async def stop_at_membership_wall(client, source, text="", button=None, **details):
+    """The game wants a membership or crowns for the area the quest leads into: questing stops
+    here, nothing is bought, and the user is told where."""
+    if state.get("membership_wall"):
+        return
+    zone, objective = await client.zone_name(), (await read_objective(client) or "")
+    place = worlds.wall_place(text) or objective.split("<")[0].strip() or zone
+    state["membership_wall"] = place
+    flags["questing"] = client.questing_status = False
+    emit("membership_wall", source=source, zone=zone, objective=objective[:120], place=place,
+         text=worlds.plain(text)[:300], closed_with=button, **details)
+    # The user's wording (2026-11-26): "like you have hit a wall ... membership paywall", since
+    # they will then either get a membership or start on side quests.
+    notify(f"Membership paywall reached at “{place}”. Questing stopped and nothing was bought. "
+           "Get a membership or switch to side quests.")
+    with contextlib.suppress(Exception):
+        # Not left beside the gate among mobs with no engine attached: they pull a wizard
+        # who stands still into duels.
+        if await is_free(client) and await SprintyClient(client).get_mobs():
+            await asyncio.wait_for(go_to_safety(client, await client.stats.current_hitpoints()), 60)
+    request_stop(f"membership wall: {place}")
+
+
+async def popup_loop(client):
+    """Decline friend requests and other invitations from players.
+
+    Such a request is a modal message box: while it is up the game ignores hotkeys and the
+    HUD buttons, so the dorm button and the spell book did nothing (2026-11-23). Only boxes
+    whose text reads like an invitation are answered, and only with the declining button.
+    """
+    reported = None
+    while True:
+        await asyncio.sleep(1)
+        with contextlib.suppress(Exception):
+            for name, button, text in await close_social_panels(client):
+                emit("social_panel_closed", window=name, button=button, text=text)
+        with contextlib.suppress(Exception):
+            if await close_spiral_map(client):
+                emit("spiral_map_closed", zone=await client.zone_name(), objective=(await read_objective(client) or "")[:80])
+                if flags["questing"]:
+                    await refuse_other_world()
+                await asyncio.sleep(2)
+                continue
+        if time.time() - state.get("wall_checked", 0) >= 2:
+            state["wall_checked"] = time.time()
+            with contextlib.suppress(Exception):
+                if await check_membership_wall(client):
+                    continue
+        try:
+            boxes = [box for box in await client.root_window.get_windows_with_name("MessageBoxModalWindow")
+                     if await box.is_visible()]
+            if not boxes:
+                reported = None
+                continue
+            box = boxes[0]
+            texts, buttons = [], []
+            pending = [box]
+            while pending and len(texts) < 60:
+                window = pending.pop()
+                for child in await window.children():
+                    if not await child.is_visible():
+                        continue
+                    name, text = await child.name(), ""
+                    with contextlib.suppress(Exception):
+                        text = (await child.maybe_text()).replace("<center>", "").replace("</center>", "").strip()
+                    if name in ("leftButton", "rightButton", "centerButton") or name.lower().endswith(("btn", "button")):
+                        buttons.append((child, name, text))
+                    elif text:
+                        texts.append(text)
+                    pending.append(child)
+            message = " ".join(texts)
+            labels = [(name, text) for _, name, text in buttons]
+            social = any(word in message.lower() for word in SOCIAL_WORDS)
+            if "unable to find your zone" in message.lower() or "reconnect" in [text.lower() for _, _, text in buttons]:
+                again = next((b for b in buttons if b[2].lower() == "reconnect"), None)
+                if again:
+                    await client.mouse_handler.click_window(again[0])
+                    emit("reconnect_pressed", message=message[:120])
+                    await asyncio.sleep(5)
+                    continue
+            if worlds.is_wall_text(message):
+                # The game's own words for an area that wants a membership or crowns, in a
+                # message box: closed with No Thanks or Cancel only, and questing ends here.
+                choice = worlds.decline_label([text for _, _, text in buttons])
+                if choice is not None:
+                    await client.mouse_handler.click_window(buttons[choice][0])
+                await stop_at_membership_wall(client, "message box", text=message,
+                                              button=buttons[choice][2] if choice is not None else None, buttons=labels)
+                continue
+            if "team" in message.lower() and "endorse" not in message.lower() and (team_up["waiting"] or flags["teamUpAfterLoss"]):
+                social = False  # a Team Up prompt is the game's, not a player's invitation
+            decline = next((b for b in buttons if b[2].lower() in DECLINE_WORDS), None)
+            if social and decline:
+                await client.mouse_handler.click_window(decline[0])
+                emit("invitation_declined", message=message[:200], button=decline[2], buttons=labels)
+                await asyncio.sleep(1)
+            elif (message, tuple(labels)) != reported:
+                reported = (message, tuple(labels))
+                emit("popup_left_alone", message=message[:200], buttons=labels, social=social)
+        except Exception:
+            continue
+
+
+LOOPS = (in_combat_loop, combat_loop, dialogue_loop, quest_menu_loop, popup_loop, questing_loop, team_up_button_loop)
+
+
+async def deck_idle_loop(client):
+    """Deck updates while questing is switched off; with questing on, the questing loop runs them."""
+    await deck_update.idle_loop(client, lambda: flags["questing"])
+
+
+LOOPS += (deck_idle_loop,)
+
+
+async def auto_equip_loop(client):
+    """Auto equip while Questing is off. With Questing on it runs between quest steps instead
+    (guarded_auto_quest_solo), so a backpack visit and a teleport never overlap."""
+    while True:
+        await asyncio.sleep(3)
+        if not flags["questing"]:
+            await auto_equip.step(client)
+
+
+LOOPS += (auto_equip_loop,)
+
+
+def start_loops(client):
+    return [asyncio.create_task(contained(loop(client)), name=loop.__name__) for loop in LOOPS]
+
+
+async def restart_loops(client, tasks, why):
+    """Stop questing, combat and dialogue wherever each is waiting and start all of them again."""
+    stopped = await cancel_all(tasks)
+    released = mac_adapter.release_stuck_modifiers(False, background_seconds=0.0)
+    recovery.update(active=False, left_the_street=False)
+    closed = None
+    with contextlib.suppress(Exception):
+        # A shop left open keeps the wizard "not free", and every loop then waits on it.
+        closed = [path[-1] for path in MENU_EXITS if await is_visible_by_path(client, path)]
+        if closed:
+            await asyncio.wait_for(exit_menus(client, MENU_EXITS), 15)
+    if why.get("attempt") == 2 and not (await read_objective(client) or "").lower().startswith("collect "):
+        # (not on a collect quest: those have no arrow to lead him back from the dorm)
+        state["reset_position"] = True  # same objective twice: start from the dorm instead of from here
+    client.questing_status = flags["questing"]
+    client.combat_status = flags["combat"]
+    emit("loops_restarted", every_loop_stopped=stopped, closed_windows=closed,
+         released_keys=[hex(k) for k in released], **why)
+    return start_loops(client)
+
+
+async def watch_for_stall(client, now):
+    """Decide whether the wizard is stuck and ask the session to restart the loops."""
+    if "read_error" in now:
+        return
+    clock = time.time()
+    if team_up["waiting"]:  # standing still at the sigil for up to five minutes is expected
+        state["progress_at"] = state["quest_progress_at"] = state["objective_since"] = clock
+        return
+    place = await client.body.position()
+    round_number = None
+    if now.get("battle"):
+        with contextlib.suppress(Exception):
+            round_number = await client.duel.round_num()
+    mark = (now.get("zone"), now.get("objective"), now.get("battle"), now.get("health"), round_number,
+            recovery["active"], round(place.x / 50), round(place.y / 50), tuple(sorted(flags.items())))
+    if mark != state.get("progress_mark"):
+        state["progress_mark"] = mark
+        state["progress_at"] = state["changed_at"] = clock
+        if stuck["text"] and not stuck["failed"] and clock - stuck["at"] > STUCK_SHOWN_SECONDS:
+            stuck["text"] = None
+    objective = now.get("objective") or state.get("quest_objective")  # the tracker reads empty while a zone loads
+    if objective != state.get("quest_objective") or not flags["questing"]:
+        state["objective_since"] = clock  # fights and healing do not reset this one
+    if objective != state.get("quest_objective"):
+        stuck["game_restarts"] = 0
+    if objective != state.get("quest_objective") or now.get("battle") or recovery["active"] or not flags["questing"]:
+        if objective != state.get("quest_objective") or now.get("battle"):
+            stuck.update(text=None, failed=False, count=0)
+        state["quest_objective"] = objective
+        state["quest_progress_at"] = clock
+    watching = flags["questing"] or (now.get("battle") and flags["combat"])
+    if not watching:
+        state["progress_at"] = state["quest_progress_at"] = state["objective_since"] = clock
+        return
+    idle = clock - state.setdefault("progress_at", clock)
+    circling = clock - state.setdefault("quest_progress_at", clock)
+    looping = clock - state.setdefault("objective_since", clock)
+    reason = stuck_policy.stuck_reason(idle, circling, looping, flags["questing"])
+    if reason is None:
+        return
+    # A fight resets "count" (above), so the fight loop keeps its own tally on the objective.
+    if reason.endswith("fights included") and objective == stuck["objective"]:
+        stuck["count"] = max(stuck["count"], stuck.get("loop_count", 0))
+    stuck["count"] = stuck["count"] + 1 if objective == stuck["objective"] else 1
+    stuck["loop_count"] = stuck["count"] if reason.endswith("fights included") else stuck.get("loop_count", 0)
+    failed = stuck["count"] > STUCK_RESTARTS_BEFORE_FAILED
+    was_failed = stuck["failed"]
+    stuck.update(objective=objective, at=clock, failed=failed,
+                 text="Still stuck after several restarts. He may need a hand." if failed
+                 else "Stuck, restarting questing, combat and dialogue")
+    state["progress_at"] = state["quest_progress_at"] = state["objective_since"] = clock
+    action = stuck_policy.escalation(stuck["count"], flags["restartFrozenGame"] and bool(state.get("autoLogin")),
+                                     stuck["game_restarts"])
+    if action == "restart_game":
+        # Restarting questing, combat and dialogue did not help, so the game itself is closed
+        # and automatic login starts it again (the user's "Restart the game" setting).
+        stuck["game_restarts"] += 1
+        stuck.update(count=0, failed=False, loop_count=0, text="Stuck, restarting the game")
+        ended = False
+        with contextlib.suppress(Exception):
+            ended = screen_watch.terminate_client(client.window_handle)
+        emit("stuck_game_restarted", reason=reason, ok=ended, game_restarts=stuck["game_restarts"],
+             zone=now.get("zone"), objective=now.get("objective"))
+        where = (objective or "").split("<")[0].strip() or "his current objective"
+        notify(f"Your wizard stayed stuck on \u201c{where}\u201d after {STUCK_RESTARTS_BEFORE_FAILED} restarts, so the game is being restarted."
+               if ended else "Your wizard is stuck and the game could not be restarted. He may need a hand.")
+        return
+    state["restart_loops"] = {"reason": reason, "attempt": stuck["count"], "seconds": round(max(idle, circling, looping))}
+    where = (objective or "").split("<")[0].strip() or "his current objective"
+    if stuck["count"] == 1:
+        notify(f"Your wizard stopped making progress on \u201c{where}\u201d. Restarting questing, combat and dialogue.")
+    elif failed and not was_failed:
+        notify(f"Your wizard is still stuck on \u201c{where}\u201d after {STUCK_RESTARTS_BEFORE_FAILED} restarts. He may need a hand.")
+    emit("stalled", zone=now.get("zone"), objective=now.get("objective"), battle=now.get("battle"),
+         failed=failed, **state["restart_loops"])
+
+
+async def read_objective(client):
+    with contextlib.suppress(Exception):
+        window = await get_window_from_path(client.root_window, quest_name_path)
+        if window:
+            return (await window.maybe_text()).replace("<center>", "").replace("</center>", "").strip()
+    return None
+
+
+async def watchdog(client):
+    last = {}
+    first_objective = None
+    deadline = time.time() + args.max_minutes * 60 if args.max_minutes > 0 else float("inf")
+    while state["stop"] is None:
+        if os.path.exists(args.stop):
+            request_stop("stop file")
+            break
+        read_control(client)
+        with contextlib.suppress(Exception):
+            await world_state.sample(client)  # scenes, popups, dialogue: for the waits before teleports and side tasks
+        released = mac_adapter.release_stuck_modifiers(client.is_foreground)
+        if released:
+            emit("released_stuck_modifiers", keys=[hex(k) for k in released])
+        if time.time() - state.get("underground_checked", 0) > 3:
+            state["underground_checked"] = time.time()
+            with contextlib.suppress(Exception):
+                # Not while a side task is placing the wizard: inside the Fire school the zone's
+                # navigation points sit 450 units above the floor, so the wizard standing at
+                # the door read as "under the map", was lifted out of the room, and the trip
+                # to the professor and this rescue then moved him against each other (2026-11-24).
+                if await is_free(client) and not state.get("side_task"):
+                    lifted = await mac_adapter.rescue_if_underground(client)
+                    if lifted is not None:
+                        emit("lifted_from_under_the_map", to_height=round(lifted.z, 1))
+                    elif await mac_adapter.off_the_map(client) and time.time() - state.get("off_map_rescue", 0) > 60:
+                        # Off the edge of the map: no teleport works from there, the game's own
+                        # dorm teleport does (its Go To Hub outside Wizard City).
+                        state["off_map_rescue"] = time.time()
+                        emit("off_the_map", zone=await client.zone_name(), at=str(await client.body.position()))
+                        await go_to_safety(client, await client.stats.current_hitpoints(), from_the_hub_too=True)
+        if time.time() > deadline:
+            request_stop("time limit")
+            break
+        try:
+            now = {
+                "zone": await client.zone_name(),
+                "objective": await read_objective(client),
+                "battle": await client.in_battle(),
+                "health": await client.stats.current_hitpoints(),
+            }
+        except Exception as exc:
+            now = {"read_error": repr(exc)[:120]}
+        # No world stops questing (the user, 2026-11-26: "just keep going until he hits a
+        # membership wall"). A new world is only written down.
+        world = worlds.world_of(now.get("zone"))
+        if world and world != state.get("world"):
+            if state.get("world"):
+                emit("world_changed", before=state["world"], after=world, zone=now["zone"])
+            state["world"] = world
+        if "read_error" not in now:
+            with contextlib.suppress(Exception):
+                write_status(zone=now["zone"], objective=now["objective"], battle=now["battle"], health=now["health"],
+                             maxHealth=await client.stats.max_hitpoints(), mana=await client.stats.current_mana(),
+                             level=await client.stats.reference_level())
+        if now.get("objective"):
+            first_objective = first_objective or now["objective"]
+            if args.until_objective_changes and now["objective"] != first_objective and now["objective"].split("(")[0] != first_objective.split("(")[0]:
+                flags["questing"] = client.questing_status = False
+                emit("objective_changed", before=first_objective, after=now["objective"])
+                request_stop("objective changed")
+        where = "world"
+        with contextlib.suppress(Exception):
+            where = await check_where_he_is(client, now)
+        if where in ("character", "login"):
+            # Not in the world: the stall clocks would only restart loops that have nothing to do.
+            state["progress_at"] = state["quest_progress_at"] = state["objective_since"] = time.time()
+        else:
+            with contextlib.suppress(Exception):
+                await watch_for_stall(client, now)
+        with contextlib.suppress(Exception):
+            await act_on_screen(client)
+        changed = {k: v for k, v in now.items() if last.get(k) != v}
+        if changed:
+            emit("state", foreground=client.is_foreground, **changed)
+            last = now
+        await asyncio.sleep(0.5)
+
+
+screen = screen_watch.Watch()
+login = {"credentials": None}  # kept in memory only, for logging in again after a kick to the login screen
+away = {"place": "world", "since": 0.0, "attempts": 0, "last": 0.0, "checked": 0.0}
+
+
+async def menu_left_open(client):
+    """A window from MENU_EXITS open over the world while nothing of the engine's is using it."""
+    test = state.get("team_up_test")
+    if state.get("side_task") or recovery["active"] or team_up["waiting"] or team_up["status"] or (test and not test.done()):
+        return None
+    if client.is_foreground and not flags["questing"]:
+        return None  # the player has the game in front and may have opened it
+    if not await is_free(client):
+        return None
+    for path in MENU_EXITS:
+        if await is_visible_by_path(client, path):
+            return path
+    if await shop_window_exit(client):
+        return SHOP_GUI
+    return None
+
+
+# The bank (and other "shopGUI" windows) keep their exit button at different depths. On
+# 2026-11-26 walking through the dorm bumped into the bank chest and opened it; nothing closed
+# it, and questing waited behind it until the user noticed.
+SHOP_GUI = ["WorldView", "shopGUI"]
+
+
+async def shop_window_exit(client):
+    """The visible exit button of an open shopGUI window (the bank's included), or None."""
+    shop = await get_window_from_path(client.root_window, SHOP_GUI)
+    if not shop or not await shop.is_visible():
+        return None
+    pending = [shop]
+    while pending:
+        window = pending.pop()
+        for child in await window.children():
+            with contextlib.suppress(Exception):
+                if not await child.is_visible():
+                    continue
+                if (await child.name()).lower() in ("exit", "btnexit", "closebutton", "close_button"):
+                    return child
+                pending.append(child)
+    return None
+
+
+async def check_where_he_is(client, now):
+    """Every few seconds: is he in the world? If the game left him at the character screen, the
+    login screen, a menu or unreadable, act on it (idle_policy.py). Returns the place."""
+    clock = time.time()
+    if clock - away["checked"] < 3:
+        return away["place"]
+    away["checked"] = clock
+    play = login_box = False
+    menu = None
+    with contextlib.suppress(Exception):
+        play = await is_visible_by_path(client, play_button_path)
+    if not play:
+        with contextlib.suppress(Exception):
+            login_box = await autologin._visible_named(client, "loginName") is not None
+    readable = "read_error" not in now
+    if not (play or login_box) and readable:
+        with contextlib.suppress(Exception):
+            menu = await menu_left_open(client)
+    where = idle_policy.place(play, login_box, menu is not None, readable)
+    if where != away["place"]:
+        was = away["place"]
+        away.update(place=where, since=clock, attempts=0, last=0.0)
+        emit("place_changed", place=where, was=was, menu=menu[-2] if menu else None)
+        if where == "world" and was in ("character", "login"):
+            # Back in the world after the game sent him out of it: the loops start over.
+            state["restart_loops"] = {"reason": f"back in the world after the {was} screen"}
+        return where
+    auto = bool(login["credentials"])
+    action = idle_policy.next_step(where, clock - away["since"], away["attempts"], clock - away["last"], auto,
+                                   flags["restartFrozenGame"] and auto)
+    if action is None:
+        return where
+    away["attempts"] += 1
+    away["last"] = clock
+    seconds = round(clock - away["since"])
+    emit("out_of_world_action", place=where, action=action, seconds=seconds, attempt=away["attempts"],
+         menu=menu[-2] if menu else None)
+    if action == "press_play":
+        # 2026-11-25 23:29Z: after "Unable to find your zone on server" the Reconnect button led
+        # to the character screen, and he sat there with every loop waiting (found by the user).
+        if away["attempts"] == 1:
+            notify("Your wizard was sent back to the character screen. Pressing Play.")
+        emit("pressing_play", again=True, waited=seconds)
+        await click_window_by_path(client, play_button_path, True)
+    elif action == "close_menus":
+        exit_button = await shop_window_exit(client)
+        if exit_button is not None:
+            await client.mouse_handler.click_window(exit_button)
+        else:
+            await asyncio.wait_for(exit_menus(client, MENU_EXITS), 15)
+    elif action == "relogin":
+        notify("The game went back to the login screen. Logging in again.")
+        ok = False
+        with contextlib.suppress(Exception):
+            ok = await autologin.fill_login(client, login["credentials"], emit, lambda: os.path.exists(args.stop), timeout=15)
+        if not ok:
+            # The relaunch logs in from scratch.
+            emit("relogin_failed_restarting_game", ok=screen_watch.terminate_client(client.window_handle))
+    elif action == "restart_game":
+        ended = screen_watch.terminate_client(client.window_handle)
+        emit("out_of_world_game_restarted", place=where, ok=ended)
+        notify(("Your wizard was stuck at the character screen" if where == "character"
+                else "The game stopped answering") + (", so the game is being restarted." if ended
+                                                      else " and the game could not be restarted. He may need a hand."))
+    elif action == "tell_user":
+        notify({"character": "Your wizard is at the character screen and Play did not get him in. He may need a hand.",
+                "login": "The game is at the login screen. Log in (or turn on automatic login) so the engine can carry on.",
+                "unreadable": "The engine cannot read the game any more. It may need restarting."}[where])
+    return where
+
+
+async def act_on_screen(client):
+    """Follow up on what the app's screen watchdog saw. See screen_watch.py."""
+    report = screen_watch.read_report(args.screen_report)
+    if report is None or state["phase"] != "running":
+        return
+    clock = time.time()
+    # The Team Up queue window has a Cancel button; leaving it to the Team Up code keeps the
+    # watchdog from pulling him out of the queue.
+    queued = team_up["waiting"] or bool(team_up["status"])
+    closed = None if queued else await screen_watch.handle_popup(client, report, screen, emit, notify, now=clock)
+    if closed:
+        state["changed_at"] = clock  # a cleared pop-up is progress
+        seen = (report.get("popup") or {}).get("text") or ""
+        if worlds.is_wall_text(seen):
+            # The screen watchdog read the membership wall ("upsell") and closed it first.
+            await stop_at_membership_wall(client, "screen", text=seen, button=closed)
+    idle = clock - state.get("changed_at", clock)
+    verdict = screen.freeze_verdict(report, idle, flags["restartFrozenGame"] and bool(state.get("autoLogin")))
+    if verdict is None:
+        return
+    frozen = round(float(report.get("frozenSeconds") or 0))
+    emit("screen_" + verdict, frozen_seconds=frozen, engine_idle_seconds=round(idle))
+    if verdict == "notice":
+        notify(f"The game screen has not changed for {frozen} seconds. It may have frozen.")
+    elif verdict == "restart":
+        ended = screen_watch.terminate_client(client.window_handle)
+        emit("frozen_client_closed", ok=ended)
+        notify("The game froze for 3 minutes, so it was closed and is being started again." if ended
+               else "The game looks frozen and could not be closed. It may need a hand.")
+
+
+async def sweep_crash_dialogs():
+    """For the engine's whole life: close Wine's crash box for the game whenever it shows."""
+    while True:
+        with contextlib.suppress(Exception):
+            screen_watch.close_crash_dialogs(emit)
+        await asyncio.sleep(5)
+
+
+async def refuse_other_world(*_args, **_kwargs):
+    """Stand-in for Spiral door navigation: the engine never uses the Spiral door itself.
+    Questing carries on in any world the player takes the wizard to."""
+    flags["questing"] = False
+    for client in state.get("clients", []):
+        client.questing_status = False
+    if state["stop"] is None:
+        notify("The next quest step is in another world. Your wizard stopped at the Spiral door; "
+               "take him through it and press Start to carry on questing there.")
+    request_stop("next objective needs the Spiral door, which the engine does not use itself")
+    return True
+
+
+async def refuse_navigator_world_change(p, destination_world, *_args, **_kwargs):
+    """wizsprinter's navigator, asked for a zone in another world, walks to the Spiral door
+    and uses it (goToNewWorld). The engine only asks for zones in his own world; should
+    anything else ask, it stops here instead of crossing."""
+    emit("navigator_world_change_refused", world=destination_world, zone=await p.zone_name())
+    await refuse_other_world()
+    raise RuntimeError("the engine does not use the Spiral door")
+
+
+def single_instance():
+    """Two engines would both try to patch the same client. Returns a handle to keep, or None."""
+    import ctypes
+    handle = ctypes.windll.kernel32.CreateMutexW(None, False, "WizardModeMacEngine")
+    if not handle or ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        return None
+    return handle
+
+
+async def wait_for_world(client, credentials):
+    """At the login or character screen the hooks have nothing to report yet. Like Deimos,
+    wait however long it takes for a wizard to be in the world. Returns False if the client went away."""
+    handler = client.hook_handler
+    needed = ("player_struct", "player_stat_struct", "current_client", "current_root_window", "current_render_context")
+    started = time.time()
+    pressed_play = 0.0
+    gone_since = None
+    while True:
+        ready = 0
+        for name in needed:
+            with contextlib.suppress(Exception):
+                if await handler.read_typed(handler._base_addrs[name], Primitive.int64) != 0:
+                    ready += 1
+        if ready == len(needed):
+            return True
+        if os.path.exists(args.stop):
+            request_stop("stop file")
+            return False
+        if not client_alive(client):
+            gone_since = gone_since or time.time()
+            if time.time() - gone_since > 10:
+                return False
+            await asyncio.sleep(1)
+            continue
+        gone_since = None
+        # With automatic login the character screen's Play button is pressed at once. Without it,
+        # after a minute: the user pressed Start, so a wizard sitting at the character screen
+        # is one left there (2026-11-25), not one being picked.
+        if credentials or time.time() - started > 60:
+            with contextlib.suppress(Exception):
+                if time.time() - pressed_play > 10 and await is_visible_by_path(client, play_button_path):
+                    emit("pressing_play")
+                    pressed_play = time.time()
+                    await click_window_by_path(client, play_button_path, True)
+            if credentials and pressed_play == 0.0 and time.time() - started > 120:
+                state["no_relaunch"] = True
+                request_stop("automatic login did not reach the character screen; check the saved login")
+                return False
+        state["phase"] = "waiting for a wizard to enter the world"
+        write_status()
+        await asyncio.sleep(1)
+
+
+def client_alive(client) -> bool:
+    """The process can outlive its window after a crash, so both are checked."""
+    return client.is_running() and bool(ctypes.windll.user32.IsWindow(client.window_handle))
+
+
+async def session(credentials) -> str:
+    """One attach-run-detach cycle. Returns "stopped" or "client lost"."""
+    state["phase"] = "waiting for the game"
+    launched_at = None
+    while True:
+        handles = utils.get_all_wizard_handles()
+        if handles:
+            break
+        write_status()
+        if os.path.exists(args.stop):
+            request_stop("stop file")
+            return "stopped"
+        if credentials and launched_at is None:
+            removed = autologin.remove_dead_clients()
+            emit("starting_client", removed_dead_clients=removed)
+            state["phase"] = "starting the game and logging in"
+            utils.start_instance()
+            launched_at = time.time()
+        if launched_at is not None and time.time() - launched_at > 120:
+            state["no_relaunch"] = True
+            request_stop("the game client did not start")
+            return "stopped"
+        await asyncio.sleep(1)
+    with contextlib.suppress(Exception):
+        override_wiz_install_using_handle()
+    client = Client(handles[0])
+    state["clients"] = [client]
+    state["mouse_held"] = False
+    # Left over from a client that died on a loading screen, it would make the first
+    # loading screen of the relaunched client look 90 s old and end that client too.
+    state.pop("loading_since", None)
+    tasks = []
+    lost = False
+    try:
+        state["phase"] = "attaching"
+        write_status()
+        for attempt in range(8):
+            try:
+                await client.activate_hooks(wait_for_ready=False)
+                break
+            except ValueError as exc:
+                # A client that has just started has a window before its main module is
+                # loaded ("module not found"). Nothing was written yet; wait and try again.
+                if "module not found" not in str(exc) or attempt == 7:
+                    raise
+                emit("attach_waiting_for_module", attempt=attempt + 1)
+                await asyncio.sleep(4)
+        # Deimos switches the background mouse hook on and off around every click.
+        # Each switch rewrites running code, so here it goes on once and stays on.
+        await client.mouse_handler.__aenter__()
+        state["mouse_held"] = True
+        # Parked: the player's own mouse works in the game except during an engine click.
+        await client.hook_handler.write_mouse_position(mac_adapter.PARKED, mac_adapter.PARKED)
+        if launched_at is not None:
+            # We started this client, so it is showing its own login screen.
+            state["phase"] = "starting the game and logging in"
+            write_status()
+            if not await autologin.fill_login(client, credentials, emit, lambda: os.path.exists(args.stop)):
+                state["no_relaunch"] = True
+                request_stop("automatic login could not fill the login screen; log in by hand, then press Start again")
+                return "stopped"
+        if not await wait_for_world(client, credentials):
+            lost = not client_alive(client)
+            return "client lost" if lost and state["stop"] is None else "stopped"
+        await asyncio.sleep(2)
+        await init_client_attrs(client)
+        with contextlib.suppress(Exception):
+            emit("ground_height_seeded", ok=await mac_adapter.seed_ground_height(client))
+        state["phase"] = "running"
+        emit("engine_start", zone=await client.zone_name(), objective=await read_objective(client), level=client.character_level,
+             health=await client.stats.current_hitpoints(), mana=await client.stats.current_mana(), foreground=client.is_foreground,
+             **flags)
+        if QUIET_REALM and launched_at is not None:
+            # Only after a login this engine made itself: an attach to a game the player
+            # already has open leaves the realm alone.
+            with contextlib.suppress(Exception):
+                await asyncio.sleep(5)
+                await asyncio.wait_for(go_to_quiet_realm(client), 90)
+        with contextlib.suppress(Exception):
+            # Logged in somewhere off the map (a run that ended there): out through the dorm
+            # before anything else moves him.
+            if await is_free(client) and await mac_adapter.off_the_map(client):
+                state["off_map_rescue"] = time.time()
+                emit("off_the_map", zone=await client.zone_name(), at=str(await client.body.position()), at_start=True)
+                await go_to_safety(client, await client.stats.current_hitpoints(), from_the_hub_too=True)
+        tasks = start_loops(client)
+        guard = asyncio.create_task(contained(watchdog(client)), name="watchdog")
+        place = args.team_up_test or take_team_up_test_request()
+        if place and not state.get("team_up_test"):
+            state["team_up_test"] = asyncio.create_task(contained(team_up_test(client, place)), name="team_up_test")
+        failures = []
+        gone_since = None
+        while not guard.done():
+            if not client_alive(client):
+                gone_since = gone_since or time.time()
+                if time.time() - gone_since > 5:
+                    lost = True
+                    emit("client_lost", last_actions=mac_adapter.last_actions(), game_log_kept=keep_game_log())
+                    guard.cancel()
+                    break
+            else:
+                gone_since = None
+            # A zone change that never finishes (the server dropped the connection) shows a
+            # loading screen for good. Nothing recovers that client; end it so it is relaunched.
+            with contextlib.suppress(Exception):
+                if await client.is_loading():
+                    state.setdefault("loading_since", time.time())
+                    if time.time() - state["loading_since"] > LOADING_LIMIT_SECONDS:
+                        state.pop("loading_since", None)
+                        emit("stuck_on_loading_screen", seconds=LOADING_LIMIT_SECONDS, game_log_kept=keep_game_log())
+                        notify("The game was stuck on a loading screen. Restarting it.")
+                        kernel32 = ctypes.windll.kernel32
+                        kernel32.OpenProcess.restype = ctypes.c_void_p
+                        handle = kernel32.OpenProcess(0x0001, False, client.process_id)
+                        if handle:
+                            kernel32.TerminateProcess(ctypes.c_void_p(handle), 1)
+                            kernel32.CloseHandle(ctypes.c_void_p(handle))
+                else:
+                    state.pop("loading_since", None)
+            restart = state.pop("restart_loops", None)
+            for task in tasks:
+                if task.done() and not task.cancelled() and task.exception() is not None:
+                    exc = task.exception()
+                    if not client_alive(client):
+                        break  # the loss check above reports it
+                    emit("task_error", task=task.get_name(), error=repr(exc)[:300],
+                         trace="".join(traceback.format_exception(exc))[-1800:])
+                    failures = [t for t in failures if time.time() - t < 600] + [time.time()]
+                    if len(failures) > MAX_LOOP_FAILURES:
+                        request_stop("the engine's loops keep failing")
+                    else:
+                        restart = restart or {"reason": f"{task.get_name()} failed: {type(exc).__name__}"}
+                    break
+            if restart and state["stop"] is None and client_alive(client):
+                tasks = await restart_loops(client, tasks, restart)
+            await asyncio.sleep(0.25)
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await guard
+        if lost:
+            return "client lost"
+        # Never leave the wizard mid-duel with nobody choosing cards, or with a
+        # dialogue box half read. The combat and dialogue loops are still running here.
+        state["phase"] = "stopping"
+        write_status()
+        client.questing_status = False
+        # questing_status only stops the next quest step. The step under way keeps
+        # teleporting and could walk him into a duel after the check below, and the detach
+        # would then leave him mid-duel. So questing itself is stopped first.
+        await cancel_all([task for task in tasks if task.get_name() == "questing_loop"])
+        for _ in range(3):
+            if flags["combat"]:
+                waited = time.time()
+                while await client.in_battle() and time.time() - waited < 600:
+                    await asyncio.sleep(1)
+            if flags["dialogue"]:
+                waited = quiet = time.time()
+                while time.time() - quiet < 3 and time.time() - waited < 90:
+                    if await is_visible_by_path(client, advance_dialog_path):
+                        quiet = time.time()
+                    await asyncio.sleep(0.2)
+                emit("dialogue_settled", seconds=round(time.time() - waited, 1))
+            if not (flags["combat"] and await client.in_battle()):
+                break  # a mob can pull him in while the dialogue settles
+        return "stopped"
+    except Exception as exc:
+        if not client_alive(client):
+            emit("client_lost", error=repr(exc)[:200], last_actions=mac_adapter.last_actions())
+            lost = True
+            return "client lost"
+        emit("engine_error", error=repr(exc)[:300], trace=traceback.format_exc()[-1800:])
+        if state["stop"] is None:
+            state["stop"] = f"engine error: {type(exc).__name__}"
+        return "stopped"
+    finally:
+        # Whatever happened above, the hooks come out of the client. BaseException on
+        # purpose: a cancellation arriving here must not skip the detach.
+        try:
+            await cancel_all(tasks + ([team_up["task"]] if team_up.get("task") else []))
+        except BaseException as exc:  # noqa: BLE001
+            emit("shutdown_interrupted", error=repr(exc)[:200])
+        try:
+            if not lost and client_alive(client):
+                if state.get("mouse_held"):
+                    with contextlib.suppress(Exception):
+                        await client.mouse_handler.__aexit__(None, None, None)
+                with contextlib.suppress(Exception):
+                    emit("engine_stop", reason=state["stop"], zone=await client.zone_name(),
+                         objective=await read_objective(client), health=await client.stats.current_hitpoints())
+        finally:
+            detached = False
+            if not lost and client_alive(client):
+                try:
+                    await client.close()
+                    detached = True
+                except BaseException as exc:  # noqa: BLE001
+                    emit("detach_failed", error=repr(exc)[:300])
+            emit("closed", game_running=client_alive(client), detached=detached)
+
+
+MAX_RELAUNCHES_PER_HOUR = 3
+MAX_LOOP_FAILURES = 5  # in ten minutes
+LOADING_LIMIT_SECONDS = 90
+
+
+async def main():
+    questing_module.spiral_door_with_quest = refuse_other_world
+    Quester.new_world_doors = refuse_other_world
+    import wizwalker.extensions.wizsprinter.wiz_navigator as navigator
+    navigator.goToNewWorld = refuse_navigator_world_change
+    state["mutex"] = single_instance()
+    if state["mutex"] is None:
+        state["stop"] = "another engine is already attached to the game"
+        emit("engine_error", error=state["stop"])
+        state["phase"] = "stopped"
+        write_status()
+        return
+    # Automatic deck updating keeps its own settings and status files next to the events file.
+    deck_update.configure(emit, state, os.path.dirname(os.path.abspath(args.events)))
+    world_state.configure(trail=mac_adapter.trail)
+    credentials = autologin.read_credentials_from_stdin() if args.credentials_stdin else None
+    state["autoLogin"] = credentials is not None
+    login["credentials"] = credentials
+    relaunches = []
+    sweeper = asyncio.create_task(sweep_crash_dialogs(), name="crash dialogs")
+    while True:
+        outcome = await session(credentials)
+        if outcome != "client lost" or state["stop"] is not None:
+            break
+        if not credentials:
+            state["stop"] = "the game closed"
+            break
+        if state.get("no_relaunch"):
+            state["stop"] = "the game closed during login; not starting it again"
+            break
+        now = time.time()
+        relaunches = [t for t in relaunches if now - t < 3600]
+        if len(relaunches) >= MAX_RELAUNCHES_PER_HOUR:
+            state["stop"] = "the game closed too often; not starting it again"
+            break
+        relaunches.append(now)
+        recovery["active"] = False
+        emit("relaunching", attempt=len(relaunches))
+        await asyncio.sleep(8)
+    sweeper.cancel()
+    state["phase"] = "stopped"
+    write_status()
+
+
+logger.remove()
+logger.add(sys.stdout, level=os.environ.get("ENGINE_LOG_LEVEL", "INFO"), format="{time:HH:mm:ss} {level} {message}")
+asyncio.run(main())

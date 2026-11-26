@@ -23,7 +23,7 @@ public struct CombatKeyboardUpdate {
 /// keyboard focus/acknowledgement sequencing. A queued key is never a cast receipt.
 @MainActor
 public final class CombatKeyboard {
-    private enum Stage { case seeking, navigation, targeting, done, blocked }
+    private enum Stage { case seeking, navigation, targeting, targetNavigation, done, blocked }
     private struct Turn: Equatable {
         let window: WizardWindow
         let duel: String
@@ -47,8 +47,13 @@ public final class CombatKeyboard {
     private var navigationFrom: WizardCardFocus?
     private var sentAt: Date?
     private var selectedSpell: String?
+    private var selectedEnemy: String?
+    private var targetModeFrames = 0
+    private var lastTargetModeAt: Date?
     private var baselineCasts = 0
     private var lastObservedAt: Date?
+    private let responseTimeout: TimeInterval = 5
+    private let observationGap: TimeInterval = 2.5
 
     public init() {
         performKey = { action, window, evidence in
@@ -72,19 +77,24 @@ public final class CombatKeyboard {
         guard !busy else { return update("A combat key is still finishing.") }
         guard configuration.combatEnabled else { return update("Combat is disabled.") }
         guard fresh(frame, now: now), logState.inWizardCity else {
+            clearFocusProof()
             return update("Waiting for a fresh Wizard City combat image.")
         }
         guard let duel = logState.duel else { return update("Waiting for a local duel.") }
+        if let previous = turn, previous.window.pid == frame.window.pid, previous.duel == duel,
+           logState.roundGeneration < previous.round {
+            return block("The local turn counter regressed; waiting for a new duel observation.")
+        }
         let current = Turn(window: frame.window, duel: duel, round: logState.roundGeneration, zone: logState.zone ?? "")
-        if let previous = turn, previous.window.id == current.window.id,
-           previous.window.pid == current.window.pid, previous.duel == current.duel, previous.round == current.round {
+        if let previous = turn, previous.window.pid == current.window.pid,
+           previous.duel == current.duel, previous.round == current.round {
             guard previous == current else { return block("The combat window or zone changed within this turn.") }
         } else { begin(current) }
         if let previous = lastObservedAt, frame.capturedAt <= previous {
             return update("Waiting for an independent combat observation.")
         }
         lastObservedAt = frame.capturedAt
-        if stage == .targeting,
+        if (stage == .targeting || stage == .targetNavigation),
            logState.acceptedCasts > baselineCasts, logState.selection == "Cast Spell" {
             stage = .done
             return update("The local duel recorded a new Cast Spell move.", accepted: true, waiting: false)
@@ -95,30 +105,50 @@ public final class CombatKeyboard {
         if logState.selection != nil {
             return block("A move is already selected. No keyboard action will replace it.")
         }
-        if stage == .targeting {
-            if let sentAt, now.timeIntervalSince(sentAt) > 3 {
+        if stage == .targeting || stage == .targetNavigation {
+            if let sentAt, now.timeIntervalSince(sentAt) > responseTimeout {
                 return block("Spell selection was not acknowledged. This turn will not be retried.")
             }
             if WindowVision.hasOverlay(frame.lines) {
                 return block("Another menu opened after spell selection; this turn will not be retried.")
             }
-            // A single ordinary enemy nameplate does not establish keyboard focus.
-            // Until target-focus vision is proven, never send a second blind Space.
-            return update("Select was sent for \(selectedSpell ?? "the card"); waiting for an observed target focus or local Cast Spell acknowledgement.")
+            if stage == .targetNavigation {
+                return update("Sent one target-navigation key; waiting for proven enemy focus or local Cast Spell acknowledgement.")
+            }
+            // The game's explicit player-target prompt proves the selection phase,
+            // not a focused entity. One noncommitting Up can request target focus.
+            // Team/generic prompts never authorize this single-enemy branch.
+            guard targetCandidate(frame) else {
+                targetModeFrames = 0; lastTargetModeAt = nil
+                return update("Select was sent for \(selectedSpell ?? "the card"); waiting for the visible player-target prompt.")
+            }
+            if let previous = lastTargetModeAt {
+                let interval = frame.capturedAt.timeIntervalSince(previous)
+                guard interval >= 0.15 else { return update("Waiting for another target-phase observation.") }
+                targetModeFrames = interval <= observationGap ? min(2, targetModeFrames + 1) : 1
+            } else { targetModeFrames = 1 }
+            lastTargetModeAt = frame.capturedAt
+            guard targetModeFrames >= 2 else { return update("Confirming the visible player-target phase (1/2).") }
+            return try await navigateToTarget(frame: frame, current: current, refresh: refresh)
         }
+
         guard permittedScreen(frame, state: logState, configuration: configuration) else {
             if sentAnyKey { return block("The combat view changed; this turn will not be retried.") }
             return update("Waiting for one clear enemy, the planning controls and an unobstructed hand.")
         }
+        if stage == .seeking, keyboardFocusProven, let previous = lastFocus,
+           frame.focusedCard.map({ !sameFocus(previous, $0) }) ?? true {
+            clearFocusProof()
+        }
         observeFocus(frame)
         if stage == .navigation {
+            if let sentAt, now.timeIntervalSince(sentAt) > responseTimeout {
+                return block("Keyboard focus did not change clearly; this turn will not be retried.")
+            }
             let changed = frame.focusedCard.map { focus in
                 navigationFrom.map { !sameFocus($0, focus) } ?? true
             } ?? false
             guard changed && focusFrames >= 2 else {
-                if let sentAt, now.timeIntervalSince(sentAt) > 2.5 {
-                    return block("Keyboard focus did not change clearly; this turn will not be retried.")
-                }
                 return update("Waiting for two consistent views of the changed card focus.")
             }
             stage = .seeking
@@ -169,9 +199,13 @@ public final class CombatKeyboard {
             }
             if let focus {
                 guard let currentFocus = observed.frame.focusedCard, sameFocus(focus, currentFocus) else {
+                    clearFocusProof()
+                    lastObservedAt = observed.frame.capturedAt
                     return update("Card focus changed during verification; observing again.")
                 }
             } else if observed.frame.focusedCard != nil {
+                clearFocusProof()
+                lastObservedAt = observed.frame.capturedAt
                 return update("Card focus appeared during verification; observing before navigation.")
             }
             if key == .selectFocused {
@@ -180,6 +214,8 @@ public final class CombatKeyboard {
                     return block("The focused attack is no longer clearly playable.")
                 }
                 selectedSpell = confirmed.name
+                selectedEnemy = observed.frame.enemyNameplates.first?.text
+                targetModeFrames = 0; lastTargetModeAt = nil
                 baselineCasts = observed.logState.acceptedCasts
                 stage = .targeting
             } else {
@@ -188,7 +224,6 @@ public final class CombatKeyboard {
                 stage = .navigation
             }
             sentAnyKey = true
-            sentAt = observed.frame.capturedAt
             lastFocus = nil; focusFrames = 0; lastFocusTime = nil
             let evidence = OfficialKeyEvidence(frame: observed.frame, context: evidenceContext, label: intent.label)
             let receipt = try await performKey(key, observed.frame.window, evidence)
@@ -199,11 +234,53 @@ public final class CombatKeyboard {
             }
             guard token == generation else { throw CancellationError() }
             try Task.checkCancellation()
+            sentAt = clock()
             return update(key == .selectFocused ? "Sent Select for \(intent.label); waiting for game evidence."
                           : "Sent one card-navigation key; waiting for visible focus.", sent: key)
         } catch {
             stage = .blocked
             blockedReason = "Combat input stopped: " + error.localizedDescription
+            throw error
+        }
+    }
+
+    private func targetCandidate(_ frame: WizardFrame) -> Bool {
+        guard frame.targetMode == .players, !WindowVision.hasOverlay(frame.lines),
+              frame.enemyNameplates.count == 1, let enemy = frame.enemyNameplates.first,
+              let expected = selectedEnemy else { return false }
+        return sameLabel(enemy.text, expected)
+    }
+
+    private func navigateToTarget(frame: WizardFrame, current: Turn,
+                                  refresh: () async throws -> CombatKeyboardSnapshot) async throws -> CombatKeyboardUpdate {
+        busy = true
+        let token = generation
+        defer { busy = false }
+        do {
+            let observed = try await refresh()
+            try Task.checkCancellation()
+            guard token == generation else { throw CancellationError() }
+            guard sameTurn(observed, current), fresh(observed.frame, now: clock()),
+                  observed.frame.capturedAt >= frame.capturedAt, observed.logState.selection == nil,
+                  targetCandidate(observed.frame) else {
+                return block("The target-selection view changed during verification; no target key was sent.")
+            }
+            stage = .targetNavigation
+            targetModeFrames = 0; lastTargetModeAt = nil
+            let evidence = OfficialKeyEvidence(frame: observed.frame, context: .combatPlanning,
+                                               label: selectedEnemy ?? "")
+            let receipt = try await performKey(.focusAbove, observed.frame.window, evidence)
+            guard receipt.action == .focusAbove, receipt.keyDownQueued, receipt.keyUpQueued,
+                  receipt.modifierDownQueued, receipt.modifierUpQueued,
+                  !receipt.cancelled, !receipt.targetChanged, !receipt.gameEffectConfirmed else {
+                return block("Target navigation was not fully acknowledged; this turn will not be retried.")
+            }
+            guard token == generation else { throw CancellationError() }
+            try Task.checkCancellation()
+            sentAt = clock()
+            return update("Sent one Up navigation key in the player-target phase; waiting for visible target focus.", sent: .focusAbove)
+        } catch {
+            stage = .blocked; blockedReason = "Target navigation stopped: " + error.localizedDescription
             throw error
         }
     }
@@ -220,7 +297,8 @@ public final class CombatKeyboard {
     private func begin(_ current: Turn) {
         turn = current; stage = .seeking; sentAnyKey = false; navigationCount = 0; keyboardFocusProven = false
         lastFocus = nil; focusFrames = 0; lastFocusTime = nil; navigationFrom = nil
-        sentAt = nil; selectedSpell = nil; lastObservedAt = nil
+        sentAt = nil; selectedSpell = nil; selectedEnemy = nil; lastObservedAt = nil
+        targetModeFrames = 0; lastTargetModeAt = nil
         baselineCasts = 0; blockedReason = ""
     }
     private func sameTurn(_ snapshot: CombatKeyboardSnapshot, _ expected: Turn) -> Bool {
@@ -234,7 +312,7 @@ public final class CombatKeyboard {
     }
     private func permittedScreen(_ frame: WizardFrame, state: GameLogState,
                                  configuration: PlannerConfiguration) -> Bool {
-        guard !WindowVision.hasOverlay(frame.lines),
+        guard !WindowVision.hasOverlay(frame.lines), frame.targetMode == nil,
               frame.enemyNameplates.count == 1, let enemy = frame.enemyNameplates.first,
               sameLabel(enemy.text, configuration.enemyName),
               frame.lines.filter({ $0.confidence >= 0.85 && normalized($0.text) == "pass" && $0.bounds.midY > 0.4 }).count == 1
@@ -267,10 +345,14 @@ public final class CombatKeyboard {
         }
         if let time = lastFocusTime, frame.capturedAt.timeIntervalSince(time) < 0.15 { return }
         if let previous = lastFocus, sameFocus(previous, focus),
-           lastFocusTime.map({ frame.capturedAt.timeIntervalSince($0) <= 1.5 }) == true {
+           lastFocusTime.map({ frame.capturedAt.timeIntervalSince($0) <= observationGap }) == true {
             focusFrames = min(2, focusFrames + 1)
         } else { focusFrames = 1 }
         lastFocus = focus; lastFocusTime = frame.capturedAt
+    }
+    private func clearFocusProof() {
+        lastFocus = nil; focusFrames = 0; lastFocusTime = nil; keyboardFocusProven = false
+        targetModeFrames = 0; lastTargetModeAt = nil
     }
     private func validFocus(_ focus: WizardCardFocus) -> Bool {
         !focus.candidateBounds.isEmpty && focus.candidateBounds.count <= 2

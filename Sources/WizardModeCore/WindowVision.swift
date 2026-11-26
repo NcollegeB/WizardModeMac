@@ -64,6 +64,7 @@ public struct WizardFrame {
     public let cards: [WizardCardObservation]
     /// Upper-left combat HUD labels paired with their visible remaining/maximum health.
     public let enemyNameplates: [WizardTextLine]
+    public let targetMode: WizardTargetMode?
     public let questArrow: QuestArrowObservation?
     public let focusedCard: WizardCardFocus?
     public let approachSight: VisibleApproachSight?
@@ -78,6 +79,7 @@ public struct WizardFrame {
         self.lines = lines
         self.cards = cards
         self.enemyNameplates = WindowVision.enemyNameplates(in: lines)
+        self.targetMode = WindowVision.targetMode(in: lines)
         self.questArrow = questArrow
         self.focusedCard = focusedCard
         self.approachSight = approachSight
@@ -264,7 +266,7 @@ public enum WindowVision {
         ["wizard101", "wizard101 game client"].contains(title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
 
-    private static func descriptor(_ candidate: SCWindow) -> WizardWindow? {
+    static func descriptor(_ candidate: SCWindow) -> WizardWindow? {
         guard candidate.windowLayer == 0, candidate.isOnScreen, let title = candidate.title,
               allowedTitle(title), candidate.frame.width >= 400, candidate.frame.height >= 260,
               let owner = candidate.owningApplication, verifiedOwner(owner.processID) else { return nil }
@@ -278,7 +280,7 @@ public enum WindowVision {
         return allowedExecutables.dropFirst().contains { executable == runtime.appendingPathComponent($0) }
     }
 
-    private static func verifiedOwner(_ pid: pid_t) -> Bool {
+    static func verifiedOwner(_ pid: pid_t) -> Bool {
         var bytes = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         guard proc_pidpath(pid, &bytes, UInt32(bytes.count)) > 0 else { return false }
         let executable = URL(fileURLWithPath: String(cString: bytes)).resolvingSymlinksInPath()
@@ -372,6 +374,15 @@ public enum WindowVision {
     }
 
     static func enemyNameplates(in lines: [WizardTextLine]) -> [WizardTextLine] {
+        enemyPlatePairs(in: lines).map(\.name)
+    }
+
+    public static func uniqueEnemyHealth(named name: String, in lines: [WizardTextLine]) -> WizardTextLine? {
+        let pairs = enemyPlatePairs(in: lines).filter { $0.name.text.caseInsensitiveCompare(name) == .orderedSame }
+        return pairs.count == 1 ? pairs.first?.health : nil
+    }
+
+    private static func enemyPlatePairs(in lines: [WizardTextLine]) -> [(name: WizardTextLine, health: WizardTextLine)] {
         // The game draws the same name over actors in the scene. Only the HUD list
         // puts the label immediately above its left-aligned remaining/max health.
         let region = lines.filter {
@@ -392,10 +403,11 @@ public enum WindowVision {
             return abs(row.bounds.minX - name.bounds.minX) <= 0.009 &&
                 gap >= -name.bounds.height * 0.25 && gap <= name.bounds.height * 0.70
         }
-        return names.filter { name in
+        return names.compactMap { name in
             let paired = healthRows.filter { aligned(name, $0) }
-            guard paired.count == 1, let row = paired.first else { return false }
-            return names.filter { aligned($0, row) }.count == 1
+            guard paired.count == 1, let row = paired.first,
+                  names.filter({ aligned($0, row) }).count == 1 else { return nil }
+            return (name, row)
         }
     }
 
@@ -410,12 +422,38 @@ public enum WindowVision {
         }
     }
 
-    private static func targetingPrompt(_ line: WizardTextLine) -> Bool {
-        guard line.confidence >= 0.85, (0.13...0.87).contains(line.bounds.midX),
-              (0.20...0.90).contains(line.bounds.midY) else { return false }
-        let text = line.text.lowercased().split(whereSeparator: { !$0.isLetter }).joined(separator: " ")
-        return ["select a target", "choose a target", "select target", "choose target",
-                "select an enemy", "choose an enemy"].contains(text)
+    /// The installed English GUI locale labels individual and team targeting separately.
+    /// The prompt establishes eligibility; it does not identify the keyboard-focused enemy.
+    public static func targetMode(in lines: [WizardTextLine]) -> WizardTargetMode? {
+        let relevant = lines.filter {
+            $0.confidence >= 0.78 && (0.15...0.85).contains($0.bounds.midX) &&
+                (0.20...0.78).contains($0.bounds.midY)
+        }
+        func words(_ line: WizardTextLine) -> String {
+            line.text.lowercased().split(whereSeparator: { !$0.isLetter }).joined(separator: " ")
+        }
+        func role(_ text: String) -> WizardTargetMode? {
+            // The leading mouse icon can become a single OCR letter. Arbitrary
+            // sentence prefixes, e.g. chat or tooltips quoting this text, are ambiguous.
+            var fields = text.split(separator: " ")
+            if fields.count == 6 && fields.first?.count == 1 { fields.removeFirst() }
+            let phrase = fields.joined(separator: " ")
+            if phrase == "highlighted players to select target" { return .players }
+            if phrase == "highlighted team to select target" { return .team }
+            if ["select a target", "choose a target", "select target", "choose target", "select an enemy", "choose an enemy"].contains(text) { return .generic }
+            return nil
+        }
+        var modes = Set(relevant.compactMap { role(words($0)) })
+        for start in relevant where words(start).contains("highlighted") {
+            let options = relevant.filter { end in
+                guard end.bounds.minX >= start.bounds.maxX - 0.008, end.bounds.minX - start.bounds.maxX <= 0.035,
+                      abs(start.bounds.midY - end.bounds.midY) <= max(start.bounds.height,end.bounds.height) * 0.55 else { return false }
+                return role(words(start) + " " + words(end)) != nil
+            }
+            if options.count == 1, let end = options.first, let r = role(words(start) + " " + words(end)) { modes.insert(r) }
+        }
+        if modes.contains(.players) || modes.contains(.team) { modes.remove(.generic) }
+        return modes.count == 1 ? modes.first : nil
     }
 
     /// Compares two observations of one planning turn. The caller must independently
@@ -429,7 +467,7 @@ public enum WindowVision {
               let name = knownTitle(name) else { return .indeterminate }
         let matches = before.cards.filter { $0.name == name && $0.isPlayable == true }
         guard matches.count == 1, let card = matches.first else { return .indeterminate }
-        if !before.lines.contains(where: targetingPrompt), after.lines.filter(targetingPrompt).count == 1 {
+        if before.targetMode == nil, after.targetMode != nil {
             return .targetPrompt
         }
         let names = before.cards.map(\.name), newNames = after.cards.map(\.name)
@@ -502,7 +540,7 @@ public enum WindowVision {
         if rail(lines) != nil { return true }
         if rail(lines, allowOccludedDraw: true) != nil && !enemyNameplates(in: lines).isEmpty &&
             lines.contains(where: { knownTitle($0.text) != nil && (0.30...0.47).contains($0.bounds.midY) && $0.bounds.height >= 0.014 }) { return true }
-        if lines.filter(targetingPrompt).count == 1 && !enemyNameplates(in: lines).isEmpty { return true }
+        if targetMode(in: lines) != nil && !enemyNameplates(in: lines).isEmpty { return true }
         let hp = lines.contains { $0.bounds.midX < 0.17 && $0.bounds.midY > 0.82 &&
             $0.text.count >= 2 && $0.text.allSatisfy(\.isNumber) }
         let bottomHUD = lines.contains { line in
