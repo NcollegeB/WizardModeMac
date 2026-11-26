@@ -41,6 +41,10 @@ class PickSideQuest(unittest.TestCase):
         book = [dict(e("Quest Finder", "", ""), finder=True), e("Hey, Penny", "The Commons", "Wizard City")]
         self.assertEqual(quest_book.pick_side_quest(book)["name"], "Hey, Penny")
 
+    def test_world_from_zone(self):
+        self.assertEqual(quest_book.world_from_zone("WizardCity/WC_Hub"), "wizard city")
+        self.assertEqual(quest_book.world_from_zone("Krokotopia/KT_Hub"), "krokotopia")
+
     def test_clean(self):
         self.assertEqual(quest_book.clean("<center>Hey, Penny</center>"), "Hey, Penny")
 

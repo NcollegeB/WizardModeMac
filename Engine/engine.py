@@ -2775,6 +2775,25 @@ async def watch_for_stall(client, now):
         notify(f"Your wizard is still stuck on \u201c{where}\u201d after {STUCK_RESTARTS_BEFORE_FAILED} restarts. He may need a hand.")
     emit("stalled", zone=now.get("zone"), objective=now.get("objective"), battle=now.get("battle"),
          failed=failed, **state["restart_loops"])
+    if (flags.get("stayInWorld") and flags["questing"] and stuck["count"] >= STALLS_BEFORE_NEW_SIDE_QUEST
+            and not now.get("battle") and not state.get("side_quest_after_stall")):
+        # Side questing (user, 2026-11-26: "will it switch side quests if it cannot
+        # progress"): a second stall on the same step drops this side quest (it is
+        # remembered, as walled ones are) and another one is tracked.
+        state["side_quest_after_stall"] = asyncio.create_task(_switch_after_stall(client, objective))
+
+
+STALLS_BEFORE_NEW_SIDE_QUEST = 2
+
+
+async def _switch_after_stall(client, objective):
+    try:
+        await asyncio.sleep(3)   # the loops restart first
+        emit("side_quest_given_up", objective=(objective or "")[:100], stalls=stuck["count"])
+        if await _side_quest_instead(client, after_wall=True):
+            stuck.update(count=0, failed=False, loop_count=0)
+    finally:
+        state["side_quest_after_stall"] = None
 
 
 async def read_objective(client):
@@ -3082,14 +3101,18 @@ async def _side_quest_instead(client=None, after_wall=False):
                         with open(WALLED_QUESTS, "w") as f:
                             json.dump(sorted(set(walled_quests() + walled)), f)
             if picked:
-                await asyncio.sleep(1)
-                now = await read_objective(client) or ""
+                for _ in range(6):   # the helper takes a moment to show the new quest
+                    await asyncio.sleep(1)
+                    now = await read_objective(client) or ""
+                    if now != before:
+                        break
                 if now and now == before:
                     # The click did not change the tracked quest: no switch, so no pretending.
                     emit("side_quest_not_tracked", quest=picked["name"], objective=now[:80])
-                    with contextlib.suppress(Exception):
-                        with open(WALLED_QUESTS, "w") as f:
-                            json.dump(sorted(set(walled_quests() + [picked["name"]])), f)
+                    if not picked.get("finder"):   # the game's Quest Finder is never written off
+                        with contextlib.suppress(Exception):
+                            with open(WALLED_QUESTS, "w") as f:
+                                json.dump(sorted(set(walled_quests() + [picked["name"]])), f)
                     return False
                 state["side_quest_switched"] = time.time()
                 emit("side_quest_instead", quest=picked["name"], zone=picked["world"], was=before[:80])

@@ -7,6 +7,7 @@ book (Deimos's select_quest_from_questbook clicks it the same way).
 """
 import asyncio
 import contextlib
+import re
 
 try:  # the choice below is tested on any Python; the clicks need the engine's runtime
     from wizwalker import Keycode
@@ -38,6 +39,12 @@ def world_label(title):
         if title.lower().endswith(suffix):
             title = title[: -len(suffix)]
     return title.strip().lower()
+
+
+def world_from_zone(zone) -> str:
+    """"wizard city" from "WizardCity/WC_Hub": the zone path's first part, split at its capitals."""
+    first = (zone or "").split("/")[0]
+    return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", first).lower().strip()
 
 
 def pick_side_quest(entries, world="wizard city", skip=(), skip_tracked=False):
@@ -136,7 +143,17 @@ async def track_side_quest(client, world=None, skip=(), skip_tracked=False, seen
     chosen = None
     skip = set(skip)
     if world is None:
-        world = world_label(await _title_text(client)) or "wizard city"
+        # The book's title names the world only on the Mainline and Side tab ("Wizard City
+        # Quests"); the All tab says "All Current Quests" (2026-11-26: read there, no side
+        # quest matched and only the Quest Finder was tried). Read it there, else from the
+        # zone path ("WizardCity" -> "wizard city").
+        if await is_visible_by_path(client, SORT_MAIN_AND_SIDE):
+            await click_window_by_path(client, SORT_MAIN_AND_SIDE)
+            await asyncio.sleep(0.8)
+        title = clean(await _title_text(client))
+        world = world_label(title) if title.lower().strip().endswith(("quests", "quest")) and "all current" not in title.lower() else ""
+        if not world:
+            world = world_from_zone(await client.zone_name())
     try:
         tab = ALL_TAB if await is_visible_by_path(client, ALL_TAB) else SORT_MAIN_AND_SIDE
         if await is_visible_by_path(client, tab):
