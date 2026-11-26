@@ -1,0 +1,57 @@
+{
+ "name": "player-invites-to-group",
+ "seen": "2026-11-23",
+ "source": "Shape: quest_book.NO_HELPER_BOX (MessageBoxModalWindow/messageBoxBG/messageBoxLayout), the path the engine reads live.",
+ "tree": {
+  "name": "MessageBoxModalWindow",
+  "children": [
+   {
+    "name": "messageBoxBG",
+    "children": [
+     {
+      "name": "messageBoxLayout",
+      "children": [
+       {
+        "name": "TextArea",
+        "children": [
+         {
+          "name": "CaptionText",
+          "text": "A wizard has invited you to join their group."
+         }
+        ]
+       },
+       {
+        "name": "AdjustmentWindow",
+        "children": [
+         {
+          "name": "Layout",
+          "children": [
+           {
+            "name": "leftButton",
+            "text": "Accept"
+           },
+           {
+            "name": "centerButton",
+            "visible": false
+           },
+           {
+            "name": "rightButton",
+            "text": "Decline"
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "kind": "social",
+  "action": "press",
+  "rule": "social",
+  "button": "rightButton"
+ }
+}
