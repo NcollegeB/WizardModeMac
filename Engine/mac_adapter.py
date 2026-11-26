@@ -355,6 +355,7 @@ def release_stuck_modifiers(game_is_foreground: bool, background_seconds: float 
 
 import asyncio
 import contextlib
+import json
 
 from wizwalker.client import Client
 
@@ -482,6 +483,7 @@ async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
             if here.distance(_last_jump["start"]) < 300 and here.distance(_last_jump["target"]) > 600:
                 trail("teleport_snapped_back", to=_short(_last_jump["target"]))
                 _note_refusal(_last_jump["target"])
+                remember_refusal(await self.zone_name(), _last_jump["target"])
             _last_jump["target"] = None
         count, when = _refused_targets.get(_target_key(xyz), (0, 0.0))
         if count >= 2 and time.time() - when < SNAP_BACK_BLOCK_SECONDS:
@@ -510,6 +512,15 @@ async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
         _scene_skips["at"] = time.time()
         trail("teleport_skipped", reason=f"{scene} still playing")
         return
+    with contextlib.suppress(Exception):
+        zone_now = await self.zone_name()
+        here_now = await self.body.position()
+        if here_now.distance(xyz) > 600 and near_refusal(zone_now, xyz):
+            import travel
+            trail("teleport_avoided", reason="the game refused a jump near here before", to=_short(xyz))
+            outcome = await asyncio.wait_for(travel.walk(self, xyz, trail), 180)
+            trail("walked", outcome=outcome, at=_short(await self.body.position()), to=_short(xyz))
+            return None
     try:
         current = await self.body.position()
         if current.distance(xyz) > MAX_TELEPORT_HOP:
@@ -747,6 +758,9 @@ async def _teleport_object_by_stepping(self, object_address, xyz, wait_on_inuse=
         await self._teleport_helper.write_should_update(False)
         _settle["refused"] = time.time()
         trail("teleport_refused", hold_seconds=REFUSED_HOLD_SECONDS)
+        with contextlib.suppress(Exception):
+            if not await self.in_battle():   # a duel pulling him in refuses a jump anywhere
+                remember_refusal(await self.zone_name(), xyz)
         return
     await asyncio.sleep(0.05)
     await _wizwalker_utils.timed_send_key(self.window_handle, Keycode.W, TELEPORT_TAP_SECONDS)
@@ -897,6 +911,41 @@ _trail_file = {"handle": None}
 def set_trail_file(path):
     with contextlib.suppress(OSError):
         _trail_file["handle"] = open(path, "a", encoding="utf-8")
+    _refusals["path"] = os.path.join(os.path.dirname(os.path.abspath(path)), "teleport-refusals.json")
+
+
+# Where the game refused or undid a teleport, kept between runs (zone, x, y). A refused jump
+# has been followed by a lost client again and again, and in the same places: Triton
+# Avenue's far west lost the client twice on 2026-11-24/25 and again on 2026-11-26 08:03Z,
+# the jump refused 4 s before. Near a spot like that the wizard walks instead.
+REFUSED_NEAR = 2500.0
+_refusals = {"path": None, "spots": None}
+
+
+def _refusal_spots() -> list:
+    if _refusals["spots"] is None:
+        _refusals["spots"] = []
+        with contextlib.suppress(Exception):
+            with open(_refusals["path"]) as f:
+                _refusals["spots"] = [tuple(x) for x in json.load(f)][-300:]
+    return _refusals["spots"]
+
+
+def remember_refusal(zone, xyz):
+    if not zone or xyz is None:
+        return
+    spots = _refusal_spots()
+    spots.append((zone, round(xyz.x), round(xyz.y)))
+    del spots[:-300]
+    with contextlib.suppress(Exception):
+        value = [list(spot) for spot in spots]
+        with open(_refusals["path"], "w") as f:
+            json.dump(value, f)
+
+
+def near_refusal(zone, xyz) -> bool:
+    return any(z == zone and ((x - xyz.x) ** 2 + (y - xyz.y) ** 2) ** 0.5 < REFUSED_NEAR
+               for z, x, y in _refusal_spots())
 
 
 def trail(kind, **data):
