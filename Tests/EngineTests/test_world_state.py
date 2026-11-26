@@ -91,7 +91,8 @@ class Waiting(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.trail = []
         world_state.configure(trail=lambda kind, **data: self.trail.append((kind, data)))
-        world_state._seen.update(reason="not sampled", busy_at=time.time(), sampled_at=0.0, since=time.time())
+        world_state._seen.update(reason="not sampled", busy_at=time.time(), sampled_at=0.0, since=time.time(), scene_at=None,
+                                 loading_ended=0.0)
 
     async def test_settled_needs_a_quiet_stretch(self):
         client = Client()
@@ -121,6 +122,49 @@ class Waiting(unittest.IsolatedAsyncioTestCase):
         started = time.time()
         self.assertIsNone(await world_state.wait_out_scene(client, quiet=0.2, timeout=2))
         self.assertLess(time.time() - started, 0.5, "only the quiet stretch after the last scene sample")
+
+    async def test_a_scene_the_engine_saw_end_just_before_counts(self):
+        # 2026-11-26 09:45Z: the jump came 2 s after a dialogue that was already gone when
+        # the move was asked for. The engine's own samples saw it, and that counts.
+        client = Client()
+        self.assertEqual(world_state.scene_quiet_for(), float("inf"))
+        client.hud.visible = False
+        await world_state.sample(client)
+        client.hud.visible = True
+        world_state._seen["scene_at"] = time.time() - 0.1
+        started = time.time()
+        self.assertIsNone(await world_state.wait_out_scene(client, quiet=0.4, timeout=2))
+        self.assertGreaterEqual(time.time() - started, 0.25, "waited out the rest of the quiet stretch")
+        self.assertGreaterEqual(world_state.scene_quiet_for(), 0.4)
+
+    async def test_the_end_of_a_loading_screen_is_remembered(self):
+        # 2026-11-26 11:00Z: he walked out of a house, and a jump 1.5 s after the loading
+        # screen ended was undone. The rulebook's zone clock counts from this moment.
+        client = Client()
+        self.assertEqual(world_state.loading_ended_at(), 0.0)
+        await world_state.sample(client)
+        self.assertEqual(world_state.loading_ended_at(), 0.0, "no loading screen seen yet")
+        door = Window("TransitionWindow")
+        client.world._children.append(door)
+        await world_state.sample(client)
+        self.assertEqual(world_state.loading_ended_at(), 0.0, "still loading")
+        client.world._children.remove(door)
+        await world_state.sample(client)
+        self.assertAlmostEqual(world_state.loading_ended_at(), time.time(), delta=1)
+
+    async def test_the_default_waits_are_the_rulebooks(self):
+        import teleport_governor
+        teleport_governor.set_limit("scene_quiet", 0.3)
+        teleport_governor.set_limit("scene_wait", 0.5)
+        try:
+            client = Client()
+            client.hud.visible = False
+            started = time.time()
+            self.assertEqual(await world_state.wait_out_scene(client), "cinematic")
+            self.assertLess(time.time() - started, 1.5)
+        finally:
+            teleport_governor.set_limit("scene_quiet", None)
+            teleport_governor.set_limit("scene_wait", None)
 
     async def test_a_teleport_does_not_wait_for_a_duel_or_loading(self):
         client = Client()

@@ -60,18 +60,7 @@ class Modes(unittest.TestCase):
         self.assertFalse(travel.set_mode("fly"))
         self.assertEqual(travel.mode(), "walk")
 
-    def test_hop_limit(self):
-        travel.set_mode("jump")
-        self.assertEqual(travel.hop_limit(), travel.FARTHEST_JUMP)
-        travel.set_mode("hops")
-        self.assertEqual(travel.hop_limit(), travel.HOP_UNITS)
-        travel.set_mode("walk")
-        self.assertEqual(travel.hop_limit(), travel.HOP_UNITS, "what walking cannot reach is hopped short, never jumped far")
-
-    def test_final_jump_limit(self):
-        self.assertEqual(travel.final_jump_limit(travel.FARTHEST_JUMP), travel.FARTHEST_JUMP * 1.2)
-        self.assertEqual(travel.final_jump_limit(travel.HOP_UNITS), travel.HOP_UNITS * 2)
-        self.assertLess(travel.final_jump_limit(travel.HOP_UNITS), 9900, "never the size that crashed in Triton")
+    # How far a teleport may go in each mode is the rulebook's: test_teleport_governor.py.
 
 
 class Routes(unittest.TestCase):

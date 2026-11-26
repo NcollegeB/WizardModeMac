@@ -75,6 +75,7 @@ import spell_training  # noqa: E402
 import team_up_rules  # noqa: E402
 import world_state  # noqa: E402
 import travel  # noqa: E402
+import teleport_governor  # noqa: E402
 import worlds  # noqa: E402
 
 from loguru import logger  # noqa: E402
@@ -169,9 +170,8 @@ settings = {"combatMode": args.combat_mode, "travelMode": args.travel_mode,   # 
 
 
 def apply_travel_mode(name) -> bool:
-    """Jump, hops or walk (travel.py): the longest single teleport follows the choice."""
+    """Jump, hops or walk (travel.py): the rulebook (teleport_governor) reads the mode at every move."""
     changed = travel.set_mode(name)
-    mac_adapter.MAX_TELEPORT_HOP = travel.hop_limit()
     settings["travelMode"] = travel.mode()
     return changed
 
@@ -289,7 +289,7 @@ def read_control(client):
 # Deimos calls a potion "needed" below 55%. A low-level wizard that walked into the
 # Rattlebones fight at 66% beat the boss and then lost to his minion, so the guard
 # starts earlier and fills nearly all the way.
-DOOR_CLEARANCE = 260.0   # a door volume is a sphere of about 200; walk no nearer than this
+DOOR_CLEARANCE = teleport_governor.limit("door_clearance")   # a door volume is a sphere of about 200; walk no nearer
 RECOVER_BELOW = 0.70
 RECOVER_UNTIL = 0.95
 # Mana too (the user, 2026-11-25: "he is out of mana rn"). He had walked into Triton Avenue with
@@ -560,7 +560,7 @@ async def leave_dorm(client) -> bool:
     dorm_fails = state.get("dorm_fails", 0)
     if time.time() - state.get("dorm_seen", 0) > 120:
         state["dorm_seen"] = time.time()
-    settle = state["dorm_seen"] + mac_adapter.ZONE_CHANGE_GAP_SECONDS - time.time()
+    settle = state["dorm_seen"] + teleport_governor.limit("zone_settle") - time.time()
     if settle > 0:
         await asyncio.sleep(settle)  # just arrived: let the zone change finish on the server first
     emit("leaving_dorm", earlier_failures=dorm_fails)
@@ -655,7 +655,6 @@ _auto_collect_rewrite = Quester.auto_collect_rewrite
 # or two after one of its grid teleports. Until that is understood the wizard does not do
 # it; a quest that truly needs it shows up as a stall instead of a dead client.
 ZONE_SEARCH = os.environ.get("ENGINE_ZONE_SEARCH", "slow") != "off"  # ground points only, in the quest's own zone, paused after each jump
-SEARCH_JUMP_PAUSE = 2.0
 SEARCH_ON_FOOT = os.environ.get("ENGINE_SEARCH_ON_FOOT")  # "1" or "0" overrides; unset follows the travel mode
 
 
@@ -895,7 +894,7 @@ class NavWalker:
             # (2026-11-26 09:07Z). Hop over the leg instead.
             mac_adapter.trail("door_skipped", door=door, to=f"({x:.0f},{y:.0f})")
             with contextlib.suppress(Exception):
-                await mac_adapter._hop_teleport(self.client, XYZ(x, y, z if z is not None else here.z))
+                await mac_adapter.hop_over(self.client, XYZ(x, y, z if z is not None else here.z))
             self.legs += 1
             return
         mac_adapter.trail("walk", start=f"({here.x:.0f},{here.y:.0f})", to=f"({x:.0f},{y:.0f})")
@@ -911,7 +910,7 @@ class NavWalker:
             # of them.
             self.blocked += 1
             mac_adapter.trail("walk_blocked", left=round(after))
-            if time.time() - self.last_jump > 20:
+            if time.time() - self.last_jump > teleport_governor.limit("search_jump_gap"):
                 self.last_jump = time.time()
                 await type(self.client).teleport(self.client, XYZ(x, y, now.z if z is None else z))
 
@@ -926,7 +925,7 @@ class NavWalker:
             # doors (2026-11-24: 37,000 units in one leg, out through the Haunted Cave door).
             # One jump takes him into that part of the zone (never several in a row); the
             # points after it are then walked.
-            if time.time() - self.last_jump > 20 and await is_free(self.client):
+            if time.time() - self.last_jump > teleport_governor.limit("search_jump_gap") and await is_free(self.client):
                 self.last_jump = time.time()
                 self.jumps += 1
                 await type(self.client).teleport(self.client, self.vertices[self.nearest(xyz)])
@@ -1350,7 +1349,7 @@ async def guarded_auto_collect_rewrite(self, client):
     if not search_on_foot():
         # With teleports made by direct placement (mac_adapter, 2026-11-24) the search jumps
         # again, onto ground points only and with a pause after each jump.
-        mac_adapter.after_teleport_pause = SEARCH_JUMP_PAUSE
+        mac_adapter.after_teleport_pause = teleport_governor.limit("search_pause")
         started = time.time()
         try:
             return await _auto_collect_rewrite(self, client)
@@ -2022,8 +2021,8 @@ SIGIL_NEAR = 450        # a teleport ending this close to a sigil is a teleport 
 SIGIL_STOP_SHORT = 380  # where he lands instead, then walks in
 SIGIL_STEP = 60
 SIGIL_LAST_STEP = 40       # closer than this he is on the sigil: whatever it does, it does
-SIGIL_LANDING_SLACK = 600   # a landing farther than this from where it aimed was undone by the game
-TEAM_UP_LANDING_RETRY = 30  # seconds before another Team Up landing after one was undone
+SIGIL_LANDING_SLACK = teleport_governor.limit("pulled_back_from")   # a landing farther off than this was undone by the game
+TEAM_UP_LANDING_RETRY = teleport_governor.limit("cool_down")       # seconds before another Team Up landing after one was undone
 
 
 async def sigils_near(client, xyz, radius=SIGIL_NEAR):
@@ -4384,6 +4383,7 @@ async def session(credentials) -> str:
                 if time.time() - gone_since > 5:
                     lost = True
                     kept = keep_game_log()
+                    mac_adapter.note_client_lost(gone_since)
                     emit("client_lost", last_actions=mac_adapter.last_actions(), game_log_kept=kept)
                     record_incident("game", "The game client was lost", zone=state.get("last_zone", ""),
                                     objective=state.get("last_objective", ""), game_log=kept,
@@ -4451,6 +4451,7 @@ async def session(credentials) -> str:
         return "stopped"
     except Exception as exc:
         if not client_alive(client):
+            mac_adapter.note_client_lost()
             emit("client_lost", error=repr(exc)[:200], last_actions=mac_adapter.last_actions())
             record_incident("game", "The game client was lost (read error)", error=repr(exc)[:200],
                             lines=mac_adapter.last_actions())
