@@ -26,10 +26,11 @@ def clean(text):
     return text.split("<")[0].strip()
 
 
-def pick_side_quest(entries, world="wizard city", skip=()):
-    """The first entry that is a side quest in `world` and not in `skip` (names), or None."""
+def pick_side_quest(entries, world="wizard city", skip=(), skip_tracked=False):
+    """The first entry that is a side quest in `world` and not in `skip` (names), or None.
+    With skip_tracked, the quest tracked now is passed over too (it led to a paywall)."""
     for e in entries:
-        if e["main"] or e["name"] in skip:
+        if e["main"] or e["name"] in skip or (skip_tracked and e.get("active")):
             continue
         if world in (e["world"] + " " + e["zone"]).lower():
             return e
@@ -52,7 +53,8 @@ async def _entry(client, i):
         return None
     return {"name": await text_at(client, base + ["txtName"]), "world": await text_at(client, base + ["txtWorld"]),
             "zone": await text_at(client, base + ["txtZone"]), "goal": await text_at(client, base + ["txtGoal"]),
-            "main": await is_visible_by_path(client, base + ["LeftMainline"]), "activate": base + ["txtGoal"]}
+            "main": await is_visible_by_path(client, base + ["LeftMainline"]),
+            "active": await is_visible_by_path(client, base + ["imgActiveQuest"]), "activate": base + ["txtGoal"]}
 
 
 async def _toggle_book(client, want_open):
@@ -64,9 +66,10 @@ async def _toggle_book(client, want_open):
     return await is_visible_by_path(client, BOOK) == want_open
 
 
-async def track_side_quest(client, world="wizard city", skip=()):
+async def track_side_quest(client, world="wizard city", skip=(), skip_tracked=False, seen_out=None):
     """Track a side quest in `world` from the book. Returns its entry, or None if the book
-    has none (or would not open). The book is closed again either way."""
+    has none (or would not open). The book is closed again either way. `seen_out`, a list,
+    receives every entry read (the caller learns which quest was tracked before)."""
     if not await _toggle_book(client, True):
         return None
     chosen = None
@@ -77,9 +80,11 @@ async def track_side_quest(client, world="wizard city", skip=()):
         seen = []
         for _page in range(6):
             page = [e for e in [await _entry(client, i) for i in range(4)] if e]
+            if seen_out is not None:
+                seen_out.extend(page)
             fresh = [e for e in page if (e["name"], e["goal"]) not in seen]
             seen += [(e["name"], e["goal"]) for e in page]
-            chosen = pick_side_quest(fresh, world, skip)
+            chosen = pick_side_quest(fresh, world, skip, skip_tracked)
             if chosen or not fresh or not await is_visible_by_path(client, NEXT_PAGE):
                 break
             await click_window_by_path(client, NEXT_PAGE)

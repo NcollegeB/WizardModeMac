@@ -21,6 +21,12 @@ class PickSideQuest(unittest.TestCase):
         book = [e("Main", "Ravenwood", "Wizard City", main=True), e("Done", "Ravenwood", "Wizard City")]
         self.assertIsNone(quest_book.pick_side_quest(book, skip=("Done",)))
 
+    def test_the_walled_tracked_quest_is_passed_over(self):
+        book = [dict(e("Colossal Trouble", "Shopping District", "Wizard City"), active=True),
+                e("Hey, Penny", "Ravenwood", "Wizard City")]
+        self.assertEqual(quest_book.pick_side_quest(book)["name"], "Colossal Trouble")
+        self.assertEqual(quest_book.pick_side_quest(book, skip_tracked=True)["name"], "Hey, Penny")
+
     def test_clean(self):
         self.assertEqual(quest_book.clean("<center>Hey, Penny</center>"), "Hey, Penny")
 

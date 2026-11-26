@@ -2363,6 +2363,12 @@ async def stop_at_membership_wall(client, source, text="", button=None, **detail
         return
     zone, objective = await client.zone_name(), (await read_objective(client) or "")
     place = worlds.wall_place(text) or objective.split("<")[0].strip() or zone
+    if flags["questing"] and flags.get("sideQuests") and await _side_quest_instead(client, after_wall=True):
+        # Side quests in Wizard City (user, 2026-11-26): a side quest that leads behind the
+        # paywall (Colossal Trouble -> Colossus Boulevard) is dropped for another one.
+        emit("membership_wall_skipped", source=source, zone=zone, objective=objective[:120], place=place,
+             closed_with=button, **details)
+        return
     state["membership_wall"] = place
     flags["questing"] = client.questing_status = False
     emit("membership_wall", source=source, zone=zone, objective=objective[:120], place=place,
@@ -2827,18 +2833,39 @@ async def sweep_crash_dialogs():
         await asyncio.sleep(5)
 
 
-async def _side_quest_instead():
-    if state.get("side_quest_lock") or time.time() - state.get("side_quest_tried", 0) < 30:
+WALLED_QUESTS = os.path.join(os.path.dirname(args.stop), "walled-side-quests.json")
+
+
+def walled_quests() -> list:
+    """Side quests that led to a membership wall; never tracked again."""
+    with contextlib.suppress(Exception):
+        with open(WALLED_QUESTS) as f:
+            return list(json.load(f))
+    return []
+
+
+async def _side_quest_instead(client=None, after_wall=False):
+    if state.get("side_quest_lock") or (not after_wall and time.time() - state.get("side_quest_tried", 0) < 30):
         return False
     state["side_quest_lock"] = True
     state["side_quest_tried"] = time.time()
     try:
-        for client in state.get("clients", [])[:1]:
+        for client in ([client] if client else state.get("clients", [])[:1]):
             before = await read_objective(client) or ""
-            picked = await asyncio.wait_for(quest_book.track_side_quest(client), 60)
+            read: list = []
+            picked = await asyncio.wait_for(quest_book.track_side_quest(
+                client, skip=walled_quests(), skip_tracked=after_wall, seen_out=read), 60)
+            if after_wall:
+                walled = [e["name"] for e in read if e.get("active") and not e["main"]]
+                if walled:
+                    with contextlib.suppress(Exception):
+                        with open(WALLED_QUESTS, "w") as f:
+                            json.dump(sorted(set(walled_quests() + walled)), f)
             if picked:
                 emit("side_quest_instead", quest=picked["name"], zone=picked["world"], was=before[:80])
-                notify(f"The main quest leads to another world. Doing the Wizard City side quest “{picked['name']}” instead.")
+                why = ("That quest leads behind the membership paywall" if after_wall
+                       else "The main quest leads to another world")
+                notify(f"{why}. Doing the Wizard City side quest “{picked['name']}” instead.")
                 return True
             emit("no_side_quest_left", was=before[:80])
     except Exception as exc:  # noqa: BLE001
