@@ -63,7 +63,7 @@ python3 Tools/GameData/trainers.py --world Krokotopia          # every trainer i
 python3 Tools/GameData/trainers.py --doors --world WizardCity  # the doors it knows, with the point it walks from
 ```
 
-`Tests/Engine` checks the reader against the installed game when the game is there: each school's first spells and order, the Wizard City professors' lists up to level 33 as they were when they were written by hand, Dworgyn for Death after Malorn, Alhazred for Balance in Krokotopia, and the named doors against the doors walked live.
+`Tests/EngineTests` checks the reader against the installed game when the game is there: each school's first spells and order, the Wizard City professors' lists up to level 33 as they were when they were written by hand, Dworgyn for Death after Malorn, Alhazred for Balance in Krokotopia, and the named doors against the doors walked live.
 
 When a trainer's window opens with an empty list, the wizard already knows what he was sent for; that is taken as an answer and the next trainer in line gets his turn. When every placed trainer has taught him all they have for his school, the engine says so once and makes no more trips.
 
