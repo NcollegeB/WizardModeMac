@@ -3633,6 +3633,11 @@ async def world_trip(client, world):
             return await fail("no Spiral door known in " + world_words(worlds.world_of(here)))
         x, y, z, door_zone = spot
         if here != door_zone:
+            # The doors spell training walks (door_map.py: named doors, the navigator's gates and
+            # doors seen). wizsprinter's navigator, asked for the Spiral door's room from
+            # Ravenwood, went out to the Commons instead and stood there (2026-11-26 10:30Z).
+            here = await _through_doors(client, here, door_zone)
+        if here != door_zone:
             from wizwalker.extensions.wizsprinter.wiz_navigator import toZone
             previous_teleport = client.__dict__.get("teleport")
             client.teleport = walking_teleport(client)
@@ -3668,6 +3673,23 @@ async def world_trip(client, world):
         flags["questing"] = True
         with contextlib.suppress(Exception):
             client.questing_status = True
+
+
+async def _through_doors(client, here, goal) -> str:
+    """Walk the known doors from `here` to `goal` (door_map.py, as spell training does); the zone
+    he ends in."""
+    doors = spell_training._doors()
+    route = doors.route(here, goal) or []
+    game = spell_training.Game(client)
+    for door in route:
+        if door["from"] != here:
+            break
+        arrived = await game.through_door(door["spot"], here, doors.front(door))
+        emit("world_trip_door", zone=here, to=door["to"], arrived=arrived, source=door["source"])
+        if arrived != door["to"]:
+            break
+        here = arrived
+    return await client.zone_name() or here
 
 
 async def _spiral_door_here(client):
