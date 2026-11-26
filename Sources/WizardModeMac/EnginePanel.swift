@@ -42,6 +42,10 @@ final class EngineSession: ObservableObject {
     private var worldListRead = Date.distantPast
     /// Set while the screen watch cannot look at the game (ScreenPermission).
     @Published private(set) var screenBlind: String?
+    /// What a first run needs (SetupChecks), checked every few seconds.
+    @Published private(set) var setupChecks: [SetupCheck] = []
+    @Published private(set) var setupSeen = UserDefaults.standard.bool(forKey: EngineSession.setupSeenKey)
+    private static let setupSeenKey = "setupCardSeen"
     private var toldBlind = false
     private static let screenWatchKey = "screenWatch"
     private static let grantedBuildKey = "screenGrantedBuild"
@@ -184,6 +188,7 @@ final class EngineSession: ObservableObject {
     func watchScreen() async {
         while !Task.isCancelled {
             checkScreenPermission()
+            checkSetup()
             // After the engine stops because the game closed, keep looking for a while: a client
             // that dies can leave its Mac window on screen with nothing behind it.
             let afterClose = Date() < ghostWatchUntil
@@ -204,6 +209,23 @@ final class EngineSession: ObservableObject {
             }
             try? await Task.sleep(nanoseconds: 3_000_000_000)
         }
+    }
+
+    /// The "Getting started" card shows while something required is missing, and on a first
+    /// launch until the user has seen it.
+    var showSetup: Bool { !setupChecks.isEmpty && (SetupChecks.needsAttention(setupChecks) || !setupSeen) }
+
+    func dismissSetup() {
+        setupSeen = true
+        UserDefaults.standard.set(true, forKey: Self.setupSeenKey)
+    }
+
+    private func checkSetup() {
+        let checks = SetupChecks.evaluate(gameFound: DeimosEngine.gameInstalled(at: engine?.gameApp ?? DeimosEngine.defaultGameApp()),
+                                          runtimeReady: engine != nil,
+                                          screenRecording: screenWatch ? CGPreflightScreenCaptureAccess() : nil,
+                                          loginSaved: savedUsername != nil)
+        if checks != setupChecks { setupChecks = checks }
     }
 
     /// Checked every three seconds, engine running or not: a blind screen watch is said loudly.
@@ -425,6 +447,7 @@ struct EnginePanel: View {
                             .padding(10).frame(maxWidth: .infinity, alignment: .leading)
                             .background(RoundedRectangle(cornerRadius: 10).fill(Color.red))
                     }
+                    if session.showSetup { setupCard }
                     statusCard
                     Card(title: "Automation", systemImage: nil) {
                         Toggle(isOn: $session.flags.questing) {
@@ -634,6 +657,27 @@ struct EnginePanel: View {
             }
             Spacer(minLength: 4)
             StatusPill(state: RunState(running: session.running, status: session.status, liveness: session.liveState))
+        }
+    }
+
+    /// What a first run needs, each with its one-line fix.
+    private var setupCard: some View {
+        Card(title: "Getting started", systemImage: nil) {
+            ForEach(session.setupChecks) { check in
+                VStack(alignment: .leading, spacing: 2) {
+                    Label(check.title, systemImage: check.ok ? "checkmark.circle.fill" : check.required ? "xmark.circle.fill" : "circle")
+                        .font(Theme.body(12.5, .semibold))
+                        .foregroundStyle(check.ok ? Theme.School.life.deep : check.required ? Color.red : Theme.inkSoft)
+                    if !check.ok {
+                        Text(check.fix)
+                            .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.inkSoft)
+                            .fixedSize(horizontal: false, vertical: true).padding(.leading, 22)
+                    }
+                }
+            }
+            if !SetupChecks.needsAttention(session.setupChecks) {
+                Button("Got it") { session.dismissSetup() }
+            }
         }
     }
 
