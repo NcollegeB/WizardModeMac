@@ -27,6 +27,9 @@ final class EngineSession: ObservableObject {
         }
     }
     @Published private(set) var screenLine = ""
+    /// The worlds the engine offers for "Side quests in ... only" (its worlds.json, from game data).
+    @Published private(set) var worldChoices: [WorldChoice] = []
+    private var worldListRead = Date.distantPast
     /// Set while the screen watch cannot look at the game (ScreenPermission).
     @Published private(set) var screenBlind: String?
     private var toldBlind = false
@@ -242,6 +245,11 @@ final class EngineSession: ObservableObject {
 
     private func refresh() {
         guard let engine else { return }
+        if Date().timeIntervalSince(worldListRead) > 10 {
+            worldListRead = Date()
+            let found = WorldChoice.load(from: engine.worldListFile)
+            if found != worldChoices { worldChoices = found }
+        }
         let latest = engine.status()
         let wasActive = liveness.state.isActive
         let state = liveness.observe(status: latest, ownProcess: engine.ownRun, processExists: DeimosEngine.processExists)
@@ -432,10 +440,23 @@ struct EnginePanel: View {
                         }
                         .disabled(!session.flags.dialogue).padding(.leading, 38)
                         Toggle(isOn: $session.flags.stayInWorld) {
-                            Text("Side quests in this world only").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Side quests in one world only").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
+                                // The world list (user, 2026-11-26: "a drop down list, not change the UI too much").
+                                Picker("World", selection: $session.flags.stayWorld) {
+                                    Text("The world he is in").tag("")
+                                    ForEach(session.worldChoices) { world in Text(world.name).tag(world.key) }
+                                    if !session.flags.stayWorld.isEmpty,
+                                       !session.worldChoices.contains(where: { $0.key == session.flags.stayWorld }) {
+                                        Text(session.flags.stayWorld).tag(session.flags.stayWorld)
+                                    }
+                                }
+                                .labelsHidden().pickerStyle(.menu).fixedSize()
+                                .disabled(!session.flags.stayInWorld)
+                            }
                         }
                         .disabled(!session.flags.dialogue || !session.flags.sideQuests).padding(.leading, 38)
-                        .help("Does the quests the quest book lists under the world he is in, and switches off a main quest that leads to another world. When none is left, the game's Quest Finder points him to a new one.")
+                        .help("Does the quests the quest book lists under one world, and switches off a main quest that leads to another. A world picked from the list is where he is taken (the dorm, then the Spiral door) and kept. When none is left, the game's Quest Finder points him to a new one.")
                     }
                     Card(title: "Health", systemImage: nil) {
                         Toggle(isOn: $session.flags.potions) {
