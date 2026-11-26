@@ -958,7 +958,8 @@ def set_trail_file(path):
 # has been followed by a lost client again and again, and in the same places: Triton
 # Avenue's far west lost the client twice on 2026-11-24/25 and again on 2026-11-26 08:03Z,
 # the jump refused 4 s before. Near a spot like that the wizard walks instead.
-REFUSED_NEAR = 2500.0
+REFUSED_NEAR = 1500.0
+REFUSALS_BEFORE_WALKING = 2
 _refusals = {"path": None, "spots": None}
 
 
@@ -984,8 +985,12 @@ def remember_refusal(zone, xyz):
 
 
 def near_refusal(zone, xyz) -> bool:
-    return any(z == zone and ((x - xyz.x) ** 2 + (y - xyz.y) ** 2) ** 0.5 < REFUSED_NEAR
-               for z, x, y in _refusal_spots())
+    """Two or more refusals near here (one undone jump in a busy hub is not a pattern: a
+    single snap-back in The Commons made every trip there walk, straight back through the
+    Nightside portal, 2026-11-26 09:10Z)."""
+    near = [1 for z, x, y in _refusal_spots()
+            if z == zone and ((x - xyz.x) ** 2 + (y - xyz.y) ** 2) ** 0.5 < REFUSED_NEAR]
+    return len(near) >= REFUSALS_BEFORE_WALKING
 
 
 def trail(kind, **data):
