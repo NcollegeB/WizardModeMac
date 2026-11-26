@@ -745,7 +745,8 @@ async def _teleport_object_by_stepping(self, object_address, xyz, wait_on_inuse=
         _settle["refused"] = time.time()
         trail("teleport_refused", hold_seconds=REFUSED_HOLD_SECONDS)
         with contextlib.suppress(Exception):
-            remember_refusal(await self.zone_name(), xyz)
+            if not await self.in_battle():   # a duel pulling him in refuses a jump anywhere
+                remember_refusal(await self.zone_name(), xyz)
         return
     await asyncio.sleep(0.05)
     await _wizwalker_utils.timed_send_key(self.window_handle, Keycode.W, TELEPORT_TAP_SECONDS)
