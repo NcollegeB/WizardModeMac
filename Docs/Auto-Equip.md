@@ -32,7 +32,7 @@ The totals are then rated with the same exchange rates as the items:
 
 The running client only tells the engine *which* items the wizard has: a template id for each item worn (`WizardEquipmentBehavior`) and carried (`WizardInventoryBehavior`). What an item gives, which slot it goes in and who may wear it is read from the installed game's own data files (`Root.wad`: `TemplateManifest.xml` maps a template id to its file under `ObjectData/`), by `Engine/gear_data.py`. So a layout change in a new client build cannot turn into a wrong stat. What was read is kept in `run/gear-cache.json` and thrown away when `Root.wad` changes.
 
-Checked on 2026-11-24 (r814545) against what the game itself shows when the pointer rests on an item in the backpack, for 22 of Wizard's items: the game shows one more than the file stores (a stored 34 is "+35 Max Health", a stored 1 is "+2" flat damage), and percentages are stored 100 higher still (a stored 104 is "+5%" accuracy). The game's Equip button was greyed out for exactly the four items the chooser calls ineligible (other schools' gear) and for none of the others.
+Checked on 2026-11-24 (r814545) against what the game itself shows when the pointer rests on an item in the backpack, for 22 of the test wizard's items: the game shows one more than the file stores (a stored 34 is "+35 Max Health", a stored 1 is "+2" flat damage), and percentages are stored 100 higher still (a stored 104 is "+5%" accuracy). The game's Equip button was greyed out for exactly the four items the chooser calls ineligible (other schools' gear) and for none of the others.
 
 To look at any item the way the engine sees it:
 
@@ -64,7 +64,7 @@ For that, `Engine/gear_chooser.py` gives every item one number in "health points
 | Item cards | 0.2 per copy, at most 0.8: next to nothing. An item that only gives a card goes into an otherwise empty slot and never replaces anything |
 | Other schools' damage, accuracy, critical and pierce; energy; fishing luck | nothing |
 
-The user's own test case: of Wizard's hats, Helm of Nightmares (+3 Death damage, +3% Death resist) wins over Sapphyra's Studded Helm (+35 health), and of his robes Martyr's Raiment (+2 Death damage) wins over Onyx Studded Cloak (+44 health).
+The user's own test case: of the test wizard's hats, Helm of Nightmares (+3 Death damage, +3% Death resist) wins over Sapphyra's Studded Helm (+35 health), and of his robes Martyr's Raiment (+2 Death damage) wins over Onyx Studded Cloak (+44 health).
 
 Every comparison is written to the event log as a `gear_plan` event: each candidate per slot, its number, whether the wizard may wear it and why not.
 
@@ -72,7 +72,7 @@ Every comparison is written to the event log as a `gear_plan` event: each candid
 
 With Questing on, the check runs between quest steps (`engine.guarded_auto_quest_solo`), so a backpack visit and a teleport never overlap; with Questing off it runs from a loop of its own. A visit presses B, clicks the slot's tab (`Tab_Hat` … `Tab_Ring`), finds the row that carries the item's name, selects it, presses `Equip_Item` (never when the game shows it greyed out), and closes the backpack with B. Window names are from the game's `GUI/InventorySpellbookPage.gui`; the rows are the eight windows the game's own equipment tutorial (`Scripts/Tutorials/Equipment/TutorialEquipment.lua`) calls `Item_1` … `Item_8`.
 
-Seen live on 2026-11-24 (`Engine/probe_gear.py`): a row's text is the item's name, an unused row has no text, the `fist` window inside a row is visible when that item is worn, and the worn item is listed first on its slot's tab. A tab with one page of items hides the page number and leaves the old text in it. Two copies of an item show the same name; the worn copy carries the mark and memory tells the others apart. Should the rows ever show no text at all, each row is tried in turn and memory decides which press was the right one; a row is then clicked midway between its `lockN` and `crownsN` markers.
+Seen live on 2026-11-24 (`Tools/Probes/probe_gear.py`): a row's text is the item's name, an unused row has no text, the `fist` window inside a row is visible when that item is worn, and the worn item is listed first on its slot's tab. A tab with one page of items hides the page number and leaves the old text in it. Two copies of an item show the same name; the worn copy carries the mark and memory tells the others apart. Should the rows ever show no text at all, each row is tried in turn and memory decides which press was the right one; a row is then clicked midway between its `lockN` and `crownsN` markers.
 
 In memory, an item's template id is the low half of the 64-bit number at offset 96 (the high half read 2304 for every item).
 
@@ -83,7 +83,7 @@ In memory, an item's template id is the low half of the 64-bit number at offset 
 | `Engine/gear_data.py` | Reads items from the game's data files. No game needed. |
 | `Engine/gear_chooser.py` | Requirements, the number for an item, the plan. Pure. |
 | `Engine/auto_equip.py` | The engine step and `Game`, the only part that touches the client. |
-| `Engine/probe_gear.py` | A look at the items in memory and at the backpack window; presses no Equip. |
+| `Tools/Probes/probe_gear.py` | A look at the items in memory and at the backpack window; presses no Equip. |
 | `Tools/GameData/gear.py` | Shows any item by id or name as the engine sees it. |
 | `Tests/EngineTests/test_auto_equip.py` | Offline tests, including object files built in the game's format and, when the game is installed, its real files. |
 
@@ -91,7 +91,7 @@ Events: `gear_plan`, `auto_equip_would` (dry run), `auto_equip_start`, `gear_row
 
 ## Live runs
 
-**2026-11-24 20:06Z, a look (`Engine/probe_gear.py`).** Wizard (Death, level 10, 702 health) in the Shopping District. 64 items read from memory; the backpack opened with B and closed again; rows, tabs, the worn mark and the item cards were recorded; nothing worn changed. He wore a hat, boots, a ring, a wand and a deck, and no robe, athame or amulet.
+**2026-11-24 20:06Z, a look (`Tools/Probes/probe_gear.py`).** The wizard (Death, level 10, 702 health) in the Shopping District. 64 items read from memory; the backpack opened with B and closed again; rows, tabs, the worn mark and the item cards were recorded; nothing worn changed. He wore a hat, boots, a ring, a wand and a deck, and no robe, athame or amulet.
 
 **2026-11-24 20:36Z, the first real run** (engine from this branch, Questing off, a dry run first and then live through the control file). The dry run inside the game's runtime gave exactly the plan worked out on the Mac from the look. Live, the visit took 14 seconds: B, then for each slot its tab, the named row and Equip, one press each, then B.
 

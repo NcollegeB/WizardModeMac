@@ -6,6 +6,9 @@ needs. This unpacks that bundle (no download) and adds a tiny launcher so the
 official Wizard101 runtime can run the pinned Python *sources* directly.
 
     python3 Tools/DeimosRuntime/build.py [path/to/Deimos.exe]
+
+prepare.sh runs this with the Deimos.exe of the pinned commit. The launcher is linked with
+Rust's bundled lld (rustup, any Mac) or LLVM's lld-link, and compiled with clang.
 """
 import marshal, shutil, struct, subprocess, sys, zlib
 from pathlib import Path, PureWindowsPath
@@ -13,7 +16,7 @@ from pathlib import Path, PureWindowsPath
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 OUT = ROOT / '.build/deimos-runtime'
-DEFAULT_EXE = ROOT / '../../work/Deimos-Wizard101/Deimos.exe'
+DEFAULT_EXE = ROOT / '.build/deimos-prepare/Deimos.exe'  # where prepare.sh puts it
 MAGIC = b'MEI\014\013\012\013\016'
 PYC_MAGIC = (3571).to_bytes(2, 'little') + b'\r\n'  # CPython 3.13
 
@@ -67,25 +70,45 @@ def unpack_pyz(blob: bytes, lib: Path):
         target.write_bytes(magic + b'\0' * 12 + zlib.decompress(blob[pos:pos + length]))
 
 
+def find_linker() -> list:
+    """A COFF linker: Rust's own lld for this Mac (Apple silicon or Intel), else lld-link."""
+    try:
+        sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
+        info = subprocess.check_output(['rustc', '-vV'], text=True).splitlines()
+        host = next(line.split(':', 1)[1].strip() for line in info if line.startswith('host:'))
+        lld = sysroot / 'lib/rustlib' / host / 'bin/rust-lld'
+        if lld.exists():
+            return [str(lld), '-flavor', 'link']
+    except (OSError, subprocess.CalledProcessError, StopIteration):
+        pass
+    lld_link = shutil.which('lld-link')
+    if lld_link:
+        return [lld_link]
+    raise SystemExit('No linker for the launcher: install Rust (https://rustup.rs) or LLVM (lld-link).')
+
+
 def launcher(out: Path):
-    sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
-    lld = sysroot / 'lib/rustlib/aarch64-apple-darwin/bin/rust-lld'
+    if not shutil.which('clang'):
+        raise SystemExit('clang is needed for the launcher: install the Xcode command line tools (xcode-select --install).')
+    link = find_linker()
     work = out / '_build'
     work.mkdir(exist_ok=True)
     libs = []
     for library, names in {'kernel32': ['GetCommandLineW', 'ExitProcess'], 'shell32': ['CommandLineToArgvW'], 'python313': ['Py_Main']}.items():
         definition = work / f'{library}.def'
         definition.write_text(f'LIBRARY {library}.dll\nEXPORTS\n' + '\n'.join(names) + '\n')
-        subprocess.run([str(lld), '-flavor', 'link', '/lib', f'/def:{definition}', '/machine:x64', f'/out:{work / library}.lib'], check=True)
+        subprocess.run([*link, '/lib', f'/def:{definition}', '/machine:x64', f'/out:{work / library}.lib'], check=True)
         libs.append(str(work / f'{library}.lib'))
     obj = work / 'pyrun.obj'
     subprocess.run(['clang', '--target=x86_64-pc-windows-msvc', '-ffreestanding', '-fno-builtin', '-fno-stack-protector', '-fno-ident', '-Os', '-c', str(HERE / 'pyrun.c'), '-o', str(obj)], check=True)
-    subprocess.run([str(lld), '-flavor', 'link', '/entry:mainCRTStartup', '/subsystem:console', '/nodefaultlib', '/machine:x64', '/Brepro', f'/out:{out / "pyrun.exe"}', str(obj), *libs], check=True)
+    subprocess.run([*link, '/entry:mainCRTStartup', '/subsystem:console', '/nodefaultlib', '/machine:x64', '/Brepro', f'/out:{out / "pyrun.exe"}', str(obj), *libs], check=True)
     shutil.rmtree(work)
 
 
 def main():
     exe = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_EXE
+    if not exe.is_file():
+        raise SystemExit(f'{exe} not found. Run Tools/DeimosRuntime/prepare.sh, which takes it from the pinned Deimos commit.')
     if OUT.exists():
         shutil.rmtree(OUT)
     OUT.mkdir(parents=True)

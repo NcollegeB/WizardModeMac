@@ -13,6 +13,8 @@ from ctypes import wintypes
 import pymem.process
 from wizwalker import utils
 
+import screen_watch
+
 CLIENT_EXE = "wizardgraphicalclient.exe"
 LOGIN_SCREEN_SECONDS = 7  # upstream's wait; it has no check for the login screen either
 
@@ -33,8 +35,6 @@ def read_credentials_from_stdin():
 def remove_dead_clients() -> int:
     """A crashed client can stay behind as a process with no window, and blocks nothing but confusion."""
     user32 = ctypes.windll.user32
-    kernel32 = ctypes.windll.kernel32
-    kernel32.OpenProcess.restype = wintypes.HANDLE
     with_window = set()
     for handle in utils.get_all_wizard_handles():
         pid = wintypes.DWORD()
@@ -43,11 +43,8 @@ def remove_dead_clients() -> int:
     removed = 0
     for entry in pymem.process.list_processes():
         if entry.szExeFile.decode(errors="replace").lower() == CLIENT_EXE and entry.th32ProcessID not in with_window:
-            process = kernel32.OpenProcess(0x0001, False, entry.th32ProcessID)  # PROCESS_TERMINATE
-            if process and kernel32.TerminateProcess(ctypes.c_void_p(process), 1):
+            if screen_watch.terminate_process(entry.th32ProcessID):
                 removed += 1
-            if process:
-                kernel32.CloseHandle(ctypes.c_void_p(process))
     return removed
 
 

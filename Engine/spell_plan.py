@@ -1,6 +1,6 @@
 """Which spells each school's trainers teach, the way to each trainer, and the checks before a spell is bought.
 
-Plain data and pure functions: nothing here reads the game, so `Tests/Engine` runs it with any
+Plain data and pure functions: nothing here reads the game, so `Tests/EngineTests` runs it with any
 Python. `spell_training.py` does the travelling and clicking.
 
 The table is the game's own. `Tools/GameData/trainers.py` reads it from the installed client's

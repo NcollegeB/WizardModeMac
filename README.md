@@ -20,20 +20,57 @@ It works by reading and writing the game client's memory, like Deimos does on Wi
 
 ## Build and run
 
-The app targets macOS 14 or later and builds with Swift 5.10 or later. The official Wizard101 app supplies the game runtime. A separate CrossOver installation is unnecessary. The engine files come from a checkout of Deimos at the pinned commit (default location `../../work/Deimos-Wizard101`).
+### What you need
+
+- macOS 14 or later. It has been run on Apple silicon.
+- The official Wizard101 app from wizard101.com, in `/Applications` or `~/Applications` (or set `WIZARD101_APP` to where it is). Log in once with its own launcher so it patches the game. The game's own runtime runs the engine: no CrossOver or other Wine is needed.
+- The Xcode command line tools (`xcode-select --install`) for Swift 5.10 or later and clang.
+- Rust (https://rustup.rs), whose bundled linker builds the engine's small Windows launcher. LLVM's `lld-link` works too.
+- Python 3 and git. The first `prepare.sh` downloads the pinned Deimos commit from GitHub (about 20 MB).
+
+### Build
 
 ```sh
-swift test
-python3 -m unittest discover -s Tests/Engine
-python3 -m unittest discover -s Tests/EngineTests
-Tools/DeimosRuntime/prepare.sh
+Tools/DeimosRuntime/prepare.sh   # once: fetches Deimos at the pinned commit and builds the engine runtime under .build/
 ./scripts/build-app.sh
 open .build/WizardModeMac.app
 ```
 
-Open the game, pick your wizard and enter the world, then press Start in WizardModeMac. No Screen Recording or Accessibility permission is needed. The older screen-reading prototype is still in `WizardModeCore` and reachable through `--status`, `--observe` and `--test-background-keyboard`.
+`prepare.sh` can also use a Deimos checkout you already have: `Tools/DeimosRuntime/prepare.sh path/to/Deimos-Wizard101` (or set `DEIMOS_UPSTREAM`). Only the pinned commit is used either way.
 
-The code and Deimos attribution are available under the [GPL-3.0 license](LICENSE). Screen captures and game logs stay on the Mac.
+Open the game, pick your wizard and enter the world, then press Start in WizardModeMac. With automatic login switched on, the app starts the game and logs in by itself; the login is kept in the macOS Keychain and handed to the engine without touching a file. The engine needs no macOS permission. The optional screen watchdog (pop-ups, frozen or dead game windows) needs Screen Recording. The older screen-reading prototype is still in `WizardModeCore` and reachable through `--status`, `--observe` and `--test-background-keyboard`.
+
+### Tests
+
+```sh
+swift test
+pip3 install loguru lark   # once, for the combat tests
+python3 -m unittest discover -s Tests/EngineTests
+```
+
+The engine tests run without the game. The combat tests also need the pinned Deimos sources from `prepare.sh` (or `DEIMOS_SRC` pointing at a Deimos checkout) and are skipped without them. A few tests compare against the installed game's data files and are skipped when the game is not installed.
+
+### Settings
+
+The app's toggles cover everyday use. These environment variables are for other setups and for development:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `WIZARD101_APP` | `/Applications/Wizard101.app`, else `~/Applications/Wizard101.app` | The official game app. |
+| `DEIMOS_UPSTREAM` | `.build/deimos-upstream`, fetched when missing | The Deimos checkout `prepare.sh` reads. |
+| `WIZARDMODE_ENGINE_ROOT` | the copy inside the app | Run the engine from a source checkout instead, so Python changes need no rebuild. A one-line file `~/Library/Application Support/WizardModeMac/engine-root` does the same. |
+| `ENGINE_QUIET_REALM` | `1` | `0` keeps the realm the game picks after an automatic login, instead of moving to the least crowded one. |
+| `ENGINE_LOG_LEVEL` | `INFO` | The engine's log level (`DEBUG` for more). |
+| `ENGINE_CARD_TIMELINE` | off | `1` records what the engine reads of the hand during the first 90 s of each duel. For checking a new game version. |
+| `WM_EVIDENCE_DIR` | `~/Documents/wm-live-shots` | Where `Tools/Evidence` and `Tools/Probes` put screenshots and trial results. |
+
+The other `ENGINE_*` switches are described where they are read, in `Engine/engine.py` and `Engine/mac_adapter.py`.
+
+### Your data
+
+The app keeps its files in `~/Library/Application Support/WizardModeMac/`: the toggles, the engine's status and logs (`run/events.jsonl`, `run/actions.log`, `run/engine.log`), pictures the screen watchdog kept (`run/watchdog/`), and what spell training and the deck and gear features remember about your wizard. WizardModeMac does not upload them. These files name your wizard and where it has been, so look through them before you attach them to a bug report.
+
+The code and Deimos attribution are available under the [GPL-3.0 license](LICENSE).
 
 ## After a game update
 

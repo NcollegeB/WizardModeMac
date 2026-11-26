@@ -150,6 +150,18 @@ final class DeimosEngineTests: XCTestCase {
         XCTAssertEqual(environment["PATH"], "/usr/bin")
     }
 
+    func testGameAppIsSetByEnvironmentOrFoundInEitherApplicationsFolder() throws {
+        let root = try temporaryDirectory()
+        let system = root.appendingPathComponent("Applications"), mine = root.appendingPathComponent("home/Applications")
+        XCTAssertEqual(DeimosEngine.defaultGameApp(environment: [:], applications: [system, mine]).path,
+                       system.appendingPathComponent("Wizard101.app").path, "not installed anywhere: the usual place")
+        try FileManager.default.createDirectory(at: mine.appendingPathComponent("Wizard101.app"), withIntermediateDirectories: true)
+        XCTAssertEqual(DeimosEngine.defaultGameApp(environment: [:], applications: [system, mine]).path,
+                       mine.appendingPathComponent("Wizard101.app").path)
+        XCTAssertEqual(DeimosEngine.defaultGameApp(environment: ["WIZARD101_APP": "/Games/Wizard101.app"], applications: [system, mine]).path,
+                       "/Games/Wizard101.app")
+    }
+
     func testLoginTravelsOnlyThroughStdin() throws {
         let root = try temporaryDirectory()
         let engine = DeimosEngine(layout: .checkout(root), runDirectory: root.appendingPathComponent("run"))

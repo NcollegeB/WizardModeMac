@@ -1,13 +1,13 @@
 #!/bin/sh
 # Screenshot the game window every INTERVAL seconds (default 60) during a live test.
-# usage: Tools/Evidence/live_shots.sh [interval] [folder]
+# usage: Tools/Evidence/live_shots.sh [interval] [folder]   (folder: WM_EVIDENCE_DIR, else ~/Documents/wm-live-shots)
 # Each shot is saved at 1280 px wide as <UTC time>.png; latest.png always points to the
 # newest, and frozen.txt says how many shots in a row looked the same (a stuck wizard or
 # a hung client). Stop it with Ctrl-C or by killing the process.
 main() {
     HERE="$(cd "$(dirname "$0")" && pwd)"
     INTERVAL="${1:-60}"
-    OUT="${2:-$HOME/Documents/wm-live-shots}"
+    OUT="${2:-${WM_EVIDENCE_DIR:-$HOME/Documents/wm-live-shots}}"
     mkdir -p "$OUT"
     BIN="$OUT/.gamewindow"
     # screencapture may not write into ~/Documents; it captures to a temporary folder.

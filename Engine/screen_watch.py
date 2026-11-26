@@ -363,13 +363,21 @@ def terminate_client(window_handle):
     import ctypes
     from ctypes import wintypes
 
-    user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
-    kernel32.OpenProcess.restype = wintypes.HANDLE
     pid = wintypes.DWORD()
-    user32.GetWindowThreadProcessId(window_handle, ctypes.byref(pid))
-    if not pid.value:
+    ctypes.windll.user32.GetWindowThreadProcessId(window_handle, ctypes.byref(pid))
+    return terminate_process(pid.value)
+
+
+def terminate_process(pid) -> bool:
+    """End one process of the game's runtime by its id. The one place the engine does this."""
+    import ctypes
+    from ctypes import wintypes
+
+    if not pid:
         return False
-    process = kernel32.OpenProcess(0x0001, False, pid.value)  # PROCESS_TERMINATE
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    process = kernel32.OpenProcess(0x0001, False, pid)  # PROCESS_TERMINATE
     if not process:
         return False
     try:

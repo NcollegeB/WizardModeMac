@@ -181,7 +181,36 @@ def emit(kind, **data):
     print(kind, {k: v for k, v in data.items() if k not in ("kind", "t")}, flush=True)
 
 
+# The app takes a status file older than a few seconds (EngineStatus.isLive) for an engine
+# that has exited. Long steps write nothing of their own (attaching, a login, a realm change,
+# waiting out a duel before a stop, starting the game again after a lost client), so a
+# heartbeat writes the file again every few seconds with the fields of the last write_status
+# call. Without it the app said "The engine stopped unexpectedly" during such a step, and with
+# automatic restarts on it started a second engine (2026-11-26: "it keeps saying the engine
+# stopped").
+STATUS_HEARTBEAT_SECONDS = 2
+status_fields = {}
+
+
 def write_status(**fields):
+    """Write the status file now. The fields replace those of the last call (zone, health, ...)."""
+    status_fields.clear()
+    status_fields.update(fields)
+    _write_status_file()
+
+
+async def status_heartbeat():
+    """Runs for the engine's whole life: main() starts it and cancels it before the last write.
+    A failed write must not end it, because a status file that stops changing reads as an
+    engine that has gone. It rewrites the last fields; write_status() would clear them."""
+    while True:
+        await asyncio.sleep(STATUS_HEARTBEAT_SECONDS)
+        if state.get("phase") != "stopped":
+            with contextlib.suppress(Exception):
+                _write_status_file()
+
+
+def _write_status_file():
     if not args.status:
         return
     body = {"phase": state["phase"], "stopReason": state["stop"], "updated": time.time(), "pid": os.getpid(),
@@ -192,7 +221,7 @@ def write_status(**fields):
     body.update(settings)
     body.update(spell_training.status())
     body.update(auto_equip.status())
-    body.update(fields)
+    body.update(status_fields)
     tmp = args.status + ".tmp"
     with contextlib.suppress(OSError):
         with open(tmp, "w", encoding="utf-8") as f:
@@ -1506,7 +1535,7 @@ async def go_to_quiet_realm(client):
                 await click_window_by_path(client, close_spellbook_path, True)
 
 
-TEAM_UP_BUTTON = ["WorldView", "NPCRangeWin", "imgBackground", "TeamUpButton"]
+TEAM_UP_BUTTON = ["WorldView", "NPCRangeWin", "imgBackground", "TeamUpButton"]  # Deimos src/paths.py
 TEAM_UP_HOLD_FILE = os.path.join(os.path.dirname(os.path.abspath(args.events)), "hold_at_team_up")
 TEAM_UP_HOLD_SECONDS = 180
 
@@ -1581,7 +1610,6 @@ async def init_client_attrs(client):
 # a duel, the next sigil on the same objective is entered through the game's Team Up
 # button. If no team forms within TEAM_UP_WAIT the queue is left and he goes in alone.
 # Deimos's own team_up waits for a team forever.
-TEAM_UP_BUTTON = ["WorldView", "NPCRangeWin", "imgBackground", "TeamUpButton"]  # Deimos src/paths.py
 TEAM_UP_CONFIRM = ["WorldView", "TeamUpConfirmationWindow", "TeamUpConfirmationBackground", "TeamUpButton"]
 TEAM_UP_WAIT = 300
 TEAM_UP_ARMED_FOR = team_up_rules.ARMED_FOR
@@ -1606,7 +1634,7 @@ def in_team_up_instance(zone) -> bool:
 async def join_team_fight(client, teammates):
     """After a Team Up loads in, go to the fight instead of waiting at the entrance.
 
-    Live test 2026-11-23: the team loaded into Bastilla Gravewynd's instance and Wizard stood
+    Live test 2026-11-23: the team loaded into Bastilla Gravewynd's instance and the wizard stood
     at the entrance until the user walked him in. Teammates usually start the duel at the
     boss; touching that duel circle joins it. The target is the nearest mob (Deimos's Auto
     Sigil does the same after entering), then the quest marker, which points at the boss.
@@ -1732,7 +1760,7 @@ async def team_up_texts(client):
     """Text of every visible window inside a window whose name mentions Team Up."""
     texts = []
     with contextlib.suppress(Exception):
-        pending, inside = [(w, False) for w in await client.root_window.children()], []
+        pending = [(w, False) for w in await client.root_window.children()]
         seen = 0
         while pending and seen < 600:
             window, teamed = pending.pop()
@@ -1782,7 +1810,7 @@ async def start_team_up(client, original_send_key) -> bool:
 
     Returns at once, like the X press it replaces. Deimos's sigil step presses X and then
     waits for a loading screen; in the live test of 2026-11-23 the X press was held until
-    the team had already loaded in, so that wait never ended and questing hung (Wizard
+    the team had already loaded in, so that wait never ended and questing hung (the wizard
     stood in the instance until the user walked him to the fight). Now the loading screen
     comes while Deimos is watching for it, whether a team forms or he enters alone.
     """
@@ -1883,13 +1911,13 @@ async def team_up_wait(client, zone, original_send_key):
 SIGIL_NEAR = 450        # a teleport ending this close to a sigil is a teleport onto it
 SIGIL_STOP_SHORT = 380  # where he lands instead, then walks in
 SIGIL_STEP = 60
-SIGIL_LAST_STEP = 40
+SIGIL_LAST_STEP = 40       # closer than this he is on the sigil: whatever it does, it does
 SIGIL_LANDING_SLACK = 600   # a landing farther than this from where it aimed was undone by the game
-TEAM_UP_LANDING_RETRY = 30  # seconds before another Team Up landing after one was undone    # closer than this he is on the sigil: whatever it does, it does
+TEAM_UP_LANDING_RETRY = 30  # seconds before another Team Up landing after one was undone
 
 
 async def sigils_near(client, xyz, radius=SIGIL_NEAR):
-    """Sigil objects within radius of xyz, nearest first (probe_tp.py finds them by name)."""
+    """Sigil objects within radius of xyz, nearest first (Tools/Probes/probe_tp.py lists them by name)."""
     found = []
     for entity in await client.get_base_entity_list():
         with contextlib.suppress(Exception):
@@ -1931,7 +1959,7 @@ async def team_up_button_loop(client):
 async def approach_sigil_for_team_up(client, original_teleport, original_send_key, sigil_name, sigil):
     """Land short of a boss sigil and walk up to it, pressing Team Up as soon as it shows.
 
-    Live test 2026-11-24: questing teleported Wizard straight onto Foulgaze's sigil inside an
+    Live test 2026-11-24: questing teleported the wizard straight onto Foulgaze's sigil inside an
     Olde Town interior. Walk-in sigils start the duel on contact, so X was never pressed and
     Team Up never had a chance; he lost alone again. Returns True once queued.
     """
@@ -2029,7 +2057,7 @@ async def team_up_test(client, place):
     """Test aid (--team-up-test PLACE): queue for Team Up at a sigil in PLACE, fight with the team.
 
     Checks team fights on a new client build without waiting for a loss. On r815378 the hand
-    read empty in the Team Up fight at Lord Nightshade (2026-11-25 09:40Z), so Wizard passed
+    read empty in the Team Up fight at Lord Nightshade (2026-11-25 09:40Z), so the wizard passed
     every round. Questing stays off; the queue, the walk to the team's fight and the duels
     are the code that runs after a loss. If no team forms he does not go in alone. Ends
     after TEAM_UP_TEST_FIGHTS team fights, when he leaves the instance, or after
@@ -2259,7 +2287,6 @@ async def report_combat_reads(client):
     read empty on r815378), and this is where it shows first."""
     from wizwalker.combat import CombatHandler
     reader = CombatHandler(client)
-    timeline = asyncio.create_task(card_timeline(client))
     for _ in range(120):
         await asyncio.sleep(0.5)
         try:
@@ -2303,13 +2330,27 @@ async def report_combat_reads(client):
          tree=await describe_duel_windows(client))
 
 
+# Written for the r815378 update that moved the cards (2026-11-25). Every duel it reads
+# about forty spots in each card window twice a second, so it runs only when asked for:
+# ENGINE_CARD_TIMELINE=1.
+CARD_TIMELINE = os.environ.get("ENGINE_CARD_TIMELINE") == "1"
+
+
 async def card_timeline(client, seconds=90):
     """Every half second for the first 90 s of a duel: the hand and the first card as the
     engine sees them, written down whenever something changes; and once, while the planning
-    window is up, everything under it with its type. Shows where the cards really are."""
-    from wizwalker.constants import Primitive
+    window is up, everything under it with its type. Shows where the cards really are.
+    A duel that ends sooner still reports what was seen."""
+    rows = []
+    try:
+        await _card_timeline_rows(client, seconds, rows)
+    finally:
+        emit("card_timeline", rows=rows)
+
+
+async def _card_timeline_rows(client, seconds, rows):
     from wizwalker.memory.memory_objects.spell import DynamicGraphicalSpell
-    started, last, rows, planning_dumped = time.time(), None, [], False
+    started, last, planning_dumped = time.time(), None, False
     while time.time() - started < seconds and len(rows) < 40:
         await asyncio.sleep(0.5)
         try:
@@ -2345,7 +2386,6 @@ async def card_timeline(client, seconds=90):
                 rows.append(dict(row, t=round(time.time() - started, 1)))
         except Exception as exc:
             rows.append({"t": round(time.time() - started, 1), "error": repr(exc)[:80]})
-    emit("card_timeline", rows=rows)
 
 
 async def window_listing(window, depth=0, out=None):
@@ -2403,10 +2443,13 @@ async def combat_loop(client):
             emit("combat_start", health=await client.stats.current_hitpoints(), position=str(await client.body.position()))
             battle = make_battle(client)
             report = asyncio.create_task(report_combat_reads(client))
+            timeline = asyncio.create_task(card_timeline(client)) if CARD_TIMELINE else None
             try:
                 await battle.wait_for_combat()
             finally:
                 report.cancel()
+                if timeline is not None:
+                    timeline.cancel()
             emit("combat_end", health=await client.stats.current_hitpoints())
             with contextlib.suppress(Exception):
                 await note_duel_outcome(client, before)
@@ -3500,6 +3543,7 @@ async def session(credentials) -> str:
     # loading screen of the relaunched client look 90 s old and end that client too.
     state.pop("loading_since", None)
     tasks = []
+    guard = None
     lost = False
     mac_adapter.halted["on"] = False
     try:
@@ -3580,12 +3624,7 @@ async def session(credentials) -> str:
                         state.pop("loading_since", None)
                         emit("stuck_on_loading_screen", seconds=LOADING_LIMIT_SECONDS, game_log_kept=keep_game_log())
                         notify("The game was stuck on a loading screen. Restarting it.")
-                        kernel32 = ctypes.windll.kernel32
-                        kernel32.OpenProcess.restype = ctypes.c_void_p
-                        handle = kernel32.OpenProcess(0x0001, False, client.process_id)
-                        if handle:
-                            kernel32.TerminateProcess(ctypes.c_void_p(handle), 1)
-                            kernel32.CloseHandle(ctypes.c_void_p(handle))
+                        screen_watch.terminate_process(client.process_id)
                 else:
                     state.pop("loading_since", None)
             restart = state.pop("restart_loops", None)
@@ -3644,10 +3683,15 @@ async def session(credentials) -> str:
         return "stopped"
     finally:
         # Whatever happened above, the hooks come out of the client. BaseException on
-        # purpose: a cancellation arriving here must not skip the detach.
+        # purpose: a cancellation arriving here must not skip the detach. The watchdog, a
+        # Team Up test and the side-quest tasks are stopped too: after an error in the loop
+        # above they were left running, and the watchdog could still press Play or close
+        # menus after the detach. A side-quest hunt would go on with the old client after a
+        # relaunch.
         mac_adapter.halted["on"] = True   # nothing still running may move him once we detach
         try:
-            await cancel_all(tasks + ([team_up["task"]] if team_up.get("task") else []))
+            await cancel_all(tasks + [task for task in (guard, team_up.get("task"), state.get("team_up_test"),
+                                                        state.get("hunt_task"), state.get("side_quest_after_stall")) if task])
         except BaseException as exc:  # noqa: BLE001
             emit("shutdown_interrupted", error=repr(exc)[:200])
         try:
@@ -3681,10 +3725,9 @@ async def main():
     navigator.goToNewWorld = refuse_navigator_world_change
     state["mutex"] = single_instance()
     if state["mutex"] is None:
-        state["stop"] = "another engine is already attached to the game"
-        emit("engine_error", error=state["stop"])
-        state["phase"] = "stopped"
-        write_status()
+        # The status file is the running engine's: writing "stopped" there made the app
+        # think that engine had stopped. Only the shared events file hears about this one.
+        emit("engine_error", error="another engine is already attached to the game")
         return
     # Automatic deck updating keeps its own settings and status files next to the events file.
     deck_update.configure(emit, state, os.path.dirname(os.path.abspath(args.events)))
@@ -3718,18 +3761,6 @@ async def main():
     heartbeat.cancel()
     state["phase"] = "stopped"
     write_status()
-
-
-async def status_heartbeat():
-    """Keep the status file fresh for the engine's whole life. The app counts an engine whose
-    status is over 6 s old as gone: while the game was being started again after a lost
-    client (8 s pause, then login and attach) it said "The engine stopped unexpectedly" and
-    scheduled a second engine (2026-11-26, user: "it keeps saying the engine stopped")."""
-    while True:
-        await asyncio.sleep(2)
-        if state.get("phase") != "stopped":
-            with contextlib.suppress(Exception):
-                write_status()
 
 
 logger.remove()

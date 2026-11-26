@@ -6,3 +6,7 @@ DerivedData/
 *.log
 *.xcuserstate
 __pycache__/
+# Live-test output: screenshots, event logs and trial results show the player's wizard.
+*.jsonl
+wm-live-shots/
+evidence/
