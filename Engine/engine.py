@@ -3378,35 +3378,59 @@ async def hunt_side_quests(client) -> bool:
     return False
 
 
-async def run_side_quest_hunt(client):
-    """Questing waits while the hunt runs; it resumes on a new quest, or stops when no NPC
-    of the world's free zones has one left at this level.
+async def _book_or_finder(client) -> bool:
+    """One more look at the quest book and the Quest Finder; True when a new quest is tracked."""
+    before = await read_objective(client) or ""
+    picked = await asyncio.wait_for(quest_book.track_side_quest(client, skip=walled_quests(), skip_tracked=True), 90)
+    if not picked:
+        return False
+    await asyncio.sleep(3)
+    now = await read_objective(client) or ""
+    if picked.get("finder") and arrowless_target(now) in finder_dead_ends():
+        return False
+    return bool(now) and now != before
 
-    Questing comes back on whatever ends the hunt, except a hunt that finished and found
-    nothing: a hunt that failed, was cancelled or lost its client used to leave questing off
-    for good (the audit, 2026-11-26), and the wizard stood still."""
+
+HUNT_RETRY_SECONDS = 600
+
+
+async def run_side_quest_hunt(client):
+    """Questing waits while the hunt runs and resumes on a new quest. When no NPC of the
+    world's free zones has one at this level, the engine does not stop (user, 2026-11-26: "it
+    shouldnt stop", "diagnose whats wrong and fix the issue or switch to a new side quest"):
+    it looks at the book, the Quest Finder and the NPCs again every 10 minutes, and a new
+    level opens new quests. Questing comes back on whatever ends the hunt."""
     flags["questing"] = client.questing_status = False
-    finished, found = False, False
+    told = False
     try:
-        found = await hunt_side_quests(client)
-        finished = True
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        emit("hunt_failed", error=type(exc).__name__)
+        while state["stop"] is None:
+            found = False
+            try:
+                found = await hunt_side_quests(client)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                emit("hunt_failed", error=type(exc).__name__)
+            if found:
+                return
+            with contextlib.suppress(Exception):
+                if await client.in_battle():
+                    return
+            if not told:
+                told = True
+                emit("world_side_quests_done")
+                notify("Every side quest this world's free areas offer at this level is done or out of reach. "
+                       "Checking again every 10 minutes; a new level opens new quests.")
+            await asyncio.sleep(HUNT_RETRY_SECONDS)
+            with contextlib.suppress(Exception):
+                if await _book_or_finder(client):
+                    emit("side_quest_found_on_retry", objective=(await read_objective(client) or "")[:80])
+                    return
     finally:
         state["hunt_task"] = None
-        if not finished or found:
-            flags["questing"] = True
-            with contextlib.suppress(Exception):
-                client.questing_status = True
-    if finished and not found:
+        flags["questing"] = True
         with contextlib.suppress(Exception):
-            if await client.in_battle():
-                flags["questing"] = client.questing_status = True
-                return
-        notify("No quests are left in this world's free areas at this level. Questing stopped.")
-        request_stop("no quests left in this world at this level")
+            client.questing_status = True
 
 
 async def refuse_other_world(*_args, **_kwargs):
