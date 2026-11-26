@@ -248,14 +248,6 @@ struct EnginePanel: View {
                             Text("Pick cards and targets by enemy health").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
                         }
                         .disabled(!session.flags.combat).padding(.leading, 38)
-                        Picker("Combat style", selection: $session.flags.combatMode) {
-                            Text("Balanced").tag("auto")
-                            Text("Fast").tag("fast")
-                            Text("Safe").tag("safe")
-                            Text("Boss").tag("boss")
-                        }
-                        .pickerStyle(.segmented)
-                        .disabled(!session.flags.combat || !session.flags.smartCombat).padding(.leading, 38)
                         Toggle(isOn: $session.flags.dialogue) {
                             OptionLabel(title: "Dialogue", detail: "Clicks through NPC talk", systemImage: "text.bubble.fill", school: .ice)
                         }

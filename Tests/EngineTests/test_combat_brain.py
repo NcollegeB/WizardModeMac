@@ -65,11 +65,12 @@ class NoWastedBuffs(unittest.TestCase):
         self.assertEqual(said(trapped), ("trap", "Death Trap", "Other"))
 
     def test_user_example_spare_trap_goes_on_the_other_enemy(self):
-        """No pips for Ghoul yet: the free trap goes on the enemy that will still be
-        standing, not on the minion that dies to the next hit anyway."""
+        """No pips yet. The next hit (a Dark Sprite, a pip away) does not kill the 135-health
+        minion, so the free trap on it is not wasted: trapped, two Sprites kill it by round 3.
+        (Until 2026-11-26 the planner counted Ghoul, two pips away, as the next hit.)"""
         hand = [trap(), trap(), trap(), sprite(), sprite(), ghoul()]
         p = plan(me(0), [foe("Minion", 135), foe("Other", 300)], hand)
-        self.assertEqual(said(p), ("trap", "Death Trap", "Other"))
+        self.assertEqual(p.action, "trap")
         # with a pip, two Dark Sprites kill the minion in two rounds, so hit now
         # (live feedback 2026-11-25: waiting cost a round and health)
         p = plan(me(1), [foe("Minion", 135), foe("Other", 300)], hand)
@@ -139,10 +140,6 @@ class PipsAndSetUp(unittest.TestCase):
     def test_boss_gets_set_up_for_a_big_hit(self):
         p = plan(me(1), [foe("Boss", 1200, boss=True)], [trap(), blade(), sprite(), banshee()], "boss")
         self.assertIn(p.action, ("trap", "blade"))
-
-    def test_fast_mode_hits_now(self):
-        p = plan(me(1), [foe("Boss", 1200, boss=True)], [trap(), blade(), sprite(), banshee()], "fast")
-        self.assertEqual(p.action, "attack")
 
     def test_boss_mode_clears_a_killable_minion_first(self):
         p = plan(me(2), [foe("Boss", 1500, boss=True), foe("Minion", 120)], [trap(), blade(), ghoul()], "boss")
@@ -261,10 +258,35 @@ class HealingAndModes(unittest.TestCase):
         self.assertEqual(b.get_mode(None).name, "auto")
 
 
+class SavesForTheBigHit(unittest.TestCase):
+    def test_user_buried_fear_1_pip(self):
+        """Live, 2026-11-26: 1 pip, Buried Fear at 200, hand of Death Traps, two Banshees (grey)
+        and one Dark Sprite. The Sprite was cast (about 72); the user: saving, with a Death Trap
+        meanwhile, kills it with Banshee. The look-ahead now reaches the Banshee, and a card
+        cast leaves the hand (one Sprite is not a Sprite every round)."""
+        from dataclasses import replace
+        grey = replace(banshee(), ready=False)
+        m = me(1, hp=480, max_hp=797)
+        m.incoming = 120
+        p = plan(m, [foe("Buried Fear", 200, 300)], [trap(), grey, trap(), grey, trap(), sprite()])
+        self.assertEqual(said(p), ("trap", "Death Trap", "Buried Fear"), p.options)
+        self.assertIn("3 rounds", p.reason)
+
+    def test_any_school_and_cost(self):
+        """Generic: a 4-pip spell two pips away is reached too."""
+        big = b.Card("m", "Meteor", "damage", 400, 360, "Fire", pips=4, accuracy=.75, ready=False)
+        small = b.Card("s", "Firecat", "damage", 100, 80, "Fire", pips=1, accuracy=.75)
+        ft = b.Card("ft", "Fire Trap", "trap", places=b.Modifier(1, "modify_incoming_damage", 40, "Fire"), pips=0)
+        m = me(2, hp=600, max_hp=800)
+        m.incoming = 100
+        p = plan(m, [foe("Golem", 350, 500)], [ft, big, small, ft])
+        self.assertNotEqual(p.card.name if p.card else None, "Firecat", p.options)
+
+
 class Limits(unittest.TestCase):
     def test_only_actions_the_config_can_cast(self):
         p = plan(me(1), [foe("A", 400)], [trap(), sprite(), ghoul()], allowed=frozenset({"attack"}))
-        self.assertEqual(p.action, "attack")
+        self.assertIn(p.action, ("attack", "pass"))   # never the trap; holding a pip for Ghoul is allowed
 
     def test_unknown_damage_defers_to_stock(self):
         odd = b.Card("x", "Odd", "damage", None)

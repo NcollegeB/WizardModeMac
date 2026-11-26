@@ -28,6 +28,7 @@ BLADE_EFFECTS = {"modify_outgoing_damage", "modify_outgoing_damage_flat"}
 # A kill only counts when the lowest roll clears the enemy's health by this factor.
 # Enemy resistance, gear damage and criticals are not read, so leave a little room.
 KILL_MARGIN = 1.05
+MAX_LOOKAHEAD = 4   # rounds; enough to save from 0 pips for a 3-pip spell, or 1 pip for a 4-pip one
 
 
 @dataclass(frozen=True)
@@ -302,8 +303,12 @@ def _actions(state: _State, cards: Sequence[Card], allowed: FrozenSet[str], root
 
 def _apply(state: _State, action, cards: Sequence[Card], mode: Mode):
     kind, pos, target = action
-    hand = state.hand        # not shrunk: decks hold copies and a new card is drawn every round
-    card = cards[hand[pos]] if pos is not None else None
+    card = cards[state.hand[pos]] if pos is not None else None
+    # A card cast leaves the hand. The planner used to keep it, as if every copy were still
+    # there: one Dark Sprite counted as a Dark Sprite every round, and three Sprites beat
+    # saving for Banshee (user, 2026-11-26). The card drawn in its place is unknown, so
+    # nothing is added.
+    hand = state.hand if pos is None else state.hand[:pos] + state.hand[pos + 1:]
     pips = state.pips - (_cost(card) if card else 0) + 1      # a new pip each round
     foes, mine, value = list(state.foes), state.mine, 0.0
 
@@ -553,6 +558,12 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
         # each enemy's hit back: the mode's guess, or what this fight has shown if that is worse
         threat=max(mode.threat, me.incoming / max(1, len(alive))))
     depth = mode.boss_depth if any(f.is_boss for f in alive) else mode.depth
+    # Look far enough ahead to reach the biggest attack in hand (a pip a round), so saving for
+    # it, with traps set while waiting, is weighed against spending the pips now. User,
+    # 2026-11-26: with 1 pip vs a 200-health Buried Fear, a Dark Sprite now was picked over
+    # trap, trap, Banshee, which kills it; the two-round look-ahead never reached the Banshee.
+    reach = max([_cost(c) - pips + 1 for c in plannable if c.kind == "damage" and c.damage] + [0])
+    depth = max(depth, min(reach, MAX_LOOKAHEAD))
     memo: dict = {}
     per_pip = [c.accuracy * c.damage * dict(state.foes[0].taken).get(norm_school(c.school), 1.0) / _cost(c)
                for c in plannable if c.kind == "damage" and c.damage and _cost(c) > 0 and not c.aoe]
@@ -563,9 +574,9 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
         total = value + mode.gamma * _best(nxt, plannable, mode, allowed, depth - 1, memo)
         scored.append((total, action))
     def finisher(f: _Foe) -> float:
-        """The lowest roll of the hardest-hitting attack in hand, on this enemy."""
+        """The lowest roll of the hardest-hitting attack in hand castable by next round, on this enemy."""
         return max([(c.damage_low or c.damage or 0) * dict(f.taken).get(norm_school(c.school), 1.0)
-                    for c in plannable if c.kind == "damage" and not c.aoe] + [0.0])
+                    for c in plannable if c.kind == "damage" and not c.aoe and _cost(c) <= pips + 1] + [0.0])
 
     def order(item):
         total, (kind, _pos, tgt) = item

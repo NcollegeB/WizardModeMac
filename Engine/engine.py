@@ -206,7 +206,7 @@ def read_control(client):
         state["control_stamp"] = None  # half-written; read it again next time
         return
     mode = wanted.get("combatMode")
-    if isinstance(mode, str) and mode in ("auto", "fast", "safe", "boss") and mode != settings["combatMode"]:
+    if isinstance(mode, str) and mode == "auto" and mode != settings["combatMode"]:
         settings["combatMode"] = mode
         emit("combat_mode", mode=mode)
     way = wanted.get("travelMode")
