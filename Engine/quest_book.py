@@ -109,18 +109,37 @@ NO_HELPER_TEXT = NO_HELPER_BOX + ["TextArea", "CaptionText"]
 NO_HELPER_OK = NO_HELPER_BOX + ["AdjustmentWindow", "Layout", "rightButton"]
 
 
+# The Quest Finder's answer where it has nothing to give: "There are no available quests in
+# this world." (2026-11-26, in Grizzleheim, where a dialogue had taken him; the box was left up
+# and the Quest Finder was asked again every minute for 5 minutes).
+NO_QUESTS_HERE = "no available quests"
+
+
+def box_says(text, words):
+    """The first of `words` found in a message box's text, or ""."""
+    text = (text or "").lower()
+    return next((w for w in words if w in text), "")
+
+
+async def _box_answer(client, words, tries=6):
+    """Which of `words` the game's message box says, after closing the box with its OK; ""
+    when no box says any of them within about 1.5 s."""
+    for _ in range(tries):
+        found = box_says(await text_at(client, NO_HELPER_TEXT), words)
+        if found:
+            if await is_visible_by_path(client, NO_HELPER_OK):
+                await click_window_by_path(client, NO_HELPER_OK)
+                await asyncio.sleep(0.6)
+            return found
+        await asyncio.sleep(0.25)
+    return ""
+
+
 async def _refused_helper(client):
     """True if the game answered the click with "Quest Helper is not allowed for this quest."
     (then the box is closed with its OK). Live, 2026-11-26: "The Buried Truth" said so, the
     main quest stayed tracked, and he went back and forth to the Spiral door."""
-    for _ in range(6):
-        if "not allowed" in (await text_at(client, NO_HELPER_TEXT)).lower():
-            if await is_visible_by_path(client, NO_HELPER_OK):
-                await click_window_by_path(client, NO_HELPER_OK)
-                await asyncio.sleep(0.6)
-            return True
-        await asyncio.sleep(0.25)
-    return False
+    return bool(await _box_answer(client, ("not allowed",)))
 
 
 async def _first_page(client):
@@ -132,12 +151,15 @@ async def _first_page(client):
         await asyncio.sleep(0.6)
 
 
-async def track_side_quest(client, world=None, skip=(), skip_tracked=False, seen_out=None, refused_out=None):
+async def track_side_quest(client, world=None, skip=(), skip_tracked=False, seen_out=None, refused_out=None,
+                           finder_out=None):
     """Track a side quest in `world` from the book. Returns its entry, or None if the book
     has none it can track (or would not open). The book is closed again either way.
     `seen_out`, a list, receives every entry read (the caller learns which quest was tracked
-    before); `refused_out` receives the names of quests the Quest Helper refused."""
-    await _refused_helper(client)  # a box left from before would keep the book shut
+    before); `refused_out` receives the names of quests the Quest Helper refused; `finder_out`
+    receives the Quest Finder's answer when it had no quest for this world (NO_QUESTS_HERE)."""
+    # A box left from before would keep the book shut.
+    await _box_answer(client, ("not allowed", NO_QUESTS_HERE), tries=1)
     if not await _toggle_book(client, True):
         return None
     chosen = None
@@ -204,7 +226,10 @@ async def track_side_quest(client, world=None, skip=(), skip_tracked=False, seen
                         for target in (e["base"] + ["txtQuestFinder"], e["base"] + ["txtName"], e["base"]):
                             await click_window_by_path(client, target)
                             await asyncio.sleep(0.4)
-                        if await _refused_helper(client):
+                        answer = await _box_answer(client, ("not allowed", NO_QUESTS_HERE))
+                        if answer:
+                            if answer == NO_QUESTS_HERE and finder_out is not None:
+                                finder_out.append(answer)
                             return None
                         await asyncio.sleep(1.5)
                         return e
