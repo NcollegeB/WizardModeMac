@@ -24,8 +24,8 @@ final class DeimosEngineTests: XCTestCase {
                        ["--combat", "--no-side-quests", "--no-potions", "--no-health-guard"])
         XCTAssertEqual(EngineFlags(restartFrozenGame: true).launchArguments.last, "--restart-frozen-game")
         XCTAssertEqual(EngineFlags(teamUpAfterLoss: true).launchArguments, ["--questing", "--combat", "--dialogue", "--team-up-after-loss"])
-        XCTAssertEqual(EngineFlags(teamUpAlways: true).launchArguments, ["--questing", "--combat", "--dialogue", "--team-up-always"])
-        XCTAssertFalse(EngineFlags().teamUpAlways, "Always use Team Up first is off by default")
+        XCTAssertEqual(EngineFlags(teamUpAlways: false).launchArguments, ["--questing", "--combat", "--dialogue", "--no-team-up-always"])
+        XCTAssertTrue(EngineFlags().teamUpAlways, "Always use Team Up first is on by default")
         XCTAssertEqual(EngineFlags(spellTraining: true).launchArguments, ["--questing", "--combat", "--dialogue", "--spell-training", "--spell-training-live"],
                        "no dry run: the app has no dry-run switch")
         XCTAssertEqual(EngineFlags(spellTraining: true, spellTrainingDryRun: false).launchArguments,
@@ -55,14 +55,15 @@ final class DeimosEngineTests: XCTestCase {
                        EngineFlags(questing: true, combat: false, potions: false, autoEquip: true, autoEquipDryRun: true))
     }
 
-    func testTeamUpAlwaysIsOffByDefaultAndRoundTrips() throws {
+    func testTeamUpAlwaysIsOnByDefaultAndRoundTrips() throws {
         let older = try JSONDecoder().decode(EngineFlags.self, from: Data(#"{"questing": true, "teamUpAfterLoss": true}"#.utf8))
-        XCTAssertEqual(older, EngineFlags(teamUpAfterLoss: true), "settings saved before the option existed load with it off")
-        let text = #"{"phase": "running", "updated": 1795400000.5, "questing": true, "teamUpAfterLoss": false, "teamUpAlways": true}"#
+        XCTAssertEqual(older, EngineFlags(teamUpAfterLoss: true), "settings saved before the option existed load with it on")
+        XCTAssertTrue(older.teamUpAlways)
+        let text = #"{"phase": "running", "updated": 1795400000.5, "questing": true, "teamUpAfterLoss": false, "teamUpAlways": false}"#
         let status = try JSONDecoder().decode(EngineStatus.self, from: Data(text.utf8))
-        XCTAssertEqual(status.flags(over: EngineFlags()), EngineFlags(teamUpAlways: true))
-        let saved = try JSONDecoder().decode(EngineFlags.self, from: JSONEncoder().encode(EngineFlags(teamUpAlways: true)))
-        XCTAssertTrue(saved.teamUpAlways)
+        XCTAssertEqual(status.flags(over: EngineFlags()), EngineFlags(teamUpAlways: false))
+        let saved = try JSONDecoder().decode(EngineFlags.self, from: JSONEncoder().encode(EngineFlags(teamUpAlways: false)))
+        XCTAssertFalse(saved.teamUpAlways, "turning it off is remembered")
     }
 
     func testSpellTrainingIsOffAndDryByDefault() throws {
@@ -84,7 +85,7 @@ final class DeimosEngineTests: XCTestCase {
         let object = try JSONSerialization.jsonObject(with: Data(contentsOf: engine.controlFile)) as? [String: Any]
         XCTAssertEqual(object?.filter { $0.key != "combatMode" && $0.key != "travelMode" } as? [String: Bool],
                        ["questing": true, "combat": false, "dialogue": true, "sideQuests": false, "potions": true, "healthGuard": true,
-                        "restartFrozenGame": false, "teamUpAfterLoss": false, "teamUpAlways": false, "stayInWorld": false, "spellTraining": false, "spellTrainingDryRun": false,
+                        "restartFrozenGame": false, "teamUpAfterLoss": false, "teamUpAlways": true, "stayInWorld": false, "spellTraining": false, "spellTrainingDryRun": false,
                         "autoEquip": false, "autoEquipDryRun": false, "smartCombat": true])
         XCTAssertEqual(object?["combatMode"] as? String, "auto")
         XCTAssertEqual(object?["travelMode"] as? String, EngineFlags.defaultTravelMode)

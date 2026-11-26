@@ -1,10 +1,10 @@
 """When to enter a boss or dungeon entrance through Team Up (pure rules, no game access).
 
-Two opt-in options, both off by default:
+Two options (Team Up is the one exception to playing solo):
 
-- After a loss (teamUpAfterLoss): once the wizard has lost a duel, the next entrance on the
+- After a loss (teamUpAfterLoss, off by default): once the wizard has lost a duel, the next entrance on the
   same objective is entered through Team Up, for up to ARMED_FOR seconds.
-- Always first (teamUpAlways, user 2026-11-26): Team Up is tried first, once per objective,
+- Always first (teamUpAlways, on by default; user 2026-11-26): Team Up is tried first, once per objective,
   without waiting for a loss. It applies when questing itself enters a sigil (it pressed X),
   and on the way to a fight ("Defeat ..." objectives) so walk-in entrances are caught too.
   An objective that only passes an entrance is left alone.

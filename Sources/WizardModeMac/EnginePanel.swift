@@ -346,7 +346,7 @@ struct EnginePanel: View {
                             OptionLabel(title: "Always use Team Up first", detail: "Every boss or dungeon that offers it, no loss needed",
                                         systemImage: "person.3.sequence.fill", school: .balance)
                         }
-                        .help("Off by default. Tries Team Up once at every boss fight or dungeon entrance where the game shows the Team Up button, without waiting to lose first. If no team forms in 5 minutes, he goes in alone.")
+                        .help("On by default. Tries Team Up once at every boss fight or dungeon entrance where the game shows the Team Up button, without waiting to lose first. If no team forms in 5 minutes, he goes in alone.")
                     }
                     Card(title: "Spell training", systemImage: nil) {
                         Toggle(isOn: $session.flags.spellTraining) {

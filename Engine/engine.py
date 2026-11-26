@@ -113,8 +113,10 @@ parser.add_argument("--no-health-guard", action="store_true")
 parser.add_argument("--no-smart-combat", action="store_true")
 parser.add_argument("--combat-mode", default="auto", choices=["auto", "fast", "safe", "boss"])
 parser.add_argument("--team-up-after-loss", action="store_true")
-parser.add_argument("--team-up-always", action="store_true",
-                    help="queue for Team Up at every boss or dungeon entrance that offers it, not only after a loss")
+parser.add_argument("--team-up-always", dest="team_up_always", action="store_true", default=True,
+                    help="queue for Team Up at every boss or dungeon entrance that offers it, not only after a loss (default)")
+parser.add_argument("--no-team-up-always", dest="team_up_always", action="store_false",
+                    help="use Team Up only as a rematch after a loss (if that option is on)")
 parser.add_argument("--stay-in-world", action="store_true",
                     help="side quests of the world he is in; never the main quest out of it (quest_book.py)")
 parser.add_argument("--team-up-lost-to", metavar="OBJECTIVE",

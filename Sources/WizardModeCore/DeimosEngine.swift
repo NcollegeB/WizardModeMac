@@ -45,7 +45,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
 
     public init(questing: Bool = true, combat: Bool = true, dialogue: Bool = true, sideQuests: Bool = true,
                 potions: Bool = true, healthGuard: Bool = true, restartFrozenGame: Bool = false,
-                teamUpAfterLoss: Bool = false, teamUpAlways: Bool = false, stayInWorld: Bool = false,
+                teamUpAfterLoss: Bool = false, teamUpAlways: Bool = true, stayInWorld: Bool = false,
                 spellTraining: Bool = false, spellTrainingDryRun: Bool = false,
                 autoEquip: Bool = false, autoEquipDryRun: Bool = false, smartCombat: Bool = true, combatMode: String = "auto",
                 travelMode: String = EngineFlags.defaultTravelMode) {
@@ -70,7 +70,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
         healthGuard = try values.decodeIfPresent(Bool.self, forKey: .healthGuard) ?? true
         restartFrozenGame = try values.decodeIfPresent(Bool.self, forKey: .restartFrozenGame) ?? false
         teamUpAfterLoss = try values.decodeIfPresent(Bool.self, forKey: .teamUpAfterLoss) ?? false
-        teamUpAlways = try values.decodeIfPresent(Bool.self, forKey: .teamUpAlways) ?? false
+        teamUpAlways = try values.decodeIfPresent(Bool.self, forKey: .teamUpAlways) ?? true
         stayInWorld = try values.decodeIfPresent(Bool.self, forKey: .stayInWorld) ?? false
         spellTraining = try values.decodeIfPresent(Bool.self, forKey: .spellTraining) ?? false
         // The dry-run switches left the app (user, 2026-11-26: not needed in a final product).
@@ -100,7 +100,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
         (questing ? ["--questing"] : []) + (combat ? ["--combat"] : []) + (dialogue ? ["--dialogue"] : [])
             + (sideQuests ? [] : ["--no-side-quests"]) + (potions ? [] : ["--no-potions"])
             + (healthGuard ? [] : ["--no-health-guard"]) + (restartFrozenGame ? ["--restart-frozen-game"] : [])
-            + (teamUpAfterLoss ? ["--team-up-after-loss"] : []) + (teamUpAlways ? ["--team-up-always"] : []) + (stayInWorld ? ["--stay-in-world"] : [])
+            + (teamUpAfterLoss ? ["--team-up-after-loss"] : []) + (teamUpAlways ? [] : ["--no-team-up-always"]) + (stayInWorld ? ["--stay-in-world"] : [])
             + trainingArguments + equipArguments
             + (smartCombat ? [] : ["--no-smart-combat"]) + (combatMode == "auto" ? [] : ["--combat-mode", combatMode])
             + (travelMode == EngineFlags.defaultTravelMode ? [] : ["--travel-mode", travelMode])
