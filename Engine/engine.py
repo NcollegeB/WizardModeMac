@@ -1169,6 +1169,8 @@ async def go_to_named(client, objective) -> bool:
             await asyncio.sleep(1)
         prompt = await is_visible_by_path(client, ["WorldView", "NPCRangeWin"])
         emit("named_talk", target=target, prompt=prompt)
+        if not prompt:
+            _save_json(FINDER_DEAD_ENDS, sorted(set(finder_dead_ends() + [target])))
         await client.send_key(Keycode.X, 0.1)   # harmless without the prompt
         await asyncio.sleep(3)
     else:
@@ -3189,6 +3191,12 @@ async def _side_quest_instead(client=None, after_wall=False):
                     now = await read_objective(client) or ""
                     if now != before:
                         break
+                if picked.get("finder") and arrowless_target(now) in finder_dead_ends():
+                    # The Quest Finder points at someone who cannot be talked to (no talk
+                    # prompt next to him): Wizard City's book is used up for now.
+                    emit("quest_finder_dead_end", objective=now[:80])
+                    picked = None
+            if picked:
                 if now and now == before:
                     # The click did not change the tracked quest: no switch, so no pretending.
                     emit("side_quest_not_tracked", quest=picked["name"], objective=now[:80])
@@ -3211,6 +3219,15 @@ async def _side_quest_instead(client=None, after_wall=False):
     finally:
         state["side_quest_lock"] = False
     return False
+
+
+FINDER_DEAD_ENDS = os.path.join(os.path.dirname(args.stop), "finder-dead-ends.json")
+
+
+def finder_dead_ends() -> list:
+    """Who a "Talk To" step named but showed no talk prompt next to (2026-11-26: the Quest
+    Finder sent Harvey to Abner K. Doodle in The Commons, who has nothing to say to him)."""
+    return _load_json(FINDER_DEAD_ENDS, [])
 
 
 NPC_VISITS = os.path.join(os.path.dirname(args.stop), "npc-visits.json")
