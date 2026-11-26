@@ -84,6 +84,8 @@ STORES = {spec.name: spec for spec in (
          "side quest steps dropped after stalls"),
     Spec("npc-visits", "wizard", "record", 3 * DAY, 4000, "npc-visits.json",
          "who the hunt for side quests has talked to at his level"),
+    Spec("hunt-skip-zones", "wizard", "verdicts", 3 * DAY, 500, "hunt-skip-zones.json",
+         "zones the hunt for side quests skips: the trip there ended off the map"),
     Spec("home-world", "wizard", "record", None, None, "home-world.json",
          "the world a dialogue took him out of, until he is back"),
     Spec("potion-backoff", "wizard", "record", 1 * DAY, None, "potion-backoff.json",

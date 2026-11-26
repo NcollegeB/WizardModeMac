@@ -38,5 +38,6 @@ and never in a duel.
 | `probe_select_quest.py` | Reads the quest book; `side [TEXT]` tracks a Wizard City side quest by clicking it, going home through the dorm first if needed. | Opens and closes the quest book; with `side`, may move the wizard home | |
 | `probe_deck.py` | Looks at the deck page; `--apply` rebuilds the deck once. | Only with `--apply` | `Docs/Deck-Update.md` |
 | `probe_gear.py` | Looks at the gear in memory and the backpack window. | Opens and closes the backpack | `Docs/Auto-Equip.md` |
+| `probe_gui_layers.py` | Where the game's layout files (GUI/*.gui in the wads) define a window, and the style of each top window. Reads files only, plain `python3`. | No (never attaches) | `Engine/window_policy.py` |
 | `console.py` | Keeps the hooks on and runs snippets dropped into a folder (`Tools/DeimosRuntime/eng` sends them). | Whatever the snippet does | |
 | `toggle_sound.py` | Presses the game's own sound toggle (Ctrl+V) without attaching. | The game's sound setting | |

@@ -1,0 +1,57 @@
+{
+ "name": "zone-not-found-reconnect",
+ "seen": "2026-11-25 23:29Z",
+ "source": "Shape: quest_book.NO_HELPER_BOX (MessageBoxModalWindow/messageBoxBG/messageBoxLayout), the path the engine reads live.",
+ "tree": {
+  "name": "MessageBoxModalWindow",
+  "children": [
+   {
+    "name": "messageBoxBG",
+    "children": [
+     {
+      "name": "messageBoxLayout",
+      "children": [
+       {
+        "name": "TextArea",
+        "children": [
+         {
+          "name": "CaptionText",
+          "text": "Unable to find your zone on server (connect too long?)"
+         }
+        ]
+       },
+       {
+        "name": "AdjustmentWindow",
+        "children": [
+         {
+          "name": "Layout",
+          "children": [
+           {
+            "name": "leftButton",
+            "visible": false
+           },
+           {
+            "name": "centerButton",
+            "text": "Reconnect"
+           },
+           {
+            "name": "rightButton",
+            "text": "Quit"
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "kind": "error",
+  "action": "press",
+  "rule": "reconnect",
+  "button": "centerButton"
+ }
+}

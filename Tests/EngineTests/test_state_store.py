@@ -428,6 +428,7 @@ TODAY = {
     "walled-side-quests.json": ["Quest Behind A Wall", "A Quest Elsewhere"],
     "finder-dead-ends.json": ["Someone Silent"],
     "given-up-steps.json": ["read the history of magic"],
+    "hunt-skip-zones.json": ["WorldA/WA_Arena"],
     "npc-visits.json": {"level": 14, "talked": ["WorldA/WA_Street|Someone"], "never": ["WorldA/WA_Town|Traveller"]},
     "home-world.json": {"home": "WorldA", "into": "WorldB"},
     "potion-backoff.json": {"gold": 120},
@@ -455,6 +456,7 @@ class Migration(Folder):
         self.assertEqual(store.keys("walled-side-quests"), sorted(TODAY["walled-side-quests.json"]))
         self.assertEqual(store.keys("finder-dead-ends"), TODAY["finder-dead-ends.json"])
         self.assertEqual(store.keys("given-up-steps"), TODAY["given-up-steps.json"])
+        self.assertEqual(store.keys("hunt-skip-zones"), TODAY["hunt-skip-zones.json"])
         self.assertEqual(store.record("npc-visits"), TODAY["npc-visits.json"])
         self.assertEqual(store.record("home-world"), TODAY["home-world.json"])
         self.assertEqual(store.record("potion-backoff"), TODAY["potion-backoff.json"])

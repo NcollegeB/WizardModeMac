@@ -28,13 +28,15 @@ Nothing here imports wizwalker, so the choices are tested on any Python.
 """
 from __future__ import annotations
 
+import window_policy
+
 UNDOABLE_ACTIVITIES = ("fishing", "gardening", "crafting", "pet")
-OK_LABELS = ("ok", "okay")
-DECLINE_LABELS = ("no", "cancel", "close", "no thanks", "not now", "later", "decline", "exit", "x")
+# Which button answers a message box is window_policy.py's (the one never-press list).
 
 # What the engine does about each cause (engine.py carries them out).
 ACTIONS = {
     "close_box": "pressing OK on it",
+    "accept_quest": "pressing Accept (quest offers are accepted)",
     "decline_box": "pressing its No/Cancel button",
     "report_box": "leaving it for you (it asks for a choice the engine does not make)",
     "close_windows": "closing them",
@@ -65,11 +67,17 @@ def diagnose(facts) -> dict:
     def verdict(cause, action, words):
         return {"cause": cause, "action": action, "words": f"{words}; {ACTIONS[action]}"}
 
-    box, labels = (facts.get("box_text") or "").strip(), [(b or "").strip().lower() for b in facts.get("box_buttons") or []]
+    box, labels = (facts.get("box_text") or "").strip(), [(b or "").strip() for b in facts.get("box_buttons") or []]
     if box:
-        if len(labels) == 1 and labels[0] in OK_LABELS:
+        # The box has been up for a whole stall: what window_policy would press on it now.
+        window = window_policy.Window(name="MessageBoxModalWindow", texts=(box,), buttons=tuple(("", b) for b in labels))
+        decision = window_policy.decide(window, now=0, first_seen=-window_policy.LINGER_SECONDS,
+                                        idle=window_policy.SWEEP_IDLE_SECONDS, popup=True)
+        if decision.action == window_policy.PRESS and decision.rule == "ok_only":
             return verdict("box", "close_box", f"a message box was up (“{box[:80]}”), and the game ignores the HUD while one is")
-        if any(label in DECLINE_LABELS for label in labels):
+        if decision.action == window_policy.PRESS and decision.rule == "quest_offer":
+            return verdict("box", "accept_quest", f"a quest offer was waiting for an answer (“{box[:80]}”)")
+        if decision.action == window_policy.PRESS:
             return verdict("box", "decline_box", f"a message box was waiting for an answer (“{box[:80]}”)")
         return verdict("box", "report_box", f"a message box was waiting for an answer (“{box[:80]}”)")
     if facts.get("windows"):

@@ -65,6 +65,7 @@ import autologin  # noqa: E402
 import screen_watch  # noqa: E402
 import stuck_policy  # noqa: E402
 import idle_policy  # noqa: E402
+import window_policy  # noqa: E402
 import window_sweep  # noqa: E402
 import quest_book  # noqa: E402
 import home_world  # noqa: E402
@@ -78,6 +79,7 @@ import team_up_rules  # noqa: E402
 import world_state  # noqa: E402
 import travel  # noqa: E402
 import worlds  # noqa: E402
+import holds  # noqa: E402
 
 from loguru import logger  # noqa: E402
 from wizwalker import XYZ, Keycode, utils  # noqa: E402
@@ -168,6 +170,55 @@ flags.update(spellTraining=args.spell_training, spellTrainingDryRun=not args.spe
 flags.update(autoEquip=args.auto_equip, autoEquipDryRun=not args.auto_equip_live)
 settings = {"combatMode": args.combat_mode, "travelMode": args.travel_mode,   # non-toggle choices from the front end
             "stayWorld": args.stay_world or ""}
+# flags["questing"] is the user's Questing switch: only read_control and the arguments above
+# write it. The engine pauses questing with a named hold instead (holds.py): the side-quest
+# hunt, a trip to the side-quest world, the membership wall, the Spiral door. Until
+# 2026-11-26 those wrote the switch, so a hunt that failed left questing off, the stall check
+# watched nothing meanwhile, and the app saved the engine's "off" as the user's setting.
+quest_holds = holds.Holds(on_change=lambda: apply_questing())
+
+
+def questing_running() -> bool:
+    """Questing is driving the wizard: the user's switch is on and no hold pauses it."""
+    return holds.questing_runs(flags["questing"], quest_holds)
+
+
+def apply_questing(*clients):
+    """Tell Deimos's questing (client.questing_status) whether to run, after any change of the
+    switch or of a hold. Never on while the engine is stopping."""
+    on = questing_running() and state.get("stop") is None
+    for client in clients or state.get("clients", []):
+        client.questing_status = on
+
+
+def hold_questing(name, detail="", task=None, **kind) -> holds.Hold:
+    """Pause questing under `name` (holds.KINDS); the hold put on, for release_questing()."""
+    hold = quest_holds.put(name, time.time(), detail=detail, task=task, **kind)
+    emit("questing_held", hold=name, reason=hold.reason, detail=detail[:120],
+         held=[h.name for h in quest_holds.active()])
+    return hold
+
+
+def release_questing(hold, why="done"):
+    """Take a hold off; questing goes on if the switch is on and nothing else holds it."""
+    released = quest_holds.release(hold)
+    if released is not None:
+        emit("questing_released", hold=released.name, why=why, seconds=round(time.time() - released.since),
+             held=[h.name for h in quest_holds.active()])
+    return released
+
+
+def clear_holds(event, why):
+    """Release the holds `event` clears (holds.SWITCH, holds.START) and stop their tasks."""
+    me = None
+    with contextlib.suppress(RuntimeError):
+        me = asyncio.current_task()
+    for hold in quest_holds.clear(event):
+        emit("questing_released", hold=hold.name, why=why, seconds=round(time.time() - hold.since),
+             held=[h.name for h in quest_holds.active()])
+        if hold.task is not None and hold.task is not me and not hold.task.done():
+            lifecycle.retire(hold.task)   # may no longer move the wizard, even if it swallows the cancel
+            lifecycle.spawn(cancel_all([hold.task], patience=10), name="stop paused task")
 
 
 def apply_travel_mode(name) -> bool:
@@ -254,7 +305,7 @@ def _write_status_file():
             "loopLag": HEARTBEAT.lag(), "leftovers": len(lifecycle.leftovers()),
             "recovering": recovery["active"], "autoLogin": bool(state.get("autoLogin")),
             "stuck": stuck["text"], "notice": state.get("notice"),
-            "teamUp": team_up["status"]}
+            "teamUp": team_up["status"], "holds": quest_holds.status(time.time())}   # pauses (holds.py)
     body.update(RUN)
     body.update(flags)
     body.update(settings)
@@ -301,7 +352,11 @@ def read_control(client):
     changed = {k: bool(wanted[k]) for k in flags if k in wanted and bool(wanted[k]) != flags[k]}
     if changed:
         flags.update(changed)
-        client.questing_status = flags["questing"]
+        if "questing" in changed:
+            # The user's own word on questing ends the engine's pauses: switched off, a hunt or
+            # a trip stops too (they used to switch questing back on when they ended).
+            clear_holds(holds.SWITCH, "questing switched " + ("on" if flags["questing"] else "off"))
+        apply_questing(client)
         client.combat_status = flags["combat"]
         client.use_potions = client.buy_potions = flags["potions"]
         emit("flags", **flags)
@@ -470,7 +525,7 @@ async def mana_run(client) -> bool:
         health, maximum, mana, max_mana = await vitals(client)
         return max_mana > 0 and mana / max_mana >= MANA_RECOVER_UNTIL
     for street in MANA_STREETS:
-        if state["stop"] is not None or not flags["questing"]:
+        if state["stop"] is not None or not questing_running():
             return False
         previous_teleport = client.__dict__.get("teleport")
         client.teleport = walking_teleport(client)
@@ -1465,8 +1520,10 @@ async def bounded_refill_potions(client, mark=False, recall=True, original_zone=
         recall = False  # as Deimos's own auto_potions_force_buy does: there is nowhere to recall to
     emit("potion_trip", potions=before, zone=started_in, recall=recall)
     try:
-        await asyncio.wait_for(_refill_potions(client, mark=mark, recall=recall, original_zone=original_zone),
-                               POTION_TRIP_SECONDS)
+        # The potion shop and its boxes are the trip's (window_policy.Owners): no closer touches them.
+        with window_policy.OWNERS.holding("potion trip", seconds=POTION_TRIP_SECONDS + 30):
+            await asyncio.wait_for(_refill_potions(client, mark=mark, recall=recall, original_zone=original_zone),
+                                   POTION_TRIP_SECONDS)
         emit("potion_trip_done", potions=await client.stats.potion_charge())
         POTION_MEMORY.write(None)
         return
@@ -1701,7 +1758,7 @@ def request_stop(reason):
 async def init_client_attrs(client):
     """Deimos._init_client_attrs for a solo client."""
     client.combat_status = flags["combat"]
-    client.questing_status = flags["questing"]
+    apply_questing(client)
     client.sigil_status = False
     client.auto_pet_status = False
     client.feeding_pet_status = False
@@ -1773,7 +1830,7 @@ async def join_team_fight(client, teammates):
     team_up["status"] = "Walking to the Team Up fight" if teammates else "Going to the fight"
     started = time.time()
     attempt = 0
-    while time.time() - started < TEAM_UP_JOIN_FIGHT_FOR and state["stop"] is None and (flags["questing"] or team_up.get("test")):
+    while time.time() - started < TEAM_UP_JOIN_FIGHT_FOR and state["stop"] is None and (questing_running() or team_up.get("test")):
         if await client.in_battle():
             emit("team_up_fight_joined", seconds=round(time.time() - started), attempts=attempt)
             return True
@@ -1996,7 +2053,7 @@ async def team_up_wait(client, zone, original_send_key):
             left_s = int(TEAM_UP_WAIT - (time.time() - started))
             team_up["status"] = (f"Team Up: {count[0]}/{count[1]} wizards" if count else "Waiting for a Team Up") + \
                 f" · going in alone in {left_s // 60}:{left_s % 60:02d}"
-            if state["stop"] is not None or not (flags["questing"] or team_up.get("test")) or not team_up_enabled():
+            if state["stop"] is not None or not (questing_running() or team_up.get("test")) or not team_up_enabled():
                 left = await leave_team_up_queue(client)
                 emit("team_up_cancelled", waited=round(time.time() - started), left_with=left)
                 return
@@ -2075,7 +2132,7 @@ async def team_up_button_loop(client):
     while True:
         await asyncio.sleep(0.2)
         with contextlib.suppress(Exception):
-            if (team_up_enabled() and flags["questing"] and not team_up["waiting"]
+            if (team_up_enabled() and questing_running() and not team_up["waiting"]
                     and (team_up["armed"] or flags.get("teamUpAlways"))
                     and await is_visible_by_path(client, TEAM_UP_BUTTON)
                     and team_up_due(await read_objective(client)) and await is_free(client)):
@@ -2333,7 +2390,7 @@ def install_team_up(client):
         if team_up["waiting"] and not team_up.get("joining"):
             trail_team_up("teleport_held", reason="waiting in the Team Up queue")
             return None  # leaving the sigil would lose the queue
-        if (team_up_enabled() and flags["questing"] and not team_up["joining"]
+        if (team_up_enabled() and questing_running() and not team_up["joining"]
                 and (team_up["armed"] or flags.get("teamUpAlways")) and not await client.in_battle()):
             with contextlib.suppress(Exception):
                 objective = await read_objective(client)
@@ -2371,7 +2428,7 @@ def install_team_up(client):
 
     async def send_key(*a, **kw):
         key = kw.get("key", a[0] if a else None)
-        if key == Keycode.X and team_up_enabled() and flags["questing"] and not team_up["waiting"]:
+        if key == Keycode.X and team_up_enabled() and questing_running() and not team_up["waiting"]:
             with contextlib.suppress(Exception):
                 if (team_up_due(await read_objective(client), entering=True)
                         and await is_visible_by_path(client, TEAM_UP_BUTTON) and await is_free(client)):
@@ -2663,49 +2720,135 @@ async def questing_loop(client):
             await questing.auto_quest(False, False)
 
 
-SOCIAL_WORDS = ("friend", "trade", "group", "invite", "join", "spar", "duel", "teleport to", "endorse")
-DECLINE_WORDS = ("no", "decline", "ignore", "cancel", "reject", "not now", "close", "skip", "later", "dismiss", "x")
-# Windows that are not message boxes but still cover the screen after playing with others:
-# the post-Team Up "endorse a wizard" panel and friend request panels (user, 2026-11-23:
-# get them off the screen whenever they appear). Names are matched loosely because the
-# exact window names are not known yet; every one found is logged.
-PANEL_WORDS = ("endorse", "friendrequest", "friendinvite")
-CLOSE_WORDS = ("close", "cancel", "decline", "no", "not now", "skip", "later", "dismiss", "exit", "x", "done")
+# Which window is what, and which button may be pressed on it, is window_policy.py's: the
+# closers below only find windows and carry out its decisions. Every press is logged as
+# window_closed with the closer ("by") and the rule that fired.
+OWNERS = window_policy.OWNERS
+
+
+def follow_window_owners(client):
+    """The states that hold the game's windows on purpose (window_policy.Owners). Called at each
+    session start with that session's client; each hold has a time limit unless noted."""
+    OWNERS.follow("side task", lambda: state.get("side_task"), seconds=900)   # spell training, deck, equip
+    OWNERS.follow("stuck recovery", lambda: recovery["active"], seconds=900)  # rest and potion trips
+    OWNERS.follow("team up", lambda: team_up["waiting"] or bool(team_up["status"]), seconds=1800)
+    OWNERS.follow("team up test", lambda: bool(state.get("team_up_test")) and not state["team_up_test"].done())
+    OWNERS.follow("world trip", lambda: state.get("world_trip"), seconds=600)   # it uses the Spiral map
+    # The player with the game in front and questing off may have opened a menu or a box.
+    OWNERS.follow("the player", lambda: client.is_foreground and not flags["questing"],
+                  kinds=(window_policy.SHOP, window_policy.REWARD, window_policy.BOX, window_policy.UNKNOWN))
+
+
+owners_of = {"client": None}
+
+
+def ensure_window_owners(client):
+    """follow_window_owners once per client (each session has its own)."""
+    if owners_of["client"] is not client:
+        owners_of["client"] = client
+        follow_window_owners(client)
+
+
+def idle_seconds() -> float:
+    return time.time() - state.get("progress_at", time.time())
+
+
+def note_close(by, window, decision, **details):
+    """Log one press with the closer and the rule that fired (window_policy.decide)."""
+    name, label = window.buttons[decision.button] if decision.button is not None else ("", "")
+    emit("window_closed", by=by, window_kind=decision.kind, rule=decision.rule, window=window.key or window.name,
+         button=name, label=label, text=" ".join(window.texts)[:200], **details)
+
+
+async def press(client, window, decision, by, **details) -> str:
+    """Press the button decision names, log it, and return its label (or name)."""
+    await client.mouse_handler.click_window(window.handles[decision.button])
+    note_close(by, window, decision, **details)
+    name, label = window.buttons[decision.button]
+    return label or name
+
+
+async def read_box(client):
+    """The message box that is up, as (tree, window_policy.Window), or None."""
+    boxes = [box for box in await client.root_window.get_windows_with_name("MessageBoxModalWindow")
+             if await box.is_visible()]
+    if not boxes:
+        return None
+    tree = await window_sweep.snapshot(boxes[0], name="MessageBoxModalWindow")
+    return tree, window_policy.read_tree(tree, "MessageBoxModalWindow")
+
+
+box_seen = window_policy.Tracker()   # when each message box (by its text and buttons) was first seen
+
+
+def box_key(window) -> str:
+    return "MessageBoxModalWindow:" + " ".join(window.texts)[:80] + "|" + ",".join(label for _, label in window.buttons)
+
+
+async def answer_box(client, by, idle=None, first_seen=None, owners=OWNERS):
+    """Answer the message box that is up as window_policy decides now. Returns (window, decision,
+    pressed label or None), or None when no box is up. A wall in a box also stops questing there.
+    owners=None for a caller that answers on purpose (the trip home, the stall doctor): holds are
+    for other closers."""
+    found = await read_box(client)
+    if found is None:
+        box_seen.seen(set())
+        return None
+    tree, window = found
+    key = box_key(window)
+    box_seen.seen({key})
+    clock = time.time()
+    decision = window_policy.decide(window, now=clock, first_seen=box_seen.since(key) if first_seen is None else first_seen,
+                                    idle=idle_seconds() if idle is None else idle, owners=owners, popup=True)
+    pressed = None
+    if decision.action == window_policy.PRESS:
+        pressed = await press(client, window, decision, by)
+    if decision.kind == window_policy.WALL:
+        # The game's own words for an area that wants a membership or crowns: questing ends here.
+        await stop_at_membership_wall(client, "message box", text=" ".join(window.texts), button=pressed,
+                                      buttons=list(window.buttons))
+    elif box_seen.record_due(key, decision, clock):
+        record_unknown_window(window, tree, decision, clock - box_seen.since(key, clock))
+    return window, decision, pressed
+
+
+def record_unknown_window(window, tree, decision, seconds):
+    """A window no rule answers, up for a minute: its tree goes to the run folder in the fixture
+    format (Tests/EngineTests/fixtures/windows), so the next fixture writes itself."""
+    record = window_policy.record(window, tree, decision, seconds)
+    folder = os.path.join(os.path.dirname(args.stop), "unknown-windows")
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", window.key or window.name or "window").strip("-")[:60] or "window"
+    path = os.path.join(folder, f"{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-{slug}.json")
+    with contextlib.suppress(Exception):
+        os.makedirs(folder, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(record, f, indent=1)
+    emit("window_unknown", window=window.key or window.name, window_kind=decision.kind, seconds=round(seconds),
+         texts=list(window.texts[:4]), buttons=list(window.buttons[:8]), file=os.path.basename(path))
 
 
 async def close_social_panels(client):
-    """Close visible endorsement and friend request panels. Returns what was clicked."""
-    closed = []
+    """Answer visible endorsement and friend request panels (not message boxes: the post-Team Up
+    "endorse a wizard" panel and friend request panels, user 2026-11-23: get them off the screen
+    whenever they appear). Panels are found by name (window_policy.SOCIAL_NAME_PARTS)."""
     pending = [(w, 0) for w in await client.root_window.children()]
     while pending:
         window, depth = pending.pop()
         if not await window.is_visible():
             continue
-        name = (await window.name()).lower()
-        if any(word in name for word in PANEL_WORDS):
-            buttons, stack = [], [window]
-            while stack and len(buttons) < 40:
-                for child in await stack.pop().children():
-                    if not await child.is_visible():
-                        continue
-                    cname, text = (await child.name()).lower(), ""
-                    with contextlib.suppress(Exception):
-                        text = (await child.maybe_text()).strip().lower()
-                    if "button" in cname or cname.endswith("btn"):
-                        buttons.append((child, cname, text))
-                    stack.append(child)
-            pick = next((b for b in buttons if b[2] in CLOSE_WORDS), None) or next(
-                (b for b in buttons if any(w in b[1] for w in ("close", "cancel", "decline", "exit", "no"))), None)
-            if pick:
-                await client.mouse_handler.click_window(pick[0])
-                closed.append((name, pick[1], pick[2]))
-            elif name not in seen_panels:
+        name = await window.name()
+        if window_policy.classify(window_policy.Window(name=name)) == window_policy.SOCIAL:
+            tree = await window_sweep.snapshot(window, name=name)
+            panel = window_policy.read_tree(tree, name)
+            decision = window_policy.decide(panel, owners=OWNERS, idle=idle_seconds(), popup=True)
+            if decision.action == window_policy.PRESS:
+                await press(client, panel, decision, "social panel")
+            elif window_policy.no_rule(decision) and name not in seen_panels:
                 seen_panels.add(name)
-                emit("social_panel_left_open", window=name, buttons=[(b[1], b[2]) for b in buttons])
+                record_unknown_window(panel, tree, decision, 0)
             continue
         if depth < 3:
             pending.extend((c, depth + 1) for c in await window.children())
-    return closed
 
 
 seen_panels = set()
@@ -2722,13 +2865,16 @@ async def close_spiral_map(client) -> bool:
     The engine never uses the Spiral door itself, so the map is never used. On 2026-11-25 it
     was left open with Krokotopia picked after an X at the Spiral door. While the user travels with
     questing off, the map is theirs and is left alone (unless the engine pressed X just now)."""
-    if not flags["questing"] and time.time() - mac_adapter.last_key_at("X") > 15:
+    if not questing_running() and time.time() - mac_adapter.last_key_at("X") > 15:
         return False
-    if state.get("world_trip"):
-        return False   # the trip to the chosen world uses the map (world_trip)
+    owner = OWNERS.owner(window_policy.BOX)
+    if owner:
+        return False   # the trip to the chosen world (world_trip) and side tasks use the map
     if not await is_visible_by_path(client, SPIRAL_MAP_GO):
         return False
     await click_window_by_path(client, SPIRAL_MAP_EXIT)
+    emit("window_closed", by="spiral map", window_kind=window_policy.BOX, rule="spiral_map", window="WorldView/messageBoxBG",
+         button="cancelButton", label="", text="")
     return True
 
 
@@ -2738,16 +2884,25 @@ async def check_membership_wall(client) -> bool:
     wall = await worlds.find_wall(client.root_window)
     if wall is None:
         return False
-    if not wall["area"]:
+    hunting = state.get("hunt_task") is not None and not state["hunt_task"].done()
+    kind = window_policy.WALL if wall["area"] and not hunting else window_policy.UPSELL
+    rule = kind if wall["decline"] is not None else window_policy.NO_SAFE_BUTTON
+    if not wall["area"] or hunting:
+        # (During the NPC hunt a pay-to-play panel is an NPC's offer, not the quest's way into a
+        # paid area: on 2026-11-26 at 15:05Z, Ravenwood's training point buyback NPC put up a
+        # crowns panel and the engine stopped as if at a membership wall.)
         # Another offer (energy, castles): closed like any box, at most every half minute.
         if time.time() - state.get("upsell_closed_at", 0) > 30:
             state["upsell_closed_at"] = time.time()
             if wall["decline"] is not None:
                 await client.mouse_handler.click_window(wall["decline"])
-            emit("upsell_closed", panel=wall["panel"], button=wall["decline_name"], texts=wall["texts"])
+            emit("window_closed", by="wall check", window_kind=kind, rule=rule, window=wall["panel"],
+                 button=wall["decline_name"] or "", label="", text=" ".join(wall["texts"])[:200])
         return False
     if wall["decline"] is not None:
         await client.mouse_handler.click_window(wall["decline"])
+        emit("window_closed", by="wall check", window_kind=kind, rule=rule, window=wall["panel"],
+             button=wall["decline_name"], label="", text=" ".join(wall["texts"])[:200])
     await stop_at_membership_wall(client, "window", text=" ".join(wall["texts"]), button=wall["decline_name"],
                                   panel=wall["panel"], buttons=wall["buttons"])
     return True
@@ -2763,15 +2918,15 @@ async def stop_at_membership_wall(client, source, text="", button=None, **detail
     with contextlib.suppress(Exception):
         walled_zone = worlds.zone_for_place(display_zones(), worlds.world_of(zone), place)
         if walled_zone:
-            _save_json(WALLED_ZONES, sorted(set(_load_json(WALLED_ZONES, []) + [walled_zone])))
-    if flags["questing"] and flags.get("stayInWorld") and await _side_quest_instead(client, after_wall=True):
+            WALLED_ZONES.learn(walled_zone, f"a membership wall ({source}) on the way to {place}")
+    if questing_running() and flags.get("stayInWorld") and await _side_quest_instead(client, after_wall=True):
         # Side quests in Wizard City (user, 2026-11-26): a side quest that leads behind the
         # paywall (Colossal Trouble -> Colossus Boulevard) is dropped for another one.
         emit("membership_wall_skipped", source=source, zone=zone, objective=objective[:120], place=place,
              closed_with=button, **details)
         return
     state["membership_wall"] = place
-    flags["questing"] = client.questing_status = False
+    hold_questing("membership_wall", detail=place)   # until the stop below; the switch stays the user's
     emit("membership_wall", source=source, zone=zone, objective=objective[:120], place=place,
          text=worlds.plain(text)[:300], closed_with=button, **details)
     # The user's wording (2026-11-26): "like you have hit a wall ... membership paywall", since
@@ -2787,26 +2942,26 @@ async def stop_at_membership_wall(client, source, text="", button=None, **detail
 
 
 async def popup_loop(client):
-    """Decline friend requests and other invitations from players.
+    """Answer pop-ups as window_policy.py decides: decline invitations, press a lone OK, accept
+    quest offers, close the paywall with No Thanks, Reconnect after "Unable to find your zone".
 
-    Such a request is a modal message box: while it is up the game ignores hotkeys and the
-    HUD buttons, so the dorm button and the spell book did nothing (2026-11-23). Only boxes
-    whose text reads like an invitation are answered, and only with the declining button.
+    A message box is modal: while it is up the game ignores hotkeys and the HUD buttons, so the
+    dorm button and the spell book did nothing (2026-11-23, and the Quest Finder's box on
+    2026-11-26). A box the policy leaves alone is logged once as window_left_alone.
     """
     reported = None
+    ensure_window_owners(client)
     while True:
         await asyncio.sleep(1)
         with contextlib.suppress(Exception):
-            for name, button, text in await close_social_panels(client):
-                emit("social_panel_closed", window=name, button=button, text=text)
+            await close_social_panels(client)
         with contextlib.suppress(Exception):
             if await close_spiral_map(client):
-                emit("spiral_map_closed", zone=await client.zone_name(), objective=(await read_objective(client) or "")[:80])
-                if flags["questing"]:
+                if questing_running():
                     await refuse_other_world()
                 await asyncio.sleep(2)
                 continue
-        if flags["questing"] and flags.get("stayInWorld") and time.time() - state.get("world_checked", 0) >= 5:
+        if questing_running() and flags.get("stayInWorld") and time.time() - state.get("world_checked", 0) >= 5:
             state["world_checked"] = time.time()
             with contextlib.suppress(Exception):
                 if await taken_out_of_home_world(client) and await go_back_to_home_world(client):
@@ -2828,66 +2983,18 @@ async def popup_loop(client):
                 if await check_membership_wall(client):
                     continue
         try:
-            boxes = [box for box in await client.root_window.get_windows_with_name("MessageBoxModalWindow")
-                     if await box.is_visible()]
-            if not boxes:
+            answered = await answer_box(client, "message box")
+            if answered is None:
                 reported = None
                 continue
-            box = boxes[0]
-            texts, buttons = [], []
-            pending = [box]
-            while pending and len(texts) < 60:
-                window = pending.pop()
-                for child in await window.children():
-                    if not await child.is_visible():
-                        continue
-                    name, text = await child.name(), ""
-                    with contextlib.suppress(Exception):
-                        text = (await child.maybe_text()).replace("<center>", "").replace("</center>", "").strip()
-                    if name in ("leftButton", "rightButton", "centerButton") or name.lower().endswith(("btn", "button")):
-                        buttons.append((child, name, text))
-                    elif text:
-                        texts.append(text)
-                    pending.append(child)
-            message = " ".join(texts)
-            labels = [(name, text) for _, name, text in buttons]
-            social = any(word in message.lower() for word in SOCIAL_WORDS)
-            if "unable to find your zone" in message.lower() or "reconnect" in [text.lower() for _, _, text in buttons]:
-                again = next((b for b in buttons if b[2].lower() == "reconnect"), None)
-                if again:
-                    await client.mouse_handler.click_window(again[0])
-                    emit("reconnect_pressed", message=message[:120])
-                    await asyncio.sleep(5)
-                    continue
-            if worlds.is_wall_text(message):
-                # The game's own words for an area that wants a membership or crowns, in a
-                # message box: closed with No Thanks or Cancel only, and questing ends here.
-                choice = worlds.decline_label([text for _, _, text in buttons])
-                if choice is not None:
-                    await client.mouse_handler.click_window(buttons[choice][0])
-                await stop_at_membership_wall(client, "message box", text=message,
-                                              button=buttons[choice][2] if choice is not None else None, buttons=labels)
-                continue
-            if "team" in message.lower() and "endorse" not in message.lower() and (team_up["waiting"] or team_up_enabled()):
-                social = False  # a Team Up prompt is the game's, not a player's invitation
-            decline = next((b for b in buttons if b[2].lower() in DECLINE_WORDS), None)
-            if social and decline:
-                await client.mouse_handler.click_window(decline[0])
-                emit("invitation_declined", message=message[:200], button=decline[2], buttons=labels)
-                await asyncio.sleep(1)
-            elif (len(buttons) == 1 and buttons[0][2].strip().lower() in window_sweep.OK_LABELS
-                  and not quest_book.busy["on"]):
-                # Information only, nothing to choose. The Quest Finder's "There are no
-                # available quests in this world." stayed up, and while a box is up the game
-                # ignores the dorm button (user, 2026-11-26: "please hit the ok or exit out of
-                # the text box"). The quest book reads its own boxes, so not while it is busy.
-                await client.mouse_handler.click_window(buttons[0][0])
-                emit("info_box_closed", message=message[:200], button=buttons[0][2])
+            window, decision, pressed = answered
+            if pressed:
                 reported = None
-                await asyncio.sleep(1)
-            elif (message, tuple(labels)) != reported:
-                reported = (message, tuple(labels))
-                emit("popup_left_alone", message=message[:200], buttons=labels, social=social)
+                await asyncio.sleep(5 if decision.rule == "reconnect" else 1)
+            elif decision.action == window_policy.LEAVE and (window.texts, window.buttons) != reported:
+                reported = (window.texts, window.buttons)
+                emit("window_left_alone", by="message box", window_kind=decision.kind, rule=decision.rule,
+                     owner=decision.owner, text=" ".join(window.texts)[:200], buttons=list(window.buttons))
         except Exception:
             continue
 
@@ -2897,7 +3004,7 @@ LOOPS = (in_combat_loop, combat_loop, dialogue_loop, quest_menu_loop, popup_loop
 
 async def deck_idle_loop(client):
     """Deck updates while questing is switched off; with questing on, the questing loop runs them."""
-    await deck_update.idle_loop(client, lambda: flags["questing"])
+    await deck_update.idle_loop(client, questing_running)
 
 
 LOOPS += (deck_idle_loop,)
@@ -2908,7 +3015,7 @@ async def auto_equip_loop(client):
     (guarded_auto_quest_solo), so a backpack visit and a teleport never overlap."""
     while True:
         await asyncio.sleep(3)
-        if not flags["questing"]:
+        if not questing_running():
             await auto_equip.step(client)
 
 
@@ -2944,7 +3051,7 @@ async def restart_loops(client, tasks, why):
     if why.get("attempt") == 2 and not (await read_objective(client) or "").lower().startswith("collect "):
         # (not on a collect quest: those have no arrow to lead him back from the dorm)
         state["reset_position"] = True  # same objective twice: start from the dorm instead of from here
-    client.questing_status = flags["questing"]
+    apply_questing(client)
     client.combat_status = flags["combat"]
     emit("loops_restarted", every_loop_stopped=stopped, closed_windows=closed, leftovers=len(lifecycle.leftovers()),
          released_keys=[hex(k) for k in released], **why)
@@ -2965,10 +3072,11 @@ async def watch_for_stall(client, now):
         with contextlib.suppress(Exception):
             round_number = await client.duel.round_num()
     mark = (now.get("zone"), now.get("objective"), now.get("battle"), now.get("health"), round_number,
-            recovery["active"], round(place.x / 50), round(place.y / 50), tuple(sorted(flags.items())))
+            recovery["active"], round(place.x / 50), round(place.y / 50), tuple(sorted(flags.items())), quest_holds.names())
     if mark != state.get("progress_mark"):
         state["progress_mark"] = mark
         state["progress_at"] = state["changed_at"] = clock
+        quest_holds.progress(clock)   # a hold's limit counts time with no progress
         if stuck["text"] and not stuck["failed"] and clock - stuck["at"] > STUCK_SHOWN_SECONDS:
             stuck["text"] = None
     objective = now.get("objective") or state.get("quest_objective")  # the tracker reads empty while a zone loads
@@ -2981,16 +3089,29 @@ async def watch_for_stall(client, now):
             stuck.update(text=None, failed=False, count=0)
         state["quest_objective"] = objective
         state["quest_progress_at"] = clock
+    # Watched whenever the user's switch is on, paused or not (holds.py): with the engine's
+    # pauses written into the switch, a hunt that hung was never noticed.
     watching = flags["questing"] or (now.get("battle") and flags["combat"])
     if not watching:
+        state["progress_at"] = state["quest_progress_at"] = state["objective_since"] = clock
+        return
+    late = quest_holds.overdue(clock)
+    if quest_holds and not late:
+        # A pause within its limit is expected (the hunt between rounds, a trip to another
+        # world): its limit is the watch meanwhile, and the quest clocks start when it ends.
         state["progress_at"] = state["quest_progress_at"] = state["objective_since"] = clock
         return
     idle = clock - state.setdefault("progress_at", clock)
     circling = clock - state.setdefault("quest_progress_at", clock)
     looping = clock - state.setdefault("objective_since", clock)
-    reason = stuck_policy.stuck_reason(idle, circling, looping, flags["questing"])
+    reason = (holds.overdue_reason(late, clock) if late
+              else stuck_policy.stuck_reason(idle, circling, looping, flags["questing"]))
     if reason is None:
         return
+    if late:
+        # Past its limit: the pause is ended (its task stopped), and the stall is handled below
+        # like any other: incident, diagnosis, the way out that fits, restarted loops.
+        await end_overdue_holds(late, reason)
     # A fight resets "count" (above), so the fight loop keeps its own tally on the objective.
     if reason.endswith("fights included") and objective == stuck["objective"]:
         stuck["count"] = max(stuck["count"], stuck.get("loop_count", 0))
@@ -3047,6 +3168,21 @@ async def watch_for_stall(client, now):
                                                session_level=True)
 
 
+async def end_overdue_holds(late, reason):
+    """Stop the task behind each hold past its limit and take the hold off. The task is
+    retired first (lifecycle.py), so even one that swallows the cancel can no longer move
+    the wizard once questing goes on."""
+    for hold in late:
+        stopped = True
+        if hold.task is not None and not hold.task.done():
+            lifecycle.retire(hold.task)
+            stopped = await cancel_all([hold.task], patience=10)
+        release_questing(hold, why="past its limit")
+        # The stall below writes the incident (its reason names the pause).
+        emit("questing_hold_overdue", hold=hold.name, reason=hold.reason, seconds=round(time.time() - hold.since),
+             limit=hold.limit, task_stopped=stopped, stall=reason)
+
+
 STALLS_BEFORE_NEW_SIDE_QUEST = 2
 # What the incident log keeps of a stall's facts (stuck_doctor.py), besides the last actions.
 FACTS_LOGGED = ("world", "home_world", "goal_worlds", "goal_zones", "mainline", "activity", "box_text", "box_buttons",
@@ -3055,24 +3191,11 @@ FACTS_LOGGED = ("world", "home_world", "goal_worlds", "goal_zones", "mainline", 
 
 async def read_message_box(client):
     """(text, [(window, label)]) of the message box that is up, or ("", [])."""
-    boxes = [box for box in await client.root_window.get_windows_with_name("MessageBoxModalWindow") if await box.is_visible()]
-    if not boxes:
+    found = await read_box(client)
+    if found is None:
         return "", []
-    texts, buttons, pending = [], [], [boxes[0]]
-    while pending and len(texts) < 60:
-        window = pending.pop()
-        for child in await window.children():
-            if not await child.is_visible():
-                continue
-            name, text = await child.name(), ""
-            with contextlib.suppress(Exception):
-                text = (await child.maybe_text()).replace("<center>", "").replace("</center>", "").strip()
-            if name in ("leftButton", "rightButton", "centerButton") or name.lower().endswith(("btn", "button")):
-                buttons.append((child, text or name))
-            elif text:
-                texts.append(text)
-            pending.append(child)
-    return " ".join(texts), buttons
+    _tree, window = found
+    return " ".join(window.texts), [(handle, label or name) for handle, (name, label) in zip(window.handles, window.buttons)]
 
 
 async def tracked_quest_facts(client) -> dict:
@@ -3132,18 +3255,11 @@ async def doctor_action(client, diagnosis, objective):
         await asyncio.sleep(3)
         action = diagnosis["action"]
         emit("stuck_action", action=action, cause=diagnosis["cause"])
-        if action == "close_box":
-            text, buttons = await read_message_box(client)
-            ok = next((w for w, label in buttons if label.strip().lower() in window_sweep.OK_LABELS), None)
-            if ok is not None and len(buttons) == 1:
-                await client.mouse_handler.click_window(ok)
-                emit("info_box_closed", message=text[:200], button="OK")
-        elif action == "decline_box":
-            text, buttons = await read_message_box(client)
-            no = next((w for w, label in buttons if label.strip().lower() in stuck_doctor.DECLINE_LABELS), None)
-            if no is not None:
-                await client.mouse_handler.click_window(no)
-                emit("box_declined", message=text[:200])
+        if action in ("close_box", "accept_quest", "decline_box"):
+            # The box has been up for a whole stall, so it no longer lingers: the policy's
+            # answer now (a lone OK, a quest's Accept, or a No/Cancel kind of button).
+            await answer_box(client, "stall doctor", idle=window_policy.SWEEP_IDLE_SECONDS,
+                             first_seen=time.time() - window_policy.LINGER_SECONDS, owners=None)
         elif action == "report_box":
             notify("A message box is waiting for an answer the engine does not give: "
                    f"\u201c{(diagnosis.get('words') or '')[:120]}\u201d. He may need a hand.")
@@ -3260,7 +3376,7 @@ async def watchdog(client):
         if now.get("objective"):
             first_objective = first_objective or now["objective"]
             if args.until_objective_changes and now["objective"] != first_objective and now["objective"].split("(")[0] != first_objective.split("(")[0]:
-                flags["questing"] = client.questing_status = False
+                hold_questing("objective_changed")
                 emit("objective_changed", before=first_objective, after=now["objective"])
                 request_stop("objective changed")
         where = "world"
@@ -3286,25 +3402,24 @@ login = {"credentials": None}  # kept in memory only, for logging in again after
 away = {"place": "world", "since": 0.0, "attempts": 0, "last": 0.0, "checked": 0.0, "windows": []}
 
 
-sweep = window_sweep.Tracker()
-SWEEP_AFTER_NO_PROGRESS = 30  # an unknown window counts only once the wizard has stopped making progress
+sweep = window_policy.Tracker()
+sweep_cache = {}          # top windows read at the last look (window_sweep.look)
+SWEEP_LOOK_SECONDS = 15   # how often every top window is looked at while he makes progress
 
 
 async def menu_left_open(client):
-    """What is left open over the world while nothing of the engine's is using it, or None.
+    """What is left open over the world while nothing holds it (window_policy.Owners), or None.
 
     First the windows the engine knows by path (MENU_EXITS), then a shopGUI window (the bank),
-    then any other window with a close-like button (window_sweep.py), once he has made no
-    progress for a while: on 2026-11-26 the bank sat open and nothing knew it. With questing
-    on, the player having the game in front does not stop this; with questing off it does."""
-    test = state.get("team_up_test")
-    if state.get("side_task") or recovery["active"] or team_up["waiting"] or team_up["status"] or (test and not test.done()):
-        away["windows"] = []
-        return None
-    if client.is_foreground and not flags["questing"]:
-        away["windows"] = []
-        return None  # the player has the game in front, not questing, and may have opened it
-    if not await is_free(client):
+    then every other top window, which window_policy.decide judges: a menu or unknown window
+    with a safe close button counts once he has made no progress for 30 s (on 2026-11-26 the bank
+    sat open and nothing knew it). Every top window is looked at at least every 15 s, so one that
+    no rule answers is recorded after a minute (record_unknown_window)."""
+    ensure_window_owners(client)
+    owner = OWNERS.owner(window_policy.SHOP)
+    for name, seconds in OWNERS.take_overdue():
+        emit("window_hold_expired", owner=name, seconds=seconds)
+    if owner or not await is_free(client):
         away["windows"] = []
         return None
     for path in MENU_EXITS:
@@ -3314,33 +3429,50 @@ async def menu_left_open(client):
     if await shop_window_exit(client):
         away["windows"] = []
         return "shopGUI"
-    windows = []
-    if time.time() - state.get("progress_at", time.time()) >= SWEEP_AFTER_NO_PROGRESS:
-        windows = await window_sweep.open_windows(client.root_window)
-    open_for = sweep.seen({w["key"] for w in windows})
-    away["windows"] = [w for w in windows if sweep.may_press(w["key"])]
-    if not away["windows"]:
-        return None
-    first = away["windows"][0]
-    return f"{first['key']} ({round(open_for.get(first['key'], 0))} s)"
+    clock, idle = time.time(), idle_seconds()
+    if idle < window_policy.SWEEP_IDLE_SECONDS and clock - state.get("sweep_looked", 0) < SWEEP_LOOK_SECONDS:
+        return None if not away["windows"] else away.get("menu")
+    state["sweep_looked"] = clock
+    if idle >= window_policy.SWEEP_IDLE_SECONDS:
+        sweep_cache.clear()   # he is not getting anywhere: read every window afresh before closing any
+    looked = await window_sweep.look(client.root_window, sweep_cache)
+    open_for = sweep.seen({key for key, _tree, _window in looked}, clock)
+    candidates = []
+    for key, tree, window in looked:
+        if key == "MessageBoxModalWindow":
+            continue   # popup_loop answers message boxes every second (answer_box)
+        decision = window_policy.decide(window, now=clock, first_seen=sweep.since(key, clock), idle=idle, owners=OWNERS)
+        if decision.kind in (window_policy.WALL, window_policy.UPSELL):
+            continue   # check_membership_wall answers these, and stops questing at a wall
+        if decision.action == window_policy.PRESS and sweep.may_press(key, clock):
+            candidates.append({"key": key, "window": window, "decision": decision})
+        elif sweep.record_due(key, decision, clock):
+            record_unknown_window(window, tree, decision, open_for.get(key, 0))
+    away["windows"] = candidates
+    away["menu"] = f"{candidates[0]['key']} ({round(open_for.get(candidates[0]['key'], 0))} s)" if candidates else None
+    return away["menu"]
 
 
 async def close_open_windows(client):
     """Close what menu_left_open found: the known exits, a shopGUI window's exit (the bank), then
-    each swept window's close button."""
+    each swept window's button as window_policy decides on a fresh read."""
+    sweep_cache.clear()
+    state["sweep_looked"] = 0
+    await menu_left_open(client)   # the windows read again now, not as they were at the last look
     await asyncio.wait_for(exit_menus(client, MENU_EXITS), 15)
     exit_button = await shop_window_exit(client)
     if exit_button is not None:
         await client.mouse_handler.click_window(exit_button)
-    for window in away.get("windows") or []:
-        button, name, label = window["button"]
+        emit("window_closed", by="sweep", window_kind=window_policy.SHOP, rule="left_open", window="WorldView/shopGUI",
+             button="exit", label="", text="")
+    for found in away.get("windows") or []:
         with contextlib.suppress(Exception):
-            await client.mouse_handler.click_window(button)
-        last = sweep.press(window["key"])
-        emit("window_closed", window=window["key"], button=name, label=label, texts=window["texts"])
-        if last:
-            emit("window_left_alone", window=window["key"], texts=window["texts"])
+            await press(client, found["window"], found["decision"], "sweep")
+        if sweep.press(found["key"]):
+            emit("window_left_alone", by="sweep", window_kind=found["decision"].kind, rule="three_presses",
+                 window=found["key"], text=" ".join(found["window"].texts)[:200])
         await asyncio.sleep(0.5)
+    away["windows"], away["menu"] = [], None
 
 
 # The bank (and other "shopGUI" windows) keep their exit button at different depths. On
@@ -3350,21 +3482,13 @@ SHOP_GUI = ["WorldView", "shopGUI"]
 
 
 async def shop_window_exit(client):
-    """The visible exit button of an open shopGUI window (the bank's included), or None."""
+    """The visible button that closes an open shopGUI window (the bank's included), or None."""
     shop = await get_window_from_path(client.root_window, SHOP_GUI)
     if not shop or not await shop.is_visible():
         return None
-    pending = [shop]
-    while pending:
-        window = pending.pop()
-        for child in await window.children():
-            with contextlib.suppress(Exception):
-                if not await child.is_visible():
-                    continue
-                if (await child.name()).lower() in ("exit", "btnexit", "closebutton", "close_button"):
-                    return child
-                pending.append(child)
-    return None
+    window = window_policy.read_tree(await window_sweep.snapshot(shop, name="shopGUI"), "WorldView/shopGUI")
+    choice = window_policy.pick_button(window.buttons)
+    return window.handles[choice] if choice is not None else None
 
 
 async def check_where_he_is(client, now):
@@ -3442,10 +3566,11 @@ async def act_on_screen(client):
     if report is None or state["phase"] != "running":
         return
     clock = time.time()
-    # The Team Up queue window has a Cancel button; leaving it to the Team Up code keeps the
-    # watchdog from pulling him out of the queue.
-    queued = team_up["waiting"] or bool(team_up["status"])
-    closed = None if queued else await screen_watch.handle_popup(client, report, screen, emit, notify, now=clock)
+    # Team Up windows (its queue has a Cancel button) and whatever a feature holds are left to
+    # them: window_policy's kinds and holds, as for every other closer.
+    ensure_window_owners(client)
+    closed = await screen_watch.handle_popup(client, report, screen, emit, notify, now=clock, idle=idle_seconds(),
+                                             owners=OWNERS)
     if closed:
         state["changed_at"] = clock  # a cleared pop-up is progress
         seen = (report.get("popup") or {}).get("text") or ""
@@ -3567,22 +3692,13 @@ def note_world(before, after):
 
 
 async def close_info_box(client) -> str:
-    """Close a message box whose only button is OK; returns its text ("" if there was none)."""
-    if quest_book.busy["on"]:
+    """Answer the message box that is up as window_policy decides (the game ignores the dorm
+    button while one is up). Returns its text when a button was pressed, else ""."""
+    answered = await answer_box(client, "trip home", owners=None)
+    if not answered or not answered[2]:
         return ""
-    base = quest_book.NO_HELPER_BOX + ["AdjustmentWindow", "Layout"]
-    ok = base + ["rightButton"]
-    if not await is_visible_by_path(client, ok):
-        return ""
-    for other in ("leftButton", "centerButton"):
-        if await is_visible_by_path(client, base + [other]):
-            return ""
-    if (await quest_book.text_at(client, ok)).strip().lower() not in window_sweep.OK_LABELS:
-        return ""
-    text = await quest_book.text_at(client, quest_book.NO_HELPER_TEXT) or "a message box"
-    await click_window_by_path(client, ok)
     await asyncio.sleep(1)
-    return text
+    return " ".join(answered[0].texts) or "a message box"
 
 
 async def taken_out_of_home_world(client) -> bool:
@@ -3614,9 +3730,7 @@ async def go_back_to_home_world(client) -> bool:
         state["home_return_tried"] = time.time()
         # While any message box is up the game ignores the dorm button (2026-11-26 10:05Z: the
         # Quest Finder's "no available quests" box was still up and two dorm clicks did nothing).
-        closed = await close_info_box(client)
-        if closed:
-            emit("info_box_closed", message=closed[:200], button="OK")
+        await close_info_box(client)   # logged as window_closed
         into = worlds.world_of(zone or "")
         if state.get("world_trip_wait_zone"):
             if state["world_trip_wait_zone"] == zone:
@@ -3659,8 +3773,8 @@ async def world_trip(client, world):
     """To `world` through Wizard City: the dorm (from any world), out of it, the navigator to the
     zone of Wizard City's Spiral door (wizsprinter's uniqueObjectLocations.txt), the door, the
     world's button on its map ("wbtn" + the world's key, as the game names them) and Teleport.
-    Questing waits meanwhile and comes back on whatever ends the trip."""
-    flags["questing"] = client.questing_status = False
+    Questing waits meanwhile (a hold, holds.py) and comes back on whatever ends the trip."""
+    mine = hold_questing("world_trip", detail=world_words(world), task=asyncio.current_task())
     tries = state.setdefault("world_trip_tries", {})
     tries[world] = tries.get(world, 0) + 1
 
@@ -3672,9 +3786,9 @@ async def world_trip(client, world):
             text, buttons = await read_message_box(client)
         if "dungeon" not in text.lower():
             return False
-        no = next((w for w, label in buttons if label.strip().lower() in stuck_doctor.DECLINE_LABELS), None)
+        no = window_policy.pick_button([("", label) for _w, label in buttons])
         if no is not None:
-            await client.mouse_handler.click_window(no)
+            await client.mouse_handler.click_window(buttons[no][0])
         state["world_trip_wait_zone"] = started_in
         tries[world] -= 1
         emit("world_trip_waits", world=world, name=world_words(world), why="in a dungeon; the trip starts once he is out",
@@ -3759,9 +3873,7 @@ async def world_trip(client, world):
     finally:
         state["world_trip"] = None
         state["home_return_tried"] = time.time()
-        flags["questing"] = True
-        with contextlib.suppress(Exception):
-            client.questing_status = True
+        release_questing(mine)
 
 
 async def _through_doors(client, here, goal) -> str:
@@ -4007,6 +4119,7 @@ def finder_dead_ends() -> list:
 
 
 NPC_VISITS = LEARNED.handle("npc-visits")
+HUNT_SKIP = LEARNED.handle("hunt-skip-zones")   # zones whose trip ended off the map
 WALLED_ZONES = LEARNED.handle("walled-zones")
 HUNT_NPC_SECONDS = 25   # per NPC: the walk up, the talk, any quest menu and the dialogue
 
@@ -4085,7 +4198,8 @@ async def _talk_to(client, name, loc):
         sweep_module = globals().get("window_sweep")   # PR "close any menu"; absent before it
         for window in (await sweep_module.open_windows(client.root_window) if sweep_module else []):
             await client.mouse_handler.click_window(window["button"][0])
-            emit("window_closed", window=window["key"], button=window["button"][1], label=window["button"][2], texts=window["texts"])
+            emit("window_closed", by="npc hunt", window_kind=window["kind"], rule="left_open", window=window["key"],
+                 button=window["button"][1], label=window["button"][2], text=" ".join(window["texts"])[:200])
 
 
 async def hunt_side_quests(client) -> bool:
@@ -4101,7 +4215,7 @@ async def hunt_side_quests(client) -> bool:
         # never talked to again, at any level.
         visits = {"level": level, "talked": [], "never": visits.get("never", [])}
     talked = set(visits["talked"]) | set(visits.get("never", []))
-    walled = set(_load_json(WALLED_ZONES, []))
+    walled = set(_load_json(WALLED_ZONES, [])) | set(_load_json(HUNT_SKIP, []))
     start = await client.zone_name()
     world = worlds.world_of(start)
     zones = [start] + [z for z in known_travel_zones(start) if z != start and z not in walled]
@@ -4111,11 +4225,24 @@ async def hunt_side_quests(client) -> bool:
         if worlds.world_of(zone) != world:
             continue
         if await client.zone_name() != zone:
+            here = await client.zone_name() or ""
+            if here not in known_travel_zones(here):
+                # The navigator cannot start from a zone its map does not list: on 2026-11-26
+                # (13:55Z) the trip to the Duel Arena ended in its tutorial arena, and every
+                # later zone was "unreached" for an hour. The dorm is the way back onto the map.
+                emit("hunt_off_the_map", zone=here)
+                await _back_onto_the_map(client)
             from wizwalker.extensions.wizsprinter.wiz_navigator import toZone
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(toZone([client], zone), 300)
             await asyncio.sleep(5)
-            if await client.zone_name() != zone:
+            arrived = await client.zone_name() or ""
+            if arrived != zone and arrived and arrived not in known_travel_zones(arrived):
+                # The trip ended somewhere off the map (the Duel Arena put him in its tutorial
+                # arena, 2026-11-26): that zone is not hunted again.
+                HUNT_SKIP.learn(zone, f"the trip there ended in {arrived}, off the map")
+                emit("hunt_zone_skipped_from_now", zone=zone, arrived=arrived)
+            if arrived != zone:
                 emit("hunt_zone_unreached", zone=zone)
                 continue
         for name, loc in await _zone_npcs(client):
@@ -4149,6 +4276,114 @@ async def hunt_side_quests(client) -> bool:
                 return True
     emit("hunt_side_quests_done", talked=len(talked))
     return False
+
+
+async def _through_a_tutorial(client) -> int:
+    """Press NEXT on the game's tutorial window until it is gone; how many presses. While a
+    tutorial plays the HUD (and its dorm button) is hidden: on 2026-11-26 the hunt walked into the
+    Duel Arena and the "Advanced Combat" lesson held him there for an hour. SKIP TUTORIAL is never
+    pressed: it asks whether to quit the game."""
+    presses = 0
+    for _ in range(40):
+        found = None
+        with contextlib.suppress(Exception):
+            for window in await client.root_window.get_windows_with_name("TutorialWindow"):
+                if await window.is_visible():
+                    for button in await window.get_windows_with_name("NextButton"):
+                        if await button.is_visible():
+                            found = button
+                            break
+                if found:
+                    break
+        if found is None:
+            break
+        await client.mouse_handler.click_window(found)
+        presses += 1
+        await asyncio.sleep(1.5)
+        while await client.in_battle():   # a lesson duel: the combat loop plays it
+            await asyncio.sleep(2)
+    if presses:
+        emit("tutorial_stepped_through", presses=presses, zone=await client.zone_name())
+    with contextlib.suppress(Exception):
+        await _do_what_the_tutorial_asks(client)
+    return presses
+
+
+async def _tutorial_text(client) -> str:
+    for window in await client.root_window.get_windows_with_name("TutorialWindow"):
+        if await window.is_visible():
+            for text in await window.get_windows_with_name("MessageText"):
+                return (await text.maybe_text() or "").strip()
+    return ""
+
+
+async def _do_what_the_tutorial_asks(client):
+    """"Approach the puppet, and we shall begin your lesson.": walk up to what the tutorial names
+    (found among the zone's objects by that word) and let the lesson duel run. Up to 3 lessons."""
+    for _ in range(3):
+        text = await _tutorial_text(client)
+        match = re.search(r"approach the ([a-z]+)", text.lower())
+        if not match:
+            return
+        word = match.group(1)
+        target = None
+        for entity in await client.get_base_entity_list():
+            with contextlib.suppress(Exception):
+                names = " ".join(filter(None, [await entity.object_name() or "", await entity.display_name() or ""])).lower()
+                if word in names:
+                    target = await entity.location()
+                    break
+        emit("tutorial_approach", word=word, found=target is not None)
+        if target is None:
+            return
+        await client.goto(target.x, target.y)
+        for _ in range(30):   # the lesson duel starts on contact
+            if await client.in_battle():
+                break
+            await asyncio.sleep(1)
+        while await client.in_battle():
+            await asyncio.sleep(2)
+        await asyncio.sleep(3)
+        for _ in range(20):   # its closing words
+            if not await _tutorial_text(client):
+                break
+            for window in await client.root_window.get_windows_with_name("NextButton"):
+                if await window.is_visible():
+                    await client.mouse_handler.click_window(window)
+            await asyncio.sleep(1.5)
+
+
+async def _back_onto_the_map(client):
+    """The dorm, then out of its door: a zone the navigator's map lists."""
+    with contextlib.suppress(Exception):
+        await _through_a_tutorial(client)
+    with contextlib.suppress(Exception):
+        await close_info_box(client)
+    before = await client.zone_name()
+    await go_to_dorm(client, await client.stats.current_hitpoints(), why="hunt_via_dorm")
+    for _ in range(60):
+        if await client.zone_name() == DORM and not await client.is_loading():
+            break
+        await asyncio.sleep(0.5)
+    if await client.zone_name() == before:
+        # The dorm button does nothing here (the Duel Arena's tutorial arena, 2026-11-26): walk
+        # out through the nearest of the zone's own doors (its volumes.xml) instead.
+        with contextlib.suppress(Exception):
+            here = await client.body.position()
+            doors = sorted(((x - here.x) ** 2 + (y - here.y) ** 2, name, (x, y, z))
+                           for name, (x, y, z) in zone_volumes.volumes(before).items() if zone_volumes.is_door_name(name))
+            for _distance, name, spot in doors[:2]:
+                arrived = await spell_training.Game(client).through_door(spot, before)
+                emit("hunt_door_out", zone=before, volume=name, arrived=arrived)
+                if arrived != before:
+                    break
+    if await client.zone_name() == DORM:
+        await asyncio.sleep(3)
+        await leave_dorm(client)
+        for _ in range(80):
+            if await client.zone_name() not in (DORM, None) and not await client.is_loading():
+                break
+            await asyncio.sleep(0.5)
 
 
 async def _world_after_talk(client) -> str:
@@ -4201,8 +4436,9 @@ async def run_side_quest_hunt(client):
     world's free zones has one at this level, the engine does not stop (user, 2026-11-26: "it
     shouldnt stop", "diagnose whats wrong and fix the issue or switch to a new side quest"):
     it looks at the book, the Quest Finder and the NPCs again every 10 minutes, and a new
-    level opens new quests. Questing comes back on whatever ends the hunt."""
-    flags["questing"] = client.questing_status = False
+    level opens new quests. Questing comes back on whatever ends the hunt (a hold, holds.py: the
+    user's switch is never touched, and switching questing off ends the hunt too)."""
+    mine = hold_questing("side_quest_hunt", task=asyncio.current_task())
     told = False
     try:
         while state["stop"] is None:
@@ -4223,16 +4459,18 @@ async def run_side_quest_hunt(client):
                 emit("world_side_quests_done")
                 notify("Every side quest this world's free areas offer at this level is done or out of reach. "
                        "Checking again every 10 minutes; a new level opens new quests.")
+            # Standing still on purpose: the hold's limit covers the wait, then counts as before.
+            quest_holds.renew(mine.name, time.time(), limit=HUNT_RETRY_SECONDS + holds.limit_of(mine.name))
             await asyncio.sleep(HUNT_RETRY_SECONDS)
+            quest_holds.renew(mine.name, time.time(), limit=holds.limit_of(mine.name))
             with contextlib.suppress(Exception):
                 if await _book_or_finder(client):
                     emit("side_quest_found_on_retry", objective=(await read_objective(client) or "")[:80])
                     return
     finally:
-        state["hunt_task"] = None
-        flags["questing"] = True
-        with contextlib.suppress(Exception):
-            client.questing_status = True
+        if state.get("hunt_task") is asyncio.current_task():   # not a newer hunt's
+            state["hunt_task"] = None
+        release_questing(mine)
 
 
 async def refuse_other_world(*_args, **_kwargs):
@@ -4242,11 +4480,9 @@ async def refuse_other_world(*_args, **_kwargs):
     With side quests on, a Wizard City side quest from the quest book is tracked instead and
     questing goes on (user, 2026-11-26: "side quests in wcity for now"). It stops only when
     the book has none left."""
-    if flags["questing"] and flags.get("stayInWorld") and await _side_quest_instead():
+    if questing_running() and flags.get("stayInWorld") and await _side_quest_instead():
         return
-    flags["questing"] = False
-    for client in state.get("clients", []):
-        client.questing_status = False
+    hold_questing("spiral_door")   # until the stop below; the switch stays the user's
     if state["stop"] is None:
         notify("The next quest step is in another world. Your wizard stopped at the Spiral door; "
                "take him through it and press Start to carry on questing there.")
@@ -4383,6 +4619,7 @@ async def session(credentials) -> str:
         override_wiz_install_using_handle()
     client = Client(handles[0])
     state["clients"] = [client]
+    clear_holds(holds.START, "new session")   # a hold's task did not outlive the last detach
     state["mouse_held"] = False
     # Left over from a client that died on a loading screen, it would make the first
     # loading screen of the relaunched client look 90 s old and end that client too.

@@ -1,0 +1,23 @@
+{
+ "name": "team-up-queue",
+ "seen": "the Team Up code answers its own queue",
+ "source": "screen_watch test",
+ "tree": {
+  "name": "TeamUpWindow",
+  "children": [
+   {
+    "name": "txt",
+    "text": "Team Up: waiting for wizards 2/4"
+   },
+   {
+    "name": "cancelButton",
+    "text": "Cancel"
+   }
+  ]
+ },
+ "expect": {
+  "kind": "team_up",
+  "action": "leave",
+  "rule": "team_up"
+ }
+}
