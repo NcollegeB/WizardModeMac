@@ -2859,8 +2859,8 @@ async def _side_quest_instead(client=None, after_wall=False):
         if not state.get("side_quest_lock"):
             break
         await asyncio.sleep(0.5)
-    if time.time() - state.get("side_quest_switched", 0) < 30:
-        return True
+    if time.time() - state.get("side_quest_switched", 0) < 30 or state.get("hunt_task"):
+        return True   # just switched, or out finding new quests: no stop
     if not after_wall and time.time() - state.get("side_quest_tried", 0) < 30:
         return False
     state["side_quest_lock"] = True
