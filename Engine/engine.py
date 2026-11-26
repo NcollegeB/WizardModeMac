@@ -3556,6 +3556,10 @@ async def go_back_to_home_world(client) -> bool:
         if closed:
             emit("info_box_closed", message=closed[:200], button="OK")
         into = worlds.world_of(zone or "")
+        if state.get("world_trip_wait_zone"):
+            if state["world_trip_wait_zone"] == zone:
+                return False   # a dungeon he is finishing first (world_trip)
+            state["world_trip_wait_zone"] = None
         if home != worlds.world_of(DORM):
             if world_trip_paused(home):
                 return False   # trips there failed: side quests where he is for now
@@ -3597,25 +3601,47 @@ async def world_trip(client, world):
     tries = state.setdefault("world_trip_tries", {})
     tries[world] = tries.get(world, 0) + 1
 
+    async def in_a_dungeon() -> bool:
+        """"If you leave a Dungeon you will lose all your progress in the Dungeon...": No, and the
+        trip waits until he is out of it (2026-11-26 10:37Z, Golem Tower)."""
+        text, buttons = "", []
+        with contextlib.suppress(Exception):
+            text, buttons = await read_message_box(client)
+        if "dungeon" not in text.lower():
+            return False
+        no = next((w for w, label in buttons if label.strip().lower() in stuck_doctor.DECLINE_LABELS), None)
+        if no is not None:
+            await client.mouse_handler.click_window(no)
+        state["world_trip_wait_zone"] = started_in
+        tries[world] -= 1
+        emit("world_trip_waits", world=world, name=world_words(world), why="in a dungeon; the trip starts once he is out",
+             zone=started_in)
+        return True
+
     async def fail(why):
+        if await in_a_dungeon():
+            return
         state["world_trip_failed_at"] = time.time()
         emit("world_trip_failed", world=world, name=world_words(world), why=why, zone=await client.zone_name(), attempt=tries[world])
         if tries[world] >= WORLD_TRIP_TRIES:
             notify(f"Your wizard could not get to {world_words(world)} ({why}). He does side quests where he is "
                    f"and tries again in {WORLD_TRIP_PAUSE // 60} minutes.")
 
+    started_in = await client.zone_name() or ""
     try:
-        emit("world_trip", world=world, name=world_words(world), zone=await client.zone_name(), attempt=tries[world])
+        emit("world_trip", world=world, name=world_words(world), zone=started_in, attempt=tries[world])
         if tries[world] == 1:
             notify(f"Taking your wizard to {world_words(world)} for its side quests: the dorm, then the Spiral door.")
         here = await client.zone_name() or ""
         doors = worlds.spiral_door_zones(navigator_data("uniqueObjectLocations.txt"))
         start_door = doors.get(worlds.world_of(DORM), "")
-        if worlds.world_of(here) != worlds.world_of(DORM) or (here != start_door and here not in known_travel_zones(here)):
-            # Any world's dorm button leads to Wizard City, and from a zone the navigator's map
-            # does not list (a building, a cave) the dorm is the way onto it.
+        if worlds.world_of(here) != worlds.world_of(DORM) or (here != start_door and spell_training._doors().route(here, start_door) is None):
+            # Any world's dorm button leads to Wizard City, and from a zone with no known doors
+            # to the Spiral door (a building, a cave, a dungeon) the dorm is the way out.
             await close_info_box(client)
             await go_to_dorm(client, await client.stats.current_hitpoints(), why="world_trip_dorm")
+            if await in_a_dungeon():
+                return
         for _ in range(60):
             if not await client.is_loading():
                 break
