@@ -206,18 +206,6 @@ def release_questing(hold, why="done"):
     return released
 
 
-async def stop_held_task(task, patience=10.0) -> bool:
-    """Cancel the task behind a hold and wait, asking again: Deimos's code can swallow one
-    cancellation. Not cancel_all, which retires what will not stop: a hunt or a trip is
-    session-level (lifecycle.spawn), its scope is the session's own, and retiring it would
-    refuse every loop. True when it stopped."""
-    deadline = time.time() + patience
-    while not task.done() and time.time() < deadline:
-        task.cancel()
-        await asyncio.wait({task}, timeout=2)
-    return task.done()
-
-
 def clear_holds(event, why):
     """Release the holds `event` clears (holds.SWITCH, holds.START) and stop their tasks."""
     me = None
@@ -227,7 +215,8 @@ def clear_holds(event, why):
         emit("questing_released", hold=hold.name, why=why, seconds=round(time.time() - hold.since),
              held=[h.name for h in quest_holds.active()])
         if hold.task is not None and hold.task is not me and not hold.task.done():
-            lifecycle.spawn(stop_held_task(hold.task), name="stop paused task")
+            lifecycle.retire(hold.task)   # may no longer move the wizard, even if it swallows the cancel
+            lifecycle.spawn(cancel_all([hold.task], patience=10), name="stop paused task")
 
 
 def apply_travel_mode(name) -> bool:
@@ -3128,15 +3117,15 @@ async def watch_for_stall(client, now):
 
 
 async def end_overdue_holds(late, reason):
-    """Stop the task behind each hold past its limit and take the hold off. A task that will
-    not stop keeps its hold, so questing and that task never drive the wizard at once; the
-    next stall tries again."""
+    """Stop the task behind each hold past its limit and take the hold off. The task is
+    retired first (lifecycle.py), so even one that swallows the cancel can no longer move
+    the wizard once questing goes on."""
     for hold in late:
-        stopped = hold.task is None or await stop_held_task(hold.task)
-        if stopped:
-            release_questing(hold, why="past its limit")
-        else:
-            quest_holds.renew(hold.name, time.time())
+        stopped = True
+        if hold.task is not None and not hold.task.done():
+            lifecycle.retire(hold.task)
+            stopped = await cancel_all([hold.task], patience=10)
+        release_questing(hold, why="past its limit")
         # The stall below writes the incident (its reason names the pause).
         emit("questing_hold_overdue", hold=hold.name, reason=hold.reason, seconds=round(time.time() - hold.since),
              limit=hold.limit, task_stopped=stopped, stall=reason)
