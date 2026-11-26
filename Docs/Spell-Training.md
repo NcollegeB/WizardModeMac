@@ -1,61 +1,71 @@
 # Automatic spell training
 
-Not in Deimos. When the wizard's level allows a new spell from a trainer of his own school, the engine takes him to that trainer, buys the spell, and asks the deck updater to rebuild the deck. Then questing goes on. Each school has its own trainers, taken in order: a Fire wizard goes into the Fire school, a Death wizard to Malorn Ashthorn and later on to Dworgyn in Nightside.
+Not in Deimos. When the wizard's level allows a new spell of his own school from any trainer the game has placed, the engine takes him to the nearest such trainer, buys the spell, and asks the deck updater to rebuild the deck. Then questing goes on. It covers every world a free wizard can walk to, Wizard City through Dragonspyre, and every level the trainers teach.
 
-**Status: works live for Death at Malorn Ashthorn; every school building's doors are proven; Nightside is not.** The engine has bought two spells for a Death wizard, each for nothing and each confirmed by the spellbook growing by one with the training points unchanged: Dream Shield on November 23, 2026 and Banshee on November 24. On November 24 a route check walked the same wizard into and out of all five school buildings and read each professor's prompt. What each run taught is under "Live runs" at the end. The lists, the doors and the window layout come from the installed game's own files, and the decision logic runs against a stand-in for the game (`Tests/EngineTests/test_spell_training.py`).
+**Status: works live for Death at Malorn Ashthorn; every Wizard City school building's doors are proven. The game-data version (trainers, spells and doors read from the game's files instead of lists) and the trips from other worlds are tested against a stand-in and the installed game's files, not yet live.** The engine has bought two spells for a Death wizard, each for nothing and each confirmed by the spellbook growing by one with the training points unchanged: Dream Shield on November 23, 2026 and Banshee on November 24. On November 24 a route check walked the same wizard into and out of all five school buildings and read each professor's prompt. What each run taught is under "Live runs" at the end.
 
 ## What it does
 
-1. About every ten seconds, while Questing is on and the wizard is free and outdoors in Wizard City, it compares his level with the list for his school in `Engine/spell_plan.py`.
-2. If a listed spell is due, it goes home to the dorm (the game's dorm button, then the Home key if the button does nothing, then the button once more) and walks out of the dorm into Ravenwood. For a trainer who stands outdoors there, that is the trip. For the others it goes through the doors on his route, one zone change each: it lands on a point in front of the door and walks on past the door's spot, as a player does, and checks after each that it arrived where the route says. Then it teleports to the trainer.
-3. It presses X, gets through a greeting or the NPC's menu, and reads the trainer window: each row's name, level, cost and whether the game has greyed it out, plus the training point counter.
-4. For each listed spell his level allows, in the game's order, it selects the row, checks the preview pane, presses Train, answers Yes to "Are you sure you want to add this spell to your spellbook?", and checks the result.
-5. It closes the window, records what it learned in `spell-training.json` in the run folder, and calls `deck_update.request_rebuild("spell learned: <name>")`. If the trainer is inside a building, it steps back out through the exit.
+1. About every ten seconds, while Questing is on and the wizard is free in the world (not inside a building he would have no known way out of), it reads his school, his level and his spellbook (from memory, plus what earlier visits saw him learn).
+2. It looks through every placed trainer for spells of his school that his level allows and that he does not know. A spell whose prerequisites he lacks waits. A spell that also needs a school quest the files cannot see done is no reason to go, but is tried when he is at that trainer anyway; the game greys it out until the quest is done, and the note names the quest.
+3. Of the trainers with something due, it picks the nearest: one in the zone he is in, then one a few doors away, then one reached from the dorm. A spell several trainers teach is taken from the nearest.
+4. The way there: through the doors from where he is, or home to the dorm (the game's dorm button, then the Home key if the button does nothing, then the button once more), out of the dorm's door, and through the doors from where that leads. Each door is walked through from a point in front of it, as a player does, and after each the zone is checked against where the door should lead. If he is in another world and the trainer is in his home world, he first marks the spot (the game's Mark), and afterwards uses Recall to come back to it.
+5. At the trainer it presses X, gets through a greeting or the NPC's menu, and reads the trainer window: each row's name, level, cost and whether the game has greyed it out, plus the training point counter.
+6. For each due spell, in level order, it selects the row, checks the preview pane, presses Train, answers Yes to "Are you sure you want to add this spell to your spellbook?", and checks the result.
+7. It closes the window, records what it learned in `spell-training.json` in the run folder, and calls `deck_update.request_rebuild("spell learned: <name>")`. Then it steps back out of the trainer's building, or recalls to the marked spot.
 
-In **dry run** (the default) step 4 stops after selecting the row: it reports what it would buy and closes the window without pressing Train. The same dry run is not repeated until the wizard gains a level or dry run is turned off.
+In **dry run** (the default) step 6 stops after selecting the row: it reports what it would buy and closes the window without pressing Train. The same dry run is not repeated until the wizard gains a level or dry run is turned off.
+
+## What it never does
+
+- Spend a training point. Your own school's spells cost none (the game's tutorial: "you may train spells in your School of Focus for free"), and the cost column is read every time anyway.
+- Learn another school's spell, even from a trainer who teaches several schools.
+- Use the Spiral door, or walk into a zone the game's `AccessPass.xml` lists as needing a membership or a pass. A trainer standing in one is reported ("teaches in an area that needs a membership or a pass") and skipped.
+- Go to another world for training. A trainer outside his home world is visited only while the wizard is already in that world.
 
 ## What keeps a training point from being spent by mistake
 
-Your own school's spells cost no training points. The game's tutorial says so ("you may train spells in your School of Focus for free"), and the engine still reads the cost column every time. A row is bought only when all of this holds:
+A row is bought only when all of this holds:
 
-- the spell is on the fixed list for the wizard's own school, at the trainer listed for that school;
+- the spell's own school, from its template in the game's files, is the wizard's;
 - the game shows the row enabled;
-- the level the row shows is exactly the level on the list, and the wizard has it;
-- the cost the row shows is the word "Free" (a number above zero, or anything unreadable, is refused);
+- the level the row shows is exactly the level the files give, and the wizard has it;
+- the cost the row shows is the word "Free" (a number above zero, or anything unreadable, is refused, and that spell is not asked for again);
 - after the row is clicked, the preview pane names that spell (or, if the pane has no text, that row is the only one checked);
 - the box that appears is the training question, and it has exactly one visible Yes button.
 
 After Yes, the spellbook must hold exactly one more spell and the training point counter must be unchanged. If not, the visit is reported as failed, nothing is recorded as learned, and no deck rebuild is asked for.
 
-Anything unexpected ends the visit without pressing Train. A failed visit is retried after ten minutes, at most three times per wizard level, and that count is kept in `spell-training.json`, so restarting the engine does not start it over. On every other turn the step hands straight back to questing and the deck update. A visit is limited to 150 seconds, under the engine's 180 second stall limit; if the engine restarts its loops in the middle of one anyway, the window is closed at the next look.
+Anything unexpected ends the visit without pressing Train. A failed visit is retried after ten minutes, at most three times per wizard level, and that count is kept in `spell-training.json`, so restarting the engine does not start it over. On every other turn the step hands straight back to questing and the deck update. The window part of a visit is limited to 150 seconds, under the engine's 180 second stall limit, with time added for each door and for the trip home; if the engine restarts its loops in the middle of one anyway, the window is closed at the next look.
 
-## The trainers and their lists
+## Where the trainers, spells and doors come from
 
-`Tools/GameData/trainers.py` reads all of this from the installed client (it only reads files, the game can be running or not): what each trainer teaches, where he stands, and the doors on the way.
+Nothing is written down by hand. When spell training first looks, `Engine/trainer_data.py` reads the installed game's files (it only reads files; the result is kept in `trainers-cache.json` in the run folder and read again when any game archive changes):
 
-| School | Trainer | Where | Spells (level) |
-| --- | --- | --- | --- |
-| Death | Malorn Ashthorn | Ravenwood, outdoors | Ghoul (5), Dream Shield (8), Banshee (10), Vampire (16) |
-| Death | Dworgyn | Death School in Nightside: Ravenwood, the Commons, behind the waterfall, the school door | Dream Golem (20), Feint (22), Skeletal Pirate (26), Doom and Gloom (33), Deadzone (33) |
-| Balance | Arthur Wethersfield | Ravenwood, outdoors | Scorpion (5), Weakness (8), Locust Swarm (10), Sandstorm (16), Elemental Golem (20), Gearhead Destroyer (20), Balance of Power (22) |
-| Fire | Dalia Falmea | Fire school in Ravenwood, through its door | Fire Elf (5), Glacial Shield (8), Sunbird (10), Fire Trap (16), Glacial Golem (20), Meteor Strike (22), Wyldfire (26), Phoenix (33) |
-| Ice | Lydia Greyrose | Ice school in Ravenwood, through its door | Snow Serpent (5), Volcanic Shield (8), Evil Snowman (10), Tower Shield (16), Volcanic Golem (20), Ice Wyvern (22), Blizzard (26), Balefrost (30), Blight Hound (33) |
-| Storm | Halston Balestrom | Storm school in Ravenwood, through its door | Lightning Bats (5), Thermic Shield (8), Storm Shark (10), Storm Trap (16), Thermic Golem (20), Kraken (22), Windstorm (26), Darkwind (30), Stormzilla (33) |
-| Myth | Cyrus Drake | Myth school in Ravenwood, through its door | Troll (5), Myth Trap (8), Cyclops (10), Ether Shield (16), Ether Golem (20), Humongofrog (22), Time of Legend (26), Minotaur (33) |
-| Life | Moolinda Wu | Life school in Ravenwood, through its door | Leprechaun (5), Legend Shield (8), Sprite (10), Spirit Armor (16), Legend Golem (20), Seraph (22), Satyr (26), Hunting Wyrm (28), Earth Walker (33) |
+- every NPC template with a training behaviour, and its list of spells, each with the level the game asks for and its requirement tree (spells to know first, schools, quests);
+- each spell's own school and the name the trainer window shows;
+- where each trainer is placed, from the zones' `gamedata.bin`. A trainer also placed in a quest's private copy of his building (`..._Instanced`) is kept only where he normally stands;
+- which zones are free to play, from `AccessPass.xml`.
 
-A wizard only ever goes to the trainers of his own school, in the order shown. Each spell needs an earlier one on the same school's list, starting from the school's starter spell. Left out: the starter spell, every spell the game puts behind a quest, spells above level 33 (from 40 on the game makes the wizard choose between two), and any spell whose prerequisite is not itself on the list.
+`Engine/door_map.py` works out the doors. The zone files say where each door is, but not where it leads (the server decides), so:
 
-The Death school building is gone from Ravenwood. The student Malorn Ashthorn teaches the first Death spells where it stood. The professor, Dworgyn, teaches the rest in the Death School in Nightside; his first spell without a quest is Dream Golem at level 20. Balance has no building in Wizard City and its professor is in Krokotopia, so its list ends with Arthur Wethersfield.
+1. **Names.** Exits are named after the building and where they lead (`FireSchool Ravenwood Exit`), entrances after the place they lead to (`to FireSchool`) or by the trigger that fires them (`TriggerTeleportLifeSchool`). These match up for most buildings. All five Ravenwood school doors and their exits, as walked live, come out of this.
+2. **The navigator's gates** (wizsprinter's `gates_list.txt`), each moved onto the door-like volume nearest to it.
+3. **Doors seen.** `door_watch_loop` runs alongside the engine and notes each zone change: the door-like volume the wizard stood at just before is put down as leading to the new zone, and kept in `doors-seen.json` in the run folder. This is how doors the files do not name are learned (into Nightside, Krokotopia's school, the dorm's door), whatever moved the wizard through them, questing included.
 
-When a trainer's window opens with an empty list, the wizard already knows those spells; that is taken as an answer and the next trainer in line gets his turn. When the last trainer has nothing left, the engine says so once and makes no more trips.
+A door seen beats a named one, and a named one beats the navigator's.
 
-Run the tool again after a game update. `Tests/EngineTests/test_spell_training.py` compares the table with the installed game when the game is there:
+To look at what the engine reads:
 
 ```sh
-python3 Tools/GameData/trainers.py          # the table in spell_plan.py
-python3 Tools/GameData/trainers.py --all    # everything each trainer lists, with internal names and quests
+python3 Tools/GameData/trainers.py --school Death              # every trainer of Death spells, with levels, prerequisites and quests
+python3 Tools/GameData/trainers.py --world Krokotopia          # every trainer in a world
+python3 Tools/GameData/trainers.py --doors --world WizardCity  # the doors it knows, with the point it walks from
 ```
+
+`Tests/EngineTests` checks the reader against the installed game when the game is there: each school's first spells and order, the Wizard City professors' lists up to level 33 as they were when they were written by hand, Dworgyn for Death after Malorn, Alhazred for Balance in Krokotopia, and the named doors against the doors walked live.
+
+When a trainer's window opens with an empty list, the wizard already knows what he was sent for; that is taken as an answer and the next trainer in line gets his turn. When every placed trainer has taught him all they have for his school, the engine says so once and makes no more trips.
 
 ### Checking the ways without buying anything
 
@@ -83,6 +93,10 @@ It only acts while Questing is on, because it runs as a step of the questing loo
 | `spell_training_travel_blocked` | It could not leave: the zone, and the names of the visible top-level windows, to see what was in the way. |
 | `spell_training_door` | A door on the route: the zone, the spot stepped on, where the wizard arrived and where the route said he should. |
 | `spell_training_left` | The zone after stepping back out of the trainer's building. |
+| `spell_training_marked` | Before a trip from another world: whether the spot was marked. |
+| `spell_training_recalled` | After that trip: where Recall took him, and whether it was the marked spot. |
+| `spell_training_unreachable` | Spells are due, but no trainer of them can be reached, with each reason. |
+| `door_seen` | A door learned from a zone change: where it was, the volume, where it led. |
 | `spell_trainer_route_check` | The route check's result for one trainer: arrived or not, and whose prompt showed. |
 | `spell_trainer_nothing_listed` | The trainer's window opened with an empty list. |
 | `spell_trainer_approach` | Where it stood, whether the interact prompt showed and whose it was. |
@@ -96,9 +110,11 @@ It only acts while Questing is on, because it runs as a step of the questing loo
 
 ## Limits
 
-- **Nightside and Dworgyn are not proven.** Every school building in Ravenwood has been walked into and out of live, and each professor's prompt read (see "Live runs"). At the waterfall into Nightside the wizard was stopped short of the door twice, at the same point, which is what the game's own barrier would do: Nightside opens later in Wizard City's main story. So the last two doors on the way to Dworgyn, and his window, have not been seen. Only Malorn Ashthorn has sold a spell; the professors' windows are read by the same code but no wizard of their schools has been run.
-- While Nightside is closed to the wizard, a Death wizard of level 20 or more is turned back at the waterfall; the visit ends with "could not get from the Commons into Nightside" and is tried three times per level.
-- Spells that come from quests are not covered, and the lists stop at level 33.
+- **Only Malorn Ashthorn has sold a spell live.** Every school building in Ravenwood has been walked into and out of and each professor's prompt read (see "Live runs"). Reading trainers and doors from the game's files, learning doors from zone changes, and the mark, home and recall trip are covered by the tests and checked against the installed game's files, not yet by a live run.
+- **Doors the files do not name are only known once walked.** In Wizard City that is the waterfall into Nightside (so Dworgyn waits until the wizard has been to Nightside, which the main story does) and the dorm's door. In Krokotopia the door into the Balance school (Alhazred) is learned the same way. Until then the planner says "no way there is known yet".
+- **Some worlds have no trainer of a school.** Marleybone, MooShu and Dragonspyre place few or no professors of the wizard's own school; their spells are taught in Wizard City and Krokotopia, and a wizard in those worlds goes home to Wizard City for them (mark, home, recall). He never leaves Wizard City for a trainer in another world.
+- **Paid areas are never entered.** Niles in the Krokotopia Sphinx area, for example, stands where a pass or membership is needed, so a free wizard never visits him.
+- Spells that need a school quest are tried only when the wizard is at that trainer anyway, and the game decides.
 - English client only: "Free", "Yes" and the confirmation text are matched as shown.
 
 ## What has been confirmed live

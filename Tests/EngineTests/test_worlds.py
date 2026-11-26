@@ -9,7 +9,6 @@ import unittest
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
 sys.path.insert(0, os.path.join(ROOT, "Engine"))
-sys.path.insert(0, os.path.join(ROOT, "Tools", "GameData"))
 import worlds  # noqa: E402
 
 # Lines as wizsprinter ships them (traversalData/displayZones.txt), the broken ones included.
@@ -261,18 +260,20 @@ class WallWords(unittest.TestCase):
 
 
 def _game_data():
-    try:
-        import trainers
-    except ImportError:
-        return None
-    return trainers if os.path.isdir(trainers.GAME_DATA) else None
+    import gear_data
+    return gear_data.find_game_data()
+
+
+def _lang(root, name):
+    lines = root.read(f"Locale/en-US/{name}.lang").decode("utf-16").replace("\r\n", "\n").split("\n")
+    return {lines[i].strip(): lines[i + 2] for i in range(1, len(lines) - 2, 3)}
 
 
 @unittest.skipUnless(_game_data(), "the game is not installed on this machine")
 class TheInstalledGame(unittest.TestCase):
     def test_the_wall_windows_are_the_games_own(self):
-        trainers = _game_data()
-        shared = trainers.Wad(os.path.join(trainers.GAME_DATA, "_Shared-WorldData.wad"))
+        import gear_data
+        shared = gear_data.Wad(os.path.join(_game_data(), "_Shared-WorldData.wad"))
         try:
             layout = {name: shared.read(f"GUI/{name}.gui").decode("utf-8", "replace")
                       for name in ("AccessPass2Slots", "AccessPass3Slots", "PayToPlay", "AccessPassOffer")}
@@ -284,10 +285,10 @@ class TheInstalledGame(unittest.TestCase):
             self.assertIn("<m_sName>btnAccessPass</m_sName>", text, name)
 
     def test_the_wall_text_is_the_games_own(self):
-        trainers = _game_data()
-        root = trainers.Wad(os.path.join(trainers.GAME_DATA, "Root.wad"))
+        import gear_data
+        root = gear_data.Wad(os.path.join(_game_data(), "Root.wad"))
         try:
-            gui = trainers.lang(root, "GUI")
+            gui = _lang(root, "GUI")
             free = root.read("AccessPass.xml").decode("utf-8-sig", "replace")
         finally:
             root.close()

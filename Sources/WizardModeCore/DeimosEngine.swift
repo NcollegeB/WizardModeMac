@@ -21,7 +21,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     /// Not in Deimos, off by default: side quests of the world he is in (the quest book's own
     /// world label), switching off a main quest that leads to another world.
     public var stayInWorld: Bool
-    /// Not in Deimos: learn the school's free spells from its trainer in Ravenwood when the level allows.
+    /// Not in Deimos: learn the school's free spells from its trainers, wherever the game places them, when the level allows.
     public var spellTraining: Bool
     /// While on, spell training goes to the trainer and reports what it would learn, but buys nothing.
     public var spellTrainingDryRun: Bool

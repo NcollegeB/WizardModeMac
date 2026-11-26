@@ -2830,6 +2830,8 @@ async def auto_equip_loop(client):
 
 
 LOOPS += (auto_equip_loop,)
+# Notes each door he walks through, so spell training can find its way to trainers later.
+LOOPS += (spell_training.door_watch_loop,)
 
 
 def start_loops(client):
