@@ -16,6 +16,10 @@ except ImportError:  # pragma: no cover
 
 BOOK = ["WorldView", "DeckConfiguration", "wndQuestList"]
 SORT_MAIN_AND_SIDE = BOOK + ["QuestLogMainlineAndSideButton"]
+# The "All" tab: side quests the game files under activities or ready-to-turn-in are only
+# here, and so is the game's own Quest Finder entry ("Find an available quest nearby").
+ALL_TAB = BOOK + ["QuestLogAllButton"]
+TITLE = BOOK + ["wndTitleScroll"]
 NEXT_PAGE = BOOK + ["btnNextPage"]
 TRACKED = ["WorldView", "windowHUD", "QuestHelperHud", "ElementWindow", "", "txtGoalName"]
 
@@ -26,11 +30,21 @@ def clean(text):
     return text.split("<")[0].strip()
 
 
+def world_label(title):
+    """"wizard city" from the book's title "Wizard City Quests": the world the book shows,
+    which is the world he is in. Read from the game, so no world is named in code."""
+    title = clean(title).strip()
+    for suffix in (" quests", " quest"):
+        if title.lower().endswith(suffix):
+            title = title[: -len(suffix)]
+    return title.strip().lower()
+
+
 def pick_side_quest(entries, world="wizard city", skip=(), skip_tracked=False):
     """The first entry that is a side quest in `world` and not in `skip` (names), or None.
     With skip_tracked, the quest tracked now is passed over too (it led to a paywall)."""
     for e in entries:
-        if e["main"] or e["name"] in skip or (skip_tracked and e.get("active")):
+        if e["main"] or e.get("finder") or e["name"] in skip or (skip_tracked and e.get("active")):
             continue
         if world in (e["world"] + " " + e["zone"]).lower():
             return e
@@ -54,7 +68,24 @@ async def _entry(client, i):
     return {"name": await text_at(client, base + ["txtName"]), "world": await text_at(client, base + ["txtWorld"]),
             "zone": await text_at(client, base + ["txtZone"]), "goal": await text_at(client, base + ["txtGoal"]),
             "main": await is_visible_by_path(client, base + ["LeftMainline"]),
-            "active": await is_visible_by_path(client, base + ["imgActiveQuest"]), "activate": base + ["txtGoal"]}
+            "active": await is_visible_by_path(client, base + ["imgActiveQuest"]), "activate": base + ["txtGoal"],
+            "finder": await is_visible_by_path(client, base + ["txtQuestFinder"]), "base": base}
+
+
+async def _title_text(client):
+    window = await get_window_from_path(client.root_window, TITLE)
+    if not window:
+        return ""
+    texts = []
+    pending = [window]
+    while pending:
+        w = pending.pop()
+        with contextlib.suppress(Exception):
+            text = await w.maybe_text()
+            if text:
+                texts.append(text)
+            pending.extend(await w.children())
+    return next((t for t in texts if "quest" in t.lower()), texts[0] if texts else "")
 
 
 async def _toggle_book(client, want_open):
@@ -94,7 +125,7 @@ async def _first_page(client):
         await asyncio.sleep(0.6)
 
 
-async def track_side_quest(client, world="wizard city", skip=(), skip_tracked=False, seen_out=None, refused_out=None):
+async def track_side_quest(client, world=None, skip=(), skip_tracked=False, seen_out=None, refused_out=None):
     """Track a side quest in `world` from the book. Returns its entry, or None if the book
     has none it can track (or would not open). The book is closed again either way.
     `seen_out`, a list, receives every entry read (the caller learns which quest was tracked
@@ -104,10 +135,14 @@ async def track_side_quest(client, world="wizard city", skip=(), skip_tracked=Fa
         return None
     chosen = None
     skip = set(skip)
+    if world is None:
+        world = world_label(await _title_text(client)) or "wizard city"
     try:
-        if await is_visible_by_path(client, SORT_MAIN_AND_SIDE):
-            await click_window_by_path(client, SORT_MAIN_AND_SIDE)
+        tab = ALL_TAB if await is_visible_by_path(client, ALL_TAB) else SORT_MAIN_AND_SIDE
+        if await is_visible_by_path(client, tab):
+            await click_window_by_path(client, tab)
             await asyncio.sleep(0.8)
+        finder = None
         for _attempt in range(4):
             await _first_page(client)
             seen, chosen = [], None
@@ -116,6 +151,7 @@ async def track_side_quest(client, world="wizard city", skip=(), skip_tracked=Fa
                 if seen_out is not None and _attempt == 0:
                     seen_out.extend(page)
                 fresh = [e for e in page if (e["name"], e["goal"]) not in seen]
+                finder = finder or next((e for e in fresh if e.get("finder")), None)
                 seen += [(e["name"], e["goal"]) for e in page]
                 chosen = pick_side_quest(fresh, world, skip, skip_tracked)
                 if chosen or not fresh or not await is_visible_by_path(client, NEXT_PAGE):
@@ -123,7 +159,7 @@ async def track_side_quest(client, world="wizard city", skip=(), skip_tracked=Fa
                 await click_window_by_path(client, NEXT_PAGE)
                 await asyncio.sleep(0.8)
             if not chosen:
-                return None
+                break
             refused = False
             for _ in range(5):
                 if await is_visible_by_path(client, chosen["activate"]):
@@ -139,6 +175,26 @@ async def track_side_quest(client, world="wizard city", skip=(), skip_tracked=Fa
             if refused_out is not None:
                 refused_out.append(chosen["name"])
             chosen = None
+        if finder is not None:
+            # No side quest of the book can be done: let the game's Quest Finder pick a
+            # quest giver nearby (live, 2026-11-26 in Ravenwood: "Talk To Prospector Zeke in
+            # The Commons"). The entry is found by its own text field, not by name.
+            await _first_page(client)
+            for _page in range(6):
+                for i in range(4):
+                    e = await _entry(client, i)
+                    if e and e.get("finder"):
+                        for target in (e["base"] + ["txtQuestFinder"], e["base"] + ["txtName"], e["base"]):
+                            await click_window_by_path(client, target)
+                            await asyncio.sleep(0.4)
+                        if await _refused_helper(client):
+                            return None
+                        await asyncio.sleep(1.5)
+                        return e
+                if not await is_visible_by_path(client, NEXT_PAGE):
+                    break
+                await click_window_by_path(client, NEXT_PAGE)
+                await asyncio.sleep(0.8)
         return None
     finally:
         with contextlib.suppress(Exception):

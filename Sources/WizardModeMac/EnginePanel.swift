@@ -263,6 +263,11 @@ struct EnginePanel: View {
                             Text("Accept side quests").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
                         }
                         .disabled(!session.flags.dialogue).padding(.leading, 38)
+                        Toggle(isOn: $session.flags.stayInWorld) {
+                            Text("Side quests in this world only").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
+                        }
+                        .disabled(!session.flags.dialogue || !session.flags.sideQuests).padding(.leading, 38)
+                        .help("Does the quests the quest book lists under the world he is in, and switches off a main quest that leads to another world. When none is left, the game's Quest Finder points him to a new one.")
                     }
                     Card(title: "Health", systemImage: nil) {
                         Toggle(isOn: $session.flags.potions) {

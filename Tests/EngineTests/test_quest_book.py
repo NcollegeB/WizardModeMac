@@ -33,6 +33,14 @@ class PickSideQuest(unittest.TestCase):
                 ("Sign", ["ObjectStateBehavior", "RenderBehavior"])]
         self.assertEqual([r[0] for r in quest_book.quest_npc_candidates(rows)], ["Malorn"])
 
+    def test_world_label_from_the_book_title(self):
+        self.assertEqual(quest_book.world_label("<center>Wizard City Quests</center>"), "wizard city")
+        self.assertEqual(quest_book.world_label("Krokotopia Quests"), "krokotopia")
+
+    def test_the_quest_finder_entry_is_not_a_side_quest(self):
+        book = [dict(e("Quest Finder", "", ""), finder=True), e("Hey, Penny", "The Commons", "Wizard City")]
+        self.assertEqual(quest_book.pick_side_quest(book)["name"], "Hey, Penny")
+
     def test_clean(self):
         self.assertEqual(quest_book.clean("<center>Hey, Penny</center>"), "Hey, Penny")
 

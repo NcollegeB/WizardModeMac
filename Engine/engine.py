@@ -110,6 +110,8 @@ parser.add_argument("--no-health-guard", action="store_true")
 parser.add_argument("--no-smart-combat", action="store_true")
 parser.add_argument("--combat-mode", default="auto", choices=["auto", "fast", "safe", "boss"])
 parser.add_argument("--team-up-after-loss", action="store_true")
+parser.add_argument("--stay-in-world", action="store_true",
+                    help="side quests of the world he is in; never the main quest out of it (quest_book.py)")
 parser.add_argument("--team-up-lost-to", metavar="OBJECTIVE",
                     help="count a loss on this objective that happened before the engine attached")
 parser.add_argument("--travel-mode", choices=travel.MODES, default=travel.DEFAULT,
@@ -141,7 +143,9 @@ flags = {"questing": args.questing, "combat": args.combat, "dialogue": args.dial
          "potions": not args.no_potions, "healthGuard": not args.no_health_guard,
          "restartFrozenGame": args.restart_frozen_game,
          "smartCombat": not args.no_smart_combat,
-         "teamUpAfterLoss": args.team_up_after_loss}
+         "teamUpAfterLoss": args.team_up_after_loss,
+         # Not in Deimos (user, 2026-11-26: "a side quest toggle"): quests of this world only.
+         "stayInWorld": args.stay_in_world}
 # Spell training at the school's trainer (spell_training.py). Off unless asked for, and a dry
 # run that buys nothing unless --spell-training-live is given or the control file says so.
 flags.update(spellTraining=args.spell_training, spellTrainingDryRun=not args.spell_training_live)
@@ -2367,7 +2371,7 @@ async def stop_at_membership_wall(client, source, text="", button=None, **detail
         walled_zone = worlds.zone_for_place(display_zones(), worlds.world_of(zone), place)
         if walled_zone:
             _save_json(WALLED_ZONES, sorted(set(_load_json(WALLED_ZONES, []) + [walled_zone])))
-    if flags["questing"] and flags.get("sideQuests") and await _side_quest_instead(client, after_wall=True):
+    if flags["questing"] and flags.get("stayInWorld") and await _side_quest_instead(client, after_wall=True):
         # Side quests in Wizard City (user, 2026-11-26): a side quest that leads behind the
         # paywall (Colossal Trouble -> Colossus Boulevard) is dropped for another one.
         emit("membership_wall_skipped", source=source, zone=zone, objective=objective[:120], place=place,
@@ -2409,6 +2413,15 @@ async def popup_loop(client):
                     await refuse_other_world()
                 await asyncio.sleep(2)
                 continue
+        if flags["questing"] and flags.get("stayInWorld") and time.time() - state.get("world_checked", 0) >= 5:
+            state["world_checked"] = time.time()
+            with contextlib.suppress(Exception):
+                if await objective_outside_world(client):
+                    # The game tracks the main quest again after each side quest; with the
+                    # main quest in another world he walked back to the Spiral door every
+                    # time (user, 2026-11-26: "switch off the main quest"). Switch at once.
+                    emit("objective_outside_world", objective=(await read_objective(client) or "")[:80])
+                    await _side_quest_instead(client)
         if time.time() - state.get("wall_checked", 0) >= 2:
             state["wall_checked"] = time.time()
             with contextlib.suppress(Exception):
@@ -2848,6 +2861,23 @@ def walled_quests() -> list:
     return []
 
 
+async def objective_outside_world(client) -> bool:
+    """True when the tracked objective names a place that is not a zone of the world he is in."""
+    objective = await read_objective(client) or ""
+    if " in " not in objective:
+        return False
+    place = objective.split(" in ")[-1].split("(")[0].split("<")[0].strip()
+    zone = await client.zone_name() or ""
+    if not place or not zone:
+        return False
+    world = worlds.world_of(zone)
+    if worlds.zone_for_place(display_zones(), world, place) is not None:
+        return False
+    # Known in some other world's zones: outside. Unknown everywhere (an interior): not judged.
+    return any(worlds.zone_for_place(display_zones(), w, place) is not None
+               for w in {worlds.world_of(z) for z in display_zones()} if w != world)
+
+
 async def _side_quest_instead(client=None, after_wall=False):
     """Track another Wizard City side quest; True when one is tracked (or was, moments ago).
 
@@ -3053,7 +3083,7 @@ async def refuse_other_world(*_args, **_kwargs):
     With side quests on, a Wizard City side quest from the quest book is tracked instead and
     questing goes on (user, 2026-11-26: "side quests in wcity for now"). It stops only when
     the book has none left."""
-    if flags["questing"] and flags.get("sideQuests") and await _side_quest_instead():
+    if flags["questing"] and flags.get("stayInWorld") and await _side_quest_instead():
         return
     flags["questing"] = False
     for client in state.get("clients", []):
