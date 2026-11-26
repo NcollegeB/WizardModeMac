@@ -71,10 +71,11 @@ class NoWastedBuffs(unittest.TestCase):
         hand = [trap(), trap(), trap(), sprite(), sprite(), ghoul()]
         p = plan(me(0), [foe("Minion", 135), foe("Other", 300)], hand)
         self.assertEqual(p.action, "trap")
-        # with a pip, two Dark Sprites kill the minion in two rounds, so hit now
-        # (live feedback 2026-11-25: waiting cost a round and health)
+        # with a pip, Ghoul one-shots the minion next round, as soon as two Sprites would: the
+        # one-shot wins the tie (user, 2026-11-26: "I would rather it goes for one shots"),
+        # and the free trap goes on the other enemy meanwhile
         p = plan(me(1), [foe("Minion", 135), foe("Other", 300)], hand)
-        self.assertEqual(said(p), ("attack", "Dark Sprite", "Minion"))
+        self.assertEqual(said(p), ("trap", "Death Trap", "Other"))
         p = plan(me(0), [foe("Minion", 135, mods=[DEATH_TRAP]), foe("Other", 300)], hand)
         self.assertEqual(said(p), ("trap", "Death Trap", "Other"))
 
@@ -298,6 +299,17 @@ class SavesForAOneShot(unittest.TestCase):
         m = me(1, hp=600, max_hp=800)
         p = plan(m, [foe("Golem", 2000, 2000)], [trap(), sprite(), __import__("dataclasses").replace(banshee(), ready=False)])
         self.assertIn("5 rounds", p.reason)
+
+
+class OneShots(unittest.TestCase):
+    def test_trap_then_ghoul_over_two_sprites(self):
+        """Live, 2026-11-26: 1 pip vs a Lumbering Troll; two Dark Sprites killed it in two rounds,
+        but a Death Trap then Ghoul one-shots it in the same two. The user wants the one-shot."""
+        from dataclasses import replace
+        m = me(1, hp=700, max_hp=800)
+        m.incoming = 80
+        p = plan(m, [foe("Lumbering Troll", 200, 200)], [trap(), replace(ghoul(), ready=False), sprite(), sprite()])
+        self.assertEqual(said(p), ("trap", "Death Trap", "Lumbering Troll"), p.options)
 
 
 class Limits(unittest.TestCase):
