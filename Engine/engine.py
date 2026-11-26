@@ -4259,8 +4259,39 @@ async def hunt_side_quests(client) -> bool:
     return False
 
 
+async def _through_a_tutorial(client) -> int:
+    """Press NEXT on the game's tutorial window until it is gone; how many presses. While a
+    tutorial plays the HUD (and its dorm button) is hidden: on 2026-11-26 the hunt walked into the
+    Duel Arena and the "Advanced Combat" lesson held him there for an hour. SKIP TUTORIAL is never
+    pressed: it asks whether to quit the game."""
+    presses = 0
+    for _ in range(40):
+        found = None
+        with contextlib.suppress(Exception):
+            for window in await client.root_window.get_windows_with_name("TutorialWindow"):
+                if await window.is_visible():
+                    for button in await window.get_windows_with_name("NextButton"):
+                        if await button.is_visible():
+                            found = button
+                            break
+                if found:
+                    break
+        if found is None:
+            break
+        await client.mouse_handler.click_window(found)
+        presses += 1
+        await asyncio.sleep(1.5)
+        while await client.in_battle():   # a lesson duel: the combat loop plays it
+            await asyncio.sleep(2)
+    if presses:
+        emit("tutorial_stepped_through", presses=presses, zone=await client.zone_name())
+    return presses
+
+
 async def _back_onto_the_map(client):
     """The dorm, then out of its door: a zone the navigator's map lists."""
+    with contextlib.suppress(Exception):
+        await _through_a_tutorial(client)
     with contextlib.suppress(Exception):
         await close_info_box(client)
     await go_to_dorm(client, await client.stats.current_hitpoints(), why="hunt_via_dorm")
