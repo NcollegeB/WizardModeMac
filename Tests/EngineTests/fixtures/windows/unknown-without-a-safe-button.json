@@ -1,0 +1,26 @@
+{
+ "name": "unknown-without-a-safe-button",
+ "seen": "made up: what the engine records after a minute",
+ "source": "none",
+ "context": {
+  "idle": 90
+ },
+ "tree": {
+  "name": "SomeNewWindow",
+  "children": [
+   {
+    "name": "txt",
+    "text": "Something new"
+   },
+   {
+    "name": "btnPlay",
+    "text": "Play"
+   }
+  ]
+ },
+ "expect": {
+  "kind": "unknown",
+  "action": "leave",
+  "rule": "no_safe_button"
+ }
+}

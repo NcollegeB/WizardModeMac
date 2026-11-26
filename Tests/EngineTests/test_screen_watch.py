@@ -173,15 +173,51 @@ class Popups(unittest.TestCase):
             t += 60
         self.assertEqual(len(client.mouse_handler.clicked), sw.POPUP_ATTEMPTS + 2)
 
-    def test_quest_boxes_are_never_pressed(self):
+    def test_a_quest_box_with_only_ok_gets_its_ok(self):
+        # The user, 2026-11-26: a box whose only button is OK gets OK, even about a quest.
         ok = FakeWindow("okButton", "OK")
         box = FakeWindow("MessageBoxModalWindow", children=[FakeWindow("txt", "New Quest: Colossal Trouble"), ok])
         client = FakeClient(FakeWindow("root", children=[box]))
         report = {"popup": {"id": "q", "kind": "modal", "text": "New Quest: Colossal Trouble"}}
         watch = sw.Watch()
+        for t in (0, 20):
+            run(sw.handle_popup(client, report, watch, lambda k, **d: None, lambda t: None, now=t))
+        self.assertEqual(client.mouse_handler.clicked, [ok])
+
+    def test_a_quest_offer_gets_accept(self):
+        # The user, 2026-11-26: "it should just hit accept", "accept every quest it can".
+        accept, decline = FakeWindow("btnAccept", "Accept"), FakeWindow("btnDecline", "Decline")
+        box = FakeWindow("MessageBoxModalWindow", children=[
+            FakeWindow("txt", "Would you like to take the quest Colossal Trouble?"), accept, decline])
+        client, events = FakeClient(FakeWindow("root", children=[box])), []
+        report = {"popup": {"id": "o", "kind": "modal", "text": "Would you like to take the quest Colossal Trouble?"}}
+        watch = sw.Watch()
+        for t in (0, 20):
+            run(sw.handle_popup(client, report, watch, lambda k, **d: events.append(d.get("rule")), lambda t: None, now=t))
+        self.assertEqual(client.mouse_handler.clicked, [accept])
+        self.assertIn("quest_offer", events)
+
+    def test_other_quest_boxes_are_left_alone(self):
+        abandon, keep = FakeWindow("leftButton", "Abandon"), FakeWindow("rightButton", "Keep")
+        box = FakeWindow("MessageBoxModalWindow", children=[FakeWindow("txt", "Abandon the quest Colossal Trouble?"),
+                                                            abandon, keep])
+        client = FakeClient(FakeWindow("root", children=[box]))
+        report = {"popup": {"id": "a", "kind": "modal", "text": "Abandon the quest Colossal Trouble?"}}
+        watch = sw.Watch()
         for t in (0, 20, 40):
             run(sw.handle_popup(client, report, watch, lambda k, **d: None, lambda t: None, now=t))
         self.assertEqual(client.mouse_handler.clicked, [])
+
+    def test_a_quest_box_that_wants_crowns_is_never_accepted(self):
+        accept, cancel = FakeWindow("btnAccept", "Accept"), FakeWindow("btnCancel", "Cancel")
+        text = "Unlock this quest for 250 Crowns?"
+        box = FakeWindow("MessageBoxModalWindow", children=[FakeWindow("txt", text), accept, cancel])
+        client = FakeClient(FakeWindow("root", children=[box]))
+        report = {"popup": {"id": "c", "kind": "modal", "text": text}}
+        watch = sw.Watch()
+        for t in (0, 20):
+            run(sw.handle_popup(client, report, watch, lambda k, **d: None, lambda t: None, now=t))
+        self.assertNotIn(accept, client.mouse_handler.clicked)
 
     def test_team_up_windows_are_left_alone(self):
         cancel = FakeWindow("cancelButton", "Cancel")

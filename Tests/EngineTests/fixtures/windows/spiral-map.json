@@ -1,0 +1,35 @@
+{
+ "name": "spiral-map",
+ "seen": "2026-11-25: left open with Krokotopia picked",
+ "source": "Deimos paths spiral_door_teleport_path / spiral_door_exit_path",
+ "context": {
+  "seconds_up": 20
+ },
+ "tree": {
+  "name": "",
+  "children": [
+   {
+    "name": "messageBoxBG",
+    "children": [
+     {
+      "name": "ControlSprite",
+      "children": [
+       {
+        "name": "teleportButton"
+       },
+       {
+        "name": "cancelButton"
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "kind": "box",
+  "action": "press",
+  "rule": "box_lingered",
+  "button": "cancelButton"
+ }
+}

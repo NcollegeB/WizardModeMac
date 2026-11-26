@@ -25,6 +25,8 @@ import json
 import re
 import time
 
+import window_policy as policy
+
 REPORT_MAX_AGE = 15.0           # an older report is from an app that stopped watching
 FREEZE_NOTICE_SECONDS = 60      # screen unchanged this long while the engine also saw no progress
 FREEZE_RESTART_SECONDS = 180    # with "restart a frozen game" on, close the client after this long
@@ -45,14 +47,9 @@ NOTIFY_KINDS = {
     "disconnected": "The game showed a disconnect message. The engine is closing it.",
     "reported": "The game says another player reported your account. The engine closed the warning and carried on.",
 }
-# Pressed in this order of preference. Never Accept, Yes, Join, Buy or similar.
-CLOSE_LABELS = ("close", "not now", "no thanks", "no", "decline", "ignore", "cancel", "skip", "later",
-                "dismiss", "exit", "done", "x", "ok")
-NEVER_PRESS = ("accept", "yes", "join", "buy", "purchase", "add friend", "endorse", "teleport", "trade", "confirm",
-               # the membership wall's offers (worlds.py): Pay by Zone, Upgrade, Become a Member
-               "pay", "upgrade", "subscribe", "unlock", "become a member", "rent")
 MAX_PANEL_BUTTONS = 8          # a pop-up has a few buttons; the HUD has dozens
-NAME_HINTS = ("close", "cancel", "decline", "exit", "dismiss", "no")
+# Which button closes a pop-up, and which may never be pressed, is window_policy.py's: this
+# module keeps no words of its own.
 
 
 def read_report(path, now=None):
@@ -103,32 +100,12 @@ def text_matches(seen, window_text):
 
 def pick_close_button(buttons, preferred=None):
     """buttons: [(handle, name, text)]. Returns the one that closes without agreeing to anything."""
-    def label(b):
-        return plain(b[2]).lower().strip()
-
-    safe = [b for b in buttons if not any(bad == label(b) or label(b).startswith(bad + " ") for bad in NEVER_PRESS)]
-    if preferred:
-        wanted = preferred.lower().strip()
-        for b in safe:
-            if label(b) == wanted and wanted in CLOSE_LABELS:
-                return b
-    for wanted in CLOSE_LABELS:
-        if wanted == "ok" and len(safe) != len(buttons):
-            continue  # an OK next to an Accept or Yes confirms something
-        if wanted == "ok" and len(buttons) > 1:
-            continue  # only a lone OK is a plain acknowledgement
-        for b in safe:
-            if label(b) == wanted:
-                return b
-    for b in safe:
-        if not label(b) and any(hint in b[1].lower() for hint in NAME_HINTS):
-            return b
-    return None
+    index = policy.pick_button([(b[1], plain(b[2])) for b in buttons], preferred)
+    return None if index is None else buttons[index]
 
 
 def is_button(name):
-    lowered = name.lower()
-    return "button" in lowered or lowered.endswith("btn") or lowered in ("leftbutton", "rightbutton", "centerbutton")
+    return policy.is_button(name)
 
 
 async def _read(window):
@@ -260,50 +237,55 @@ class Watch:
         return False
 
 
-async def handle_popup(client, report, watch, emit, notify, now=None):
-    """Close the pop-up the screen shows, if it is one the engine may close."""
+async def handle_popup(client, report, watch, emit, notify, now=None, idle=None, owners=None):
+    """Answer the pop-up the screen shows as window_policy.decide says.
+
+    idle: seconds since the wizard last made progress (None: unknown). owners: the engine's
+    window_policy.Owners, so a box a feature opened on purpose is left to it."""
     popup = (report or {}).get("popup")
     now = time.time() if now is None else now
     if not popup:
         watch.forget()  # it went away: the same box coming back later is a new sighting
         return None
-    if re.search(r"\bteam ?up\b", (popup.get("text") or "").lower()):
-        return None  # Team Up windows belong to the Team Up code (its queue has a Cancel button)
-    if re.search(r"\bquests?\b", (popup.get("text") or "").lower()):
-        # Quest boxes belong to the questing loop (user rule, 2026-11-24). Whole words:
-        # "friend request" contains "quest".
-        return None
-    if popup and popup.get("kind") not in CLOSABLE_KINDS and popup.get("id") != watch.popup_id:
+    text = plain(popup.get("text"))
+    if policy.classify(policy.Window(texts=(text,))) in (policy.TEAM_UP, policy.DIALOGUE):
+        return None  # Team Up windows and the dialogue have code of their own (the queue has a Cancel button)
+    if popup.get("kind") not in CLOSABLE_KINDS and popup.get("id") != watch.popup_id:
         watch.popup_id = popup.get("id")
-        emit("screen_popup_seen", kind=popup.get("kind"), text=(popup.get("text") or "")[:200])
+        emit("screen_popup_seen", kind=popup.get("kind"), text=text[:200])
         return None
-    if popup and popup.get("kind") in NOTIFY_KINDS and popup.get("id") not in watch.popup_notified:
+    if popup.get("kind") in NOTIFY_KINDS and popup.get("id") not in watch.popup_notified:
         watch.popup_notified.add(popup.get("id"))
-        emit("screen_popup_seen", kind=popup.get("kind"), text=(popup.get("text") or "")[:200])
+        emit("screen_popup_seen", kind=popup.get("kind"), text=text[:200])
         notify(NOTIFY_KINDS[popup["kind"]])
     if not watch.popup_due(popup, now):
         return None
     found = await find_popup(client.root_window, popup.get("text") or "")
     if not found:
         exhausted = watch.popup_pressed(now)
-        emit("screen_popup_unmatched", kind=popup["kind"], text=(popup.get("text") or "")[:200], gave_up=exhausted)
+        emit("screen_popup_unmatched", kind=popup["kind"], text=text[:200], gave_up=exhausted)
         if exhausted:
-            notify(f"A pop-up is on screen that the engine could not close: “{(popup.get('text') or '')[:80]}”")
+            notify(f"A pop-up is on screen that the engine could not close: “{text[:80]}”")
         return None
     panel, buttons = found
-    if popup["kind"] == "reconnect":
-        button = next((b for b in buttons if plain(b[2]).lower().strip() == "reconnect"), None)
-    else:
-        button = pick_close_button(buttons, popup.get("button"))
+    window = policy.Window(name=panel or "", key=panel or "", texts=(text,),
+                           buttons=tuple((b[1], plain(b[2])) for b in buttons))
+    decision = policy.decide(window, now=now, first_seen=watch.popup_first_seen.get(popup.get("id"), now),
+                             idle=policy.SWEEP_IDLE_SECONDS if idle is None else idle, owners=owners,
+                             popup=True, preferred=popup.get("button"))
+    if decision.action == policy.WAIT or decision.rule in policy.BY_DESIGN:
+        return None   # its owner or its own code answers it, or not yet
     exhausted = watch.popup_pressed(now)
-    if not button:
-        emit("screen_popup_no_safe_button", kind=popup["kind"], panel=panel, buttons=[(b[1], b[2]) for b in buttons])
+    if decision.action != policy.PRESS:
+        emit("screen_popup_no_safe_button", kind=popup["kind"], panel=panel, buttons=[(b[1], b[2]) for b in buttons],
+             rule=decision.rule)
         if exhausted:
-            notify(f"A pop-up is on screen with no safe button to close it: “{(popup.get('text') or '')[:80]}”")
+            notify(f"A pop-up is on screen with no safe button to close it: “{text[:80]}”")
         return None
+    button = buttons[decision.button]
     await client.mouse_handler.click_window(button[0])
     emit("screen_popup_closed", kind=popup["kind"], panel=panel, button=button[1], label=button[2],
-         text=(popup.get("text") or "")[:200], attempt=watch.popup_attempts)
+         text=text[:200], attempt=watch.popup_attempts, rule=decision.rule, window_kind=decision.kind)
     return button[2] or button[1]
 
 

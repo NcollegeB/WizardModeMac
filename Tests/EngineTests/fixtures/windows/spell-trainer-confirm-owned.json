@@ -1,0 +1,62 @@
+{
+ "name": "spell-trainer-confirm-owned",
+ "seen": "spell_training.py answers its own confirm while the side task holds the screen",
+ "source": "Shape: quest_book.NO_HELPER_BOX (MessageBoxModalWindow/messageBoxBG/messageBoxLayout), the path the engine reads live.",
+ "context": {
+  "owner": {
+   "name": "spell training"
+  },
+  "seconds_up": 20
+ },
+ "tree": {
+  "name": "MessageBoxModalWindow",
+  "children": [
+   {
+    "name": "messageBoxBG",
+    "children": [
+     {
+      "name": "messageBoxLayout",
+      "children": [
+       {
+        "name": "TextArea",
+        "children": [
+         {
+          "name": "CaptionText",
+          "text": "Learn this spell for 1 training point?"
+         }
+        ]
+       },
+       {
+        "name": "AdjustmentWindow",
+        "children": [
+         {
+          "name": "Layout",
+          "children": [
+           {
+            "name": "leftButton",
+            "text": "Yes"
+           },
+           {
+            "name": "centerButton",
+            "visible": false
+           },
+           {
+            "name": "rightButton",
+            "text": "No"
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "kind": "box",
+  "action": "leave",
+  "rule": "owned"
+ }
+}

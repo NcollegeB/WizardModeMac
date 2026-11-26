@@ -1,0 +1,41 @@
+{
+ "name": "energy-upsell",
+ "seen": "test_worlds: another offer is closed but is no wall",
+ "source": "GUI/PayToPlay.gui names",
+ "tree": {
+  "name": "PayToPlay",
+  "children": [
+   {
+    "name": "subscribeBG",
+    "children": [
+     {
+      "name": "wndEnergyFrame",
+      "children": [
+       {
+        "name": "lblEnergy",
+        "text": "Energy"
+       }
+      ]
+     },
+     {
+      "name": "exitButtons",
+      "children": [
+       {
+        "name": "btnNoThanks"
+       }
+      ]
+     },
+     {
+      "name": "btnSubscribe"
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "kind": "upsell",
+  "action": "press",
+  "rule": "upsell",
+  "button": "btnNoThanks"
+ }
+}

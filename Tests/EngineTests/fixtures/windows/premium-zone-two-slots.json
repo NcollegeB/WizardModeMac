@@ -1,0 +1,74 @@
+{
+ "name": "premium-zone-two-slots",
+ "seen": "2026-11-26",
+ "source": "GUI/AccessPass2Slots.gui as the game builds it (test_worlds.two_slot_offer)",
+ "tree": {
+  "name": "",
+  "children": [
+   {
+    "name": "subscribeBG",
+    "children": [
+     {
+      "name": "TitleText",
+      "text": "Premium Zone"
+     },
+     {
+      "name": "lblOr",
+      "text": "OR"
+     },
+     {
+      "name": "exitButtons",
+      "children": [
+       {
+        "name": "btnBuyCrowns",
+        "text": "Buy Crowns"
+       },
+       {
+        "name": "btnNoThanks"
+       }
+      ]
+     },
+     {
+      "name": "TextArea",
+      "children": [
+       {
+        "name": "zoneText",
+        "text": "To play in the Pyramid of the Sun you will need to either Pay by Zone OR upgrade to a Membership!"
+       }
+      ]
+     },
+     {
+      "name": "PurchaseSection",
+      "children": [
+       {
+        "name": "btnAccessPass"
+       },
+       {
+        "name": "accessPassExplanation",
+        "text": "750 Crowns unlocks these premium areas for all characters on this account, forever!"
+       }
+      ]
+     },
+     {
+      "name": "SubscribeSection",
+      "children": [
+       {
+        "name": "btnSubscribe"
+       },
+       {
+        "name": "subscribeDescription",
+        "text": "Become a member for unlimited access to all Wizard101 areas!"
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "kind": "wall",
+  "action": "press",
+  "rule": "wall",
+  "button": "btnNoThanks"
+ }
+}
