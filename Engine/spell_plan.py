@@ -21,6 +21,7 @@ import re
 from dataclasses import dataclass
 from typing import Optional
 
+import phrases
 from trainer_data import evaluate
 
 # stats.school_id() values, as in Deimos's combat_objects.school_id_to_names.
@@ -49,7 +50,7 @@ def parse_number(text) -> Optional[int]:
 def parse_cost(text) -> Optional[int]:
     """Training points a row costs: "Free" is 0. None when the text is anything unexpected."""
     shown = clean(text).casefold()
-    if shown == "free":
+    if shown == phrases.TRAINER_FREE:
         return 0
     return int(shown) if shown.isdigit() else None
 
@@ -197,7 +198,7 @@ def training_option(options) -> Optional[int]:
     as <string;GUI_Training>); the one entry with no readable label among labelled ones.
     """
     labels = [clean(text) for text in options]
-    named = [i for i, label in enumerate(labels) if re.search(r"\btrain|\bspells?\b", label, re.IGNORECASE)]
+    named = [i for i, label in enumerate(labels) if phrases.TRAINER_ENTRY.search(label)]
     if len(named) == 1:
         return named[0]
     if named:

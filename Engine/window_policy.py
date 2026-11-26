@@ -33,43 +33,27 @@ import time
 from dataclasses import dataclass, field
 
 import worlds   # the game's own words and window names for a paywall (it imports this module lazily)
+# The English this module reads in labels and box texts: phrases.py, the one table of it, with the
+# game's string ids. Other closers and the tests read these names here.
+from phrases import (ACCEPT_LABELS, CHALLENGE_TEXT, CLOSE_LABELS, ENDORSE_TEXT, ERROR_TEXT,  # noqa: F401
+                     MONEY_WORDS, NEVER_PRESS, OK_LABELS, QUEST_OFFER_MAY_PRESS, QUEST_TEXT, RECONNECT_LABEL,
+                     RECONNECT_TEXT, SOCIAL_TEXT, TEAM_UP_TEXT)
 
-# --- the one never-press list -------------------------------------------------------------
+# --- the one never-press list, and buttons that close ---------------------------------------
+# The labels are phrases.py's. NEVER_PRESS: a button whose label or name says one of these is
+# never pressed by any closer. QUEST_OFFER_MAY_PRESS: the only words a rule may lift, and only on
+# a quest offer. MONEY_WORDS: words in a window that keep its Accept from being pressed even on a
+# quest offer (a quest offer never asks for crowns; if a box does, it is not one). CLOSE_LABELS:
+# buttons that close without agreeing to anything, in order of preference. A lone OK only
+# acknowledges; next to anything else it may confirm it, so it is not pressed then.
 
-# A button whose label or name says one of these is never pressed by any closer.
-NEVER_PRESS = (
-    # money and membership
-    "buy", "sell", "purchase", "crown", "crowns", "pay", "spend", "rent", "subscribe", "upgrade", "unlock",
-    "member", "become a member", "gift",
-    # agreeing to something (a quest offer may lift "accept": see QUEST_OFFER_MAY_PRESS)
-    "accept", "confirm", "yes", "join", "trade", "add friend", "endorse", "send",
-    # moving him or leaving the game
-    "teleport", "go", "play", "quit", "logout", "log out",
-    # changing what he has
-    "delete", "trash", "discard", "equip", "learn", "train",
-)
 # Parts of a button's name that forbid it whatever its label says (a "btnBuyCrowns" labelled Close).
 NEVER_IN_NAMES = ("buy", "sell", "purchase", "crown", "accept", "confirm", "upgrade", "subscribe", "accesspass")
-# The only words a rule may lift, and only on the window kind it names.
-QUEST_OFFER_MAY_PRESS = ("accept",)
-# Words in a window that keep its Accept from being pressed even on a quest offer: anything that
-# costs or sells. (A quest offer never asks for crowns; if a box does, it is not one.)
-MONEY_WORDS = ("buy", "sell", "purchase", "crown", "crowns", "gold", "pay", "subscribe", "membership", "member",
-               "upgrade", "unlock", "rent", "trade")
-
-# --- buttons that close without agreeing to anything -------------------------------------
-
-# Labels, in order of preference.
-CLOSE_LABELS = ("close", "not now", "no thanks", "no", "decline", "reject", "ignore", "cancel", "skip", "later",
-                "dismiss", "exit", "done", "x")
 # Parts of a button's name, in order of preference ("Close_Button", "btnExit", "btnNoThanks").
 CLOSE_NAME_PARTS = ("close", "exit", "nothanks", "decline", "cancel", "dismiss", "done")
 # Whole words of a button's name that close it when it shows no label ("noButton").
 CLOSE_NAME_WORDS = ("no", "ignore", "skip", "later", "reject")
-# A lone OK only acknowledges. Next to anything else it may confirm it, so it is not pressed then.
-OK_LABELS = ("ok", "okay")
 OK_NAMES = ("ok", "btnok", "okbutton")
-ACCEPT_LABELS = ("accept", "accept quest")
 
 # --- window kinds -----------------------------------------------------------------------------
 
@@ -94,15 +78,10 @@ SCREEN_PARTS = ("hud", "chat", "radar", "compass", "minimap", "cursor", "tooltip
                 "battle")
 DIALOGUE_NAMES = ("wndDialogMain", "NPCServicesWin", "NPCRangeWin")
 SOCIAL_NAME_PARTS = ("endorse", "friendrequest", "friendinvite")
-# Words of a player's request. They win over quest words, so a player's invitation that names a
-# quest is never accepted as a quest offer. A challenge to a duel is checked after the quest
-# words instead: "Duel the Rattlebones" is a quest.
-SOCIAL_TEXT = re.compile(r"\b(friends?|trade|group|invit\w*|join|teleport to|endorse\w*)\b")
-CHALLENGE_TEXT = re.compile(r"\b(spar|duel)\b")
-TEAM_UP_TEXT = re.compile(r"\bteam ?up\b")
-QUEST_TEXT = re.compile(r"\bquests?\b")
-RECONNECT_TEXT = "unable to find your zone"
-ERROR_TEXT = ("disconnected", "you have been reported", "lost connection", "connection to the server")
+# The texts that tell a window's kind are phrases.py's. A player's request (SOCIAL_TEXT)
+# wins over quest words, so a player's invitation that names a quest is never accepted as a quest
+# offer. A challenge to a duel is checked after the quest words instead: "Duel the Rattlebones" is
+# a quest.
 REWARD_NAME_PARTS = ("levelup", "leveledup", "reward")
 SHOP_NAME_PARTS = ("shop", "vendor", "bank", "spellbook", "deckconfig", "backpack", "friendlist", "truefriend",
                    "trainer", "crafting", "housing")
@@ -218,7 +197,7 @@ def accept_button(buttons):
 def reconnect_button(buttons):
     """Index of the Reconnect button of the game's "Unable to find your zone" box, or None."""
     for i, (name, label) in enumerate(buttons):
-        if said(label) == "reconnect" and not never_press(name, label):
+        if said(label) == RECONNECT_LABEL and not never_press(name, label):
             return i
     return None
 
@@ -301,9 +280,9 @@ def classify(window) -> str:
     wall = _wall_kind(window)
     if wall:
         return wall
-    if RECONNECT_TEXT in words or "reconnect" in labels:
+    if RECONNECT_TEXT in words or RECONNECT_LABEL in labels:
         return ERROR
-    if "endorse" in name or " endorse" in words or any(part in name for part in SOCIAL_NAME_PARTS):
+    if "endorse" in name or ENDORSE_TEXT in words or any(part in name for part in SOCIAL_NAME_PARTS):
         return SOCIAL   # the endorse panel after a Team Up is a player's, not the Team Up code's
     if "teamup" in name or TEAM_UP_TEXT.search(words):
         return TEAM_UP
