@@ -1320,8 +1320,9 @@ async def _search_keeps_restarting(client, objective) -> bool:
                         zone=await client.zone_name() or "", objective=objective[:120], lines=mac_adapter.last_actions())
         notify(f"Your wizard could not work out \u201c{objective.split('<')[0].strip()[:80]}\u201d: {words}.")
         if side and not state.get("doctor_task"):
-            state["doctor_task"] = asyncio.create_task(contained(doctor_action(
-                client, {"cause": "search_loop", "action": "switch_side_quest", "words": words}, objective)), name="search given up")
+            state["doctor_task"] = lifecycle.spawn(contained(doctor_action(
+                client, {"cause": "search_loop", "action": "switch_side_quest", "words": words}, objective)), name="search given up",
+                session_level=True)
     return True
 
 
@@ -3043,7 +3044,8 @@ async def watch_for_stall(client, now):
         # The way out that fits the cause, once the loops have restarted. (Side questing's
         # "switch side quests if it cannot progress" is one of them: a side quest step that
         # stalls twice is dropped for another.)
-        state["doctor_task"] = asyncio.create_task(contained(doctor_action(client, diagnosis, objective)), name="stuck doctor")
+        state["doctor_task"] = lifecycle.spawn(contained(doctor_action(client, diagnosis, objective)), name="stuck doctor",
+                                               session_level=True)
 
 
 STALLS_BEFORE_NEW_SIDE_QUEST = 2
@@ -3628,7 +3630,8 @@ async def go_back_to_home_world(client) -> bool:
             if world_trip_paused(home):
                 return False   # trips there failed: side quests where he is for now
             state["world_trip"] = home
-            state["world_trip_task"] = asyncio.create_task(contained(world_trip(client, home)), name="world trip")
+            state["world_trip_task"] = lifecycle.spawn(contained(world_trip(client, home)), name="world trip",
+                                                       session_level=True)
             return True
         if state.get("home_return_told") != into:
             state["home_return_told"] = into
@@ -4438,7 +4441,8 @@ async def session(credentials) -> str:
         guard = lifecycle.spawn(contained(watchdog(client)), name="watchdog")
         place = args.team_up_test or take_team_up_test_request()
         if place and not state.get("team_up_test"):
-            state["team_up_test"] = lifecycle.spawn(contained(team_up_test(client, place)), name="team_up_test")
+            state["team_up_test"] = lifecycle.spawn(contained(team_up_test(client, place)), name="team_up_test",
+                                                    session_level=True)
         failures = []
         gone_since = None
         while not guard.done():
@@ -4496,11 +4500,11 @@ async def session(credentials) -> str:
         # questing_status only stops the next quest step. The step under way keeps
         # teleporting and could walk him into a duel after the check below, and the detach
         # would then leave him mid-duel. So questing itself is stopped first, and with it
-        # everything else that travels (a zone trip questing started, the side-quest hunt,
-        # a Team Up test): retired, none of them can move him while the duel or dialogue
-        # settles, even if it swallows the cancellation.
+        # everything else that travels (a zone trip questing started, TRAVELLING_TASKS):
+        # retired, none of them can move him while the duel or dialogue settles, even if it
+        # swallows the cancellation.
         questing = [task for task in tasks if task.get_name() == "questing_loop"]
-        for task in questing + [state.get("hunt_task"), state.get("side_quest_after_stall"), state.get("team_up_test")]:
+        for task in questing + [state.get(name) for name in TRAVELLING_TASKS]:
             if task:
                 lifecycle.retire(task)
         await cancel_all(questing)
@@ -4542,8 +4546,8 @@ async def session(credentials) -> str:
         try:
             for task in retired_earlier:
                 task.cancel()   # asked once more, not waited for: they cannot act
-            await cancel_all(tasks + [task for task in (guard, team_up.get("task"), state.get("team_up_test"),
-                                                        state.get("hunt_task"), state.get("side_quest_after_stall")) if task])
+            await cancel_all(tasks + [task for task in [guard, team_up.get("task")] + [state.get(name) for name in TRAVELLING_TASKS]
+                                      if task])
         except BaseException as exc:  # noqa: BLE001
             emit("shutdown_interrupted", error=repr(exc)[:200])
         try:
@@ -4565,6 +4569,9 @@ async def session(credentials) -> str:
             emit("closed", game_running=client_alive(client), detached=detached)
 
 
+# Tasks beside the loops that move the wizard about. They outlive a restart of the loops
+# (lifecycle.spawn(session_level=True)), are retired as a Stop begins and cancelled at the detach.
+TRAVELLING_TASKS = ("hunt_task", "side_quest_after_stall", "team_up_test", "doctor_task", "world_trip_task")
 MAX_RELAUNCHES_PER_HOUR = 3
 MAX_LOOP_FAILURES = 5  # in ten minutes
 LOADING_LIMIT_SECONDS = 90

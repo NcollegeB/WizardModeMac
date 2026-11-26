@@ -521,6 +521,15 @@ class Wiring(unittest.TestCase):
                      "_wizwalker_utils.send_hotkey = _send_hotkey_gated"):
             self.assertIn(line, source)
 
+    def test_tasks_that_travel_outlive_a_loop_restart_but_not_a_stop(self):
+        source = self.source("engine.py")
+        names = ast.literal_eval(re.search(r"^TRAVELLING_TASKS = (\(.*?\))$", source, re.M).group(1))
+        for name in names:
+            for created in re.findall(r'state\["%s"\] = (\w+\.\w+)\(' % name, source):
+                self.assertEqual(created, "lifecycle.spawn", name)
+            for call in re.findall(r'state\["%s"\] = lifecycle\.spawn\((.*?)\)\n' % name, source, re.S):
+                self.assertIn("session_level=True", call, name)
+
     def test_the_old_halted_flag_is_gone(self):
         for name in os.listdir(ENGINE):
             if name.endswith(".py"):
