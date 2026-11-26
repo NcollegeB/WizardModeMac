@@ -76,6 +76,7 @@ import team_up_rules  # noqa: E402
 import world_state  # noqa: E402
 import travel  # noqa: E402
 import worlds  # noqa: E402
+import holds  # noqa: E402
 
 from loguru import logger  # noqa: E402
 from wizwalker import XYZ, Keycode, utils  # noqa: E402
@@ -166,6 +167,54 @@ flags.update(spellTraining=args.spell_training, spellTrainingDryRun=not args.spe
 flags.update(autoEquip=args.auto_equip, autoEquipDryRun=not args.auto_equip_live)
 settings = {"combatMode": args.combat_mode, "travelMode": args.travel_mode,   # non-toggle choices from the front end
             "stayWorld": args.stay_world or ""}
+# flags["questing"] is the user's Questing switch: only read_control and the arguments above
+# write it. The engine pauses questing with a named hold instead (holds.py): the side-quest
+# hunt, a trip to the side-quest world, the membership wall, the Spiral door. Until
+# 2026-11-26 those wrote the switch, so a hunt that failed left questing off, the stall check
+# watched nothing meanwhile, and the app saved the engine's "off" as the user's setting.
+quest_holds = holds.Holds(on_change=lambda: apply_questing())
+
+
+def questing_running() -> bool:
+    """Questing is driving the wizard: the user's switch is on and no hold pauses it."""
+    return holds.questing_runs(flags["questing"], quest_holds)
+
+
+def apply_questing(*clients):
+    """Tell Deimos's questing (client.questing_status) whether to run, after any change of the
+    switch or of a hold. Never on while the engine is stopping."""
+    on = questing_running() and state.get("stop") is None
+    for client in clients or state.get("clients", []):
+        client.questing_status = on
+
+
+def hold_questing(name, detail="", task=None, **kind) -> holds.Hold:
+    """Pause questing under `name` (holds.KINDS); the hold put on, for release_questing()."""
+    hold = quest_holds.put(name, time.time(), detail=detail, task=task, **kind)
+    emit("questing_held", hold=name, reason=hold.reason, detail=detail[:120],
+         held=[h.name for h in quest_holds.active()])
+    return hold
+
+
+def release_questing(hold, why="done"):
+    """Take a hold off; questing goes on if the switch is on and nothing else holds it."""
+    released = quest_holds.release(hold)
+    if released is not None:
+        emit("questing_released", hold=released.name, why=why, seconds=round(time.time() - released.since),
+             held=[h.name for h in quest_holds.active()])
+    return released
+
+
+def clear_holds(event, why):
+    """Release the holds `event` clears (holds.SWITCH, holds.START) and stop their tasks."""
+    me = None
+    with contextlib.suppress(RuntimeError):
+        me = asyncio.current_task()
+    for hold in quest_holds.clear(event):
+        emit("questing_released", hold=hold.name, why=why, seconds=round(time.time() - hold.since),
+             held=[h.name for h in quest_holds.active()])
+        if hold.task is not None and hold.task is not me and not hold.task.done():
+            hold.task.cancel()
 
 
 def apply_travel_mode(name) -> bool:
@@ -234,7 +283,7 @@ def _write_status_file():
     body = {"phase": state["phase"], "stopReason": state["stop"], "updated": time.time(), "pid": os.getpid(),
             "recovering": recovery["active"], "autoLogin": bool(state.get("autoLogin")),
             "stuck": stuck["text"], "notice": state.get("notice"),
-            "teamUp": team_up["status"]}
+            "teamUp": team_up["status"], "holds": quest_holds.status(time.time())}   # pauses (holds.py)
     body.update(flags)
     body.update(settings)
     body.update(spell_training.status())
@@ -280,7 +329,11 @@ def read_control(client):
     changed = {k: bool(wanted[k]) for k in flags if k in wanted and bool(wanted[k]) != flags[k]}
     if changed:
         flags.update(changed)
-        client.questing_status = flags["questing"]
+        if "questing" in changed:
+            # The user's own word on questing ends the engine's pauses: switched off, a hunt or
+            # a trip stops too (they used to switch questing back on when they ended).
+            clear_holds(holds.SWITCH, "questing switched " + ("on" if flags["questing"] else "off"))
+        apply_questing(client)
         client.combat_status = flags["combat"]
         client.use_potions = client.buy_potions = flags["potions"]
         emit("flags", **flags)
@@ -449,7 +502,7 @@ async def mana_run(client) -> bool:
         health, maximum, mana, max_mana = await vitals(client)
         return max_mana > 0 and mana / max_mana >= MANA_RECOVER_UNTIL
     for street in MANA_STREETS:
-        if state["stop"] is not None or not flags["questing"]:
+        if state["stop"] is not None or not questing_running():
             return False
         previous_teleport = client.__dict__.get("teleport")
         client.teleport = walking_teleport(client)
@@ -1647,7 +1700,7 @@ def request_stop(reason):
 async def init_client_attrs(client):
     """Deimos._init_client_attrs for a solo client."""
     client.combat_status = flags["combat"]
-    client.questing_status = flags["questing"]
+    apply_questing(client)
     client.sigil_status = False
     client.auto_pet_status = False
     client.feeding_pet_status = False
@@ -1719,7 +1772,7 @@ async def join_team_fight(client, teammates):
     team_up["status"] = "Walking to the Team Up fight" if teammates else "Going to the fight"
     started = time.time()
     attempt = 0
-    while time.time() - started < TEAM_UP_JOIN_FIGHT_FOR and state["stop"] is None and (flags["questing"] or team_up.get("test")):
+    while time.time() - started < TEAM_UP_JOIN_FIGHT_FOR and state["stop"] is None and (questing_running() or team_up.get("test")):
         if await client.in_battle():
             emit("team_up_fight_joined", seconds=round(time.time() - started), attempts=attempt)
             return True
@@ -1941,7 +1994,7 @@ async def team_up_wait(client, zone, original_send_key):
             left_s = int(TEAM_UP_WAIT - (time.time() - started))
             team_up["status"] = (f"Team Up: {count[0]}/{count[1]} wizards" if count else "Waiting for a Team Up") + \
                 f" · going in alone in {left_s // 60}:{left_s % 60:02d}"
-            if state["stop"] is not None or not (flags["questing"] or team_up.get("test")) or not team_up_enabled():
+            if state["stop"] is not None or not (questing_running() or team_up.get("test")) or not team_up_enabled():
                 left = await leave_team_up_queue(client)
                 emit("team_up_cancelled", waited=round(time.time() - started), left_with=left)
                 return
@@ -2020,7 +2073,7 @@ async def team_up_button_loop(client):
     while True:
         await asyncio.sleep(0.2)
         with contextlib.suppress(Exception):
-            if (team_up_enabled() and flags["questing"] and not team_up["waiting"]
+            if (team_up_enabled() and questing_running() and not team_up["waiting"]
                     and (team_up["armed"] or flags.get("teamUpAlways"))
                     and await is_visible_by_path(client, TEAM_UP_BUTTON)
                     and team_up_due(await read_objective(client)) and await is_free(client)):
@@ -2278,7 +2331,7 @@ def install_team_up(client):
         if team_up["waiting"] and not team_up.get("joining"):
             trail_team_up("teleport_held", reason="waiting in the Team Up queue")
             return None  # leaving the sigil would lose the queue
-        if (team_up_enabled() and flags["questing"] and not team_up["joining"]
+        if (team_up_enabled() and questing_running() and not team_up["joining"]
                 and (team_up["armed"] or flags.get("teamUpAlways")) and not await client.in_battle()):
             with contextlib.suppress(Exception):
                 objective = await read_objective(client)
@@ -2316,7 +2369,7 @@ def install_team_up(client):
 
     async def send_key(*a, **kw):
         key = kw.get("key", a[0] if a else None)
-        if key == Keycode.X and team_up_enabled() and flags["questing"] and not team_up["waiting"]:
+        if key == Keycode.X and team_up_enabled() and questing_running() and not team_up["waiting"]:
             with contextlib.suppress(Exception):
                 if (team_up_due(await read_objective(client), entering=True)
                         and await is_visible_by_path(client, TEAM_UP_BUTTON) and await is_free(client)):
@@ -2667,7 +2720,7 @@ async def close_spiral_map(client) -> bool:
     The engine never uses the Spiral door itself, so the map is never used. On 2026-11-25 it
     was left open with Krokotopia picked after an X at the Spiral door. While the user travels with
     questing off, the map is theirs and is left alone (unless the engine pressed X just now)."""
-    if not flags["questing"] and time.time() - mac_adapter.last_key_at("X") > 15:
+    if not questing_running() and time.time() - mac_adapter.last_key_at("X") > 15:
         return False
     if state.get("world_trip"):
         return False   # the trip to the chosen world uses the map (world_trip)
@@ -2709,14 +2762,14 @@ async def stop_at_membership_wall(client, source, text="", button=None, **detail
         walled_zone = worlds.zone_for_place(display_zones(), worlds.world_of(zone), place)
         if walled_zone:
             _save_json(WALLED_ZONES, sorted(set(_load_json(WALLED_ZONES, []) + [walled_zone])))
-    if flags["questing"] and flags.get("stayInWorld") and await _side_quest_instead(client, after_wall=True):
+    if questing_running() and flags.get("stayInWorld") and await _side_quest_instead(client, after_wall=True):
         # Side quests in Wizard City (user, 2026-11-26): a side quest that leads behind the
         # paywall (Colossal Trouble -> Colossus Boulevard) is dropped for another one.
         emit("membership_wall_skipped", source=source, zone=zone, objective=objective[:120], place=place,
              closed_with=button, **details)
         return
     state["membership_wall"] = place
-    flags["questing"] = client.questing_status = False
+    hold_questing("membership_wall", detail=place)   # until the stop below; the switch stays the user's
     emit("membership_wall", source=source, zone=zone, objective=objective[:120], place=place,
          text=worlds.plain(text)[:300], closed_with=button, **details)
     # The user's wording (2026-11-26): "like you have hit a wall ... membership paywall", since
@@ -2747,11 +2800,11 @@ async def popup_loop(client):
         with contextlib.suppress(Exception):
             if await close_spiral_map(client):
                 emit("spiral_map_closed", zone=await client.zone_name(), objective=(await read_objective(client) or "")[:80])
-                if flags["questing"]:
+                if questing_running():
                     await refuse_other_world()
                 await asyncio.sleep(2)
                 continue
-        if flags["questing"] and flags.get("stayInWorld") and time.time() - state.get("world_checked", 0) >= 5:
+        if questing_running() and flags.get("stayInWorld") and time.time() - state.get("world_checked", 0) >= 5:
             state["world_checked"] = time.time()
             with contextlib.suppress(Exception):
                 if await taken_out_of_home_world(client) and await go_back_to_home_world(client):
@@ -2842,7 +2895,7 @@ LOOPS = (in_combat_loop, combat_loop, dialogue_loop, quest_menu_loop, popup_loop
 
 async def deck_idle_loop(client):
     """Deck updates while questing is switched off; with questing on, the questing loop runs them."""
-    await deck_update.idle_loop(client, lambda: flags["questing"])
+    await deck_update.idle_loop(client, questing_running)
 
 
 LOOPS += (deck_idle_loop,)
@@ -2853,7 +2906,7 @@ async def auto_equip_loop(client):
     (guarded_auto_quest_solo), so a backpack visit and a teleport never overlap."""
     while True:
         await asyncio.sleep(3)
-        if not flags["questing"]:
+        if not questing_running():
             await auto_equip.step(client)
 
 
@@ -2880,7 +2933,7 @@ async def restart_loops(client, tasks, why):
     if why.get("attempt") == 2 and not (await read_objective(client) or "").lower().startswith("collect "):
         # (not on a collect quest: those have no arrow to lead him back from the dorm)
         state["reset_position"] = True  # same objective twice: start from the dorm instead of from here
-    client.questing_status = flags["questing"]
+    apply_questing(client)
     client.combat_status = flags["combat"]
     emit("loops_restarted", every_loop_stopped=stopped, closed_windows=closed,
          released_keys=[hex(k) for k in released], **why)
@@ -2901,10 +2954,11 @@ async def watch_for_stall(client, now):
         with contextlib.suppress(Exception):
             round_number = await client.duel.round_num()
     mark = (now.get("zone"), now.get("objective"), now.get("battle"), now.get("health"), round_number,
-            recovery["active"], round(place.x / 50), round(place.y / 50), tuple(sorted(flags.items())))
+            recovery["active"], round(place.x / 50), round(place.y / 50), tuple(sorted(flags.items())), quest_holds.names())
     if mark != state.get("progress_mark"):
         state["progress_mark"] = mark
         state["progress_at"] = state["changed_at"] = clock
+        quest_holds.progress(clock)   # a hold's limit counts time with no progress
         if stuck["text"] and not stuck["failed"] and clock - stuck["at"] > STUCK_SHOWN_SECONDS:
             stuck["text"] = None
     objective = now.get("objective") or state.get("quest_objective")  # the tracker reads empty while a zone loads
@@ -2917,16 +2971,29 @@ async def watch_for_stall(client, now):
             stuck.update(text=None, failed=False, count=0)
         state["quest_objective"] = objective
         state["quest_progress_at"] = clock
+    # Watched whenever the user's switch is on, paused or not (holds.py): with the engine's
+    # pauses written into the switch, a hunt that hung was never noticed.
     watching = flags["questing"] or (now.get("battle") and flags["combat"])
     if not watching:
+        state["progress_at"] = state["quest_progress_at"] = state["objective_since"] = clock
+        return
+    late = quest_holds.overdue(clock)
+    if quest_holds and not late:
+        # A pause within its limit is expected (the hunt between rounds, a trip to another
+        # world): its limit is the watch meanwhile, and the quest clocks start when it ends.
         state["progress_at"] = state["quest_progress_at"] = state["objective_since"] = clock
         return
     idle = clock - state.setdefault("progress_at", clock)
     circling = clock - state.setdefault("quest_progress_at", clock)
     looping = clock - state.setdefault("objective_since", clock)
-    reason = stuck_policy.stuck_reason(idle, circling, looping, flags["questing"])
+    reason = (holds.overdue_reason(late, clock) if late
+              else stuck_policy.stuck_reason(idle, circling, looping, flags["questing"]))
     if reason is None:
         return
+    if late:
+        # Past its limit: the pause is ended (its task stopped), and the stall is handled below
+        # like any other: incident, diagnosis, the way out that fits, restarted loops.
+        await end_overdue_holds(late, reason)
     # A fight resets "count" (above), so the fight loop keeps its own tally on the objective.
     if reason.endswith("fights included") and objective == stuck["objective"]:
         stuck["count"] = max(stuck["count"], stuck.get("loop_count", 0))
@@ -2980,6 +3047,18 @@ async def watch_for_stall(client, now):
         # "switch side quests if it cannot progress" is one of them: a side quest step that
         # stalls twice is dropped for another.)
         state["doctor_task"] = asyncio.create_task(contained(doctor_action(client, diagnosis, objective)), name="stuck doctor")
+
+
+async def end_overdue_holds(late, reason):
+    """Stop the task behind each hold past its limit and take the hold off."""
+    for hold in late:
+        stopped = True
+        if hold.task is not None and not hold.task.done():
+            stopped = await cancel_all([hold.task], patience=10)
+        release_questing(hold, why="past its limit")
+        # The stall below writes the incident (its reason names the pause).
+        emit("questing_hold_overdue", hold=hold.name, reason=hold.reason, seconds=round(time.time() - hold.since),
+             limit=hold.limit, task_stopped=stopped, stall=reason)
 
 
 STALLS_BEFORE_NEW_SIDE_QUEST = 2
@@ -3196,7 +3275,7 @@ async def watchdog(client):
         if now.get("objective"):
             first_objective = first_objective or now["objective"]
             if args.until_objective_changes and now["objective"] != first_objective and now["objective"].split("(")[0] != first_objective.split("(")[0]:
-                flags["questing"] = client.questing_status = False
+                hold_questing("objective_changed")
                 emit("objective_changed", before=first_objective, after=now["objective"])
                 request_stop("objective changed")
         where = "world"
@@ -3237,7 +3316,7 @@ async def menu_left_open(client):
     if state.get("side_task") or recovery["active"] or team_up["waiting"] or team_up["status"] or (test and not test.done()):
         away["windows"] = []
         return None
-    if client.is_foreground and not flags["questing"]:
+    if client.is_foreground and not questing_running():
         away["windows"] = []
         return None  # the player has the game in front, not questing, and may have opened it
     if not await is_free(client):
@@ -3596,8 +3675,8 @@ async def world_trip(client, world):
     """To `world` through Wizard City: the dorm (from any world), out of it, the navigator to the
     zone of Wizard City's Spiral door (wizsprinter's uniqueObjectLocations.txt), the door, the
     world's button on its map ("wbtn" + the world's key, as the game names them) and Teleport.
-    Questing waits meanwhile and comes back on whatever ends the trip."""
-    flags["questing"] = client.questing_status = False
+    Questing waits meanwhile (a hold, holds.py) and comes back on whatever ends the trip."""
+    mine = hold_questing("world_trip", detail=world_words(world), task=asyncio.current_task())
     tries = state.setdefault("world_trip_tries", {})
     tries[world] = tries.get(world, 0) + 1
 
@@ -3696,9 +3775,7 @@ async def world_trip(client, world):
     finally:
         state["world_trip"] = None
         state["home_return_tried"] = time.time()
-        flags["questing"] = True
-        with contextlib.suppress(Exception):
-            client.questing_status = True
+        release_questing(mine)
 
 
 async def _through_doors(client, here, goal) -> str:
@@ -4125,8 +4202,9 @@ async def run_side_quest_hunt(client):
     world's free zones has one at this level, the engine does not stop (user, 2026-11-26: "it
     shouldnt stop", "diagnose whats wrong and fix the issue or switch to a new side quest"):
     it looks at the book, the Quest Finder and the NPCs again every 10 minutes, and a new
-    level opens new quests. Questing comes back on whatever ends the hunt."""
-    flags["questing"] = client.questing_status = False
+    level opens new quests. Questing comes back on whatever ends the hunt (a hold, holds.py: the
+    user's switch is never touched, and switching questing off ends the hunt too)."""
+    mine = hold_questing("side_quest_hunt", task=asyncio.current_task())
     told = False
     try:
         while state["stop"] is None:
@@ -4147,16 +4225,18 @@ async def run_side_quest_hunt(client):
                 emit("world_side_quests_done")
                 notify("Every side quest this world's free areas offer at this level is done or out of reach. "
                        "Checking again every 10 minutes; a new level opens new quests.")
+            # Standing still on purpose: the hold's limit covers the wait, then counts as before.
+            quest_holds.renew(mine.name, time.time(), limit=HUNT_RETRY_SECONDS + holds.limit_of(mine.name))
             await asyncio.sleep(HUNT_RETRY_SECONDS)
+            quest_holds.renew(mine.name, time.time(), limit=holds.limit_of(mine.name))
             with contextlib.suppress(Exception):
                 if await _book_or_finder(client):
                     emit("side_quest_found_on_retry", objective=(await read_objective(client) or "")[:80])
                     return
     finally:
-        state["hunt_task"] = None
-        flags["questing"] = True
-        with contextlib.suppress(Exception):
-            client.questing_status = True
+        if state.get("hunt_task") is asyncio.current_task():   # not a newer hunt's
+            state["hunt_task"] = None
+        release_questing(mine)
 
 
 async def refuse_other_world(*_args, **_kwargs):
@@ -4166,11 +4246,9 @@ async def refuse_other_world(*_args, **_kwargs):
     With side quests on, a Wizard City side quest from the quest book is tracked instead and
     questing goes on (user, 2026-11-26: "side quests in wcity for now"). It stops only when
     the book has none left."""
-    if flags["questing"] and flags.get("stayInWorld") and await _side_quest_instead():
+    if questing_running() and flags.get("stayInWorld") and await _side_quest_instead():
         return
-    flags["questing"] = False
-    for client in state.get("clients", []):
-        client.questing_status = False
+    hold_questing("spiral_door")   # until the stop below; the switch stays the user's
     if state["stop"] is None:
         notify("The next quest step is in another world. Your wizard stopped at the Spiral door; "
                "take him through it and press Start to carry on questing there.")
@@ -4272,6 +4350,7 @@ async def session(credentials) -> str:
         override_wiz_install_using_handle()
     client = Client(handles[0])
     state["clients"] = [client]
+    clear_holds(holds.START, "new session")   # a hold's task did not outlive the last detach
     state["mouse_held"] = False
     # Left over from a client that died on a loading screen, it would make the first
     # loading screen of the relaunched client look 90 s old and end that client too.
