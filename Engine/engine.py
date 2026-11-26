@@ -64,6 +64,7 @@ import autologin  # noqa: E402
 import screen_watch  # noqa: E402
 import stuck_policy  # noqa: E402
 import idle_policy  # noqa: E402
+import quest_book  # noqa: E402
 import auto_equip  # noqa: E402
 import deck_update  # noqa: E402
 import spell_training  # noqa: E402
@@ -2826,9 +2827,36 @@ async def sweep_crash_dialogs():
         await asyncio.sleep(5)
 
 
+async def _side_quest_instead():
+    if state.get("side_quest_lock") or time.time() - state.get("side_quest_tried", 0) < 30:
+        return False
+    state["side_quest_lock"] = True
+    state["side_quest_tried"] = time.time()
+    try:
+        for client in state.get("clients", [])[:1]:
+            before = await read_objective(client) or ""
+            picked = await asyncio.wait_for(quest_book.track_side_quest(client), 60)
+            if picked:
+                emit("side_quest_instead", quest=picked["name"], zone=picked["world"], was=before[:80])
+                notify(f"The main quest leads to another world. Doing the Wizard City side quest “{picked['name']}” instead.")
+                return True
+            emit("no_side_quest_left", was=before[:80])
+    except Exception as exc:  # noqa: BLE001
+        emit("side_quest_instead_failed", error=type(exc).__name__)
+    finally:
+        state["side_quest_lock"] = False
+    return False
+
+
 async def refuse_other_world(*_args, **_kwargs):
     """Stand-in for Spiral door navigation: the engine never uses the Spiral door itself.
-    Questing carries on in any world the player takes the wizard to."""
+    Questing carries on in any world the player takes the wizard to.
+
+    With side quests on, a Wizard City side quest from the quest book is tracked instead and
+    questing goes on (user, 2026-11-26: "side quests in wcity for now"). It stops only when
+    the book has none left."""
+    if flags["questing"] and flags.get("sideQuests") and await _side_quest_instead():
+        return
     flags["questing"] = False
     for client in state.get("clients", []):
         client.questing_status = False

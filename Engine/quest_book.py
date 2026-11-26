@@ -1,0 +1,96 @@
+"""The quest book (Q): read its entries and make one the tracked quest (not in Deimos).
+
+The user's choice (2026-11-26): do side quests in Wizard City for now. When the tracked quest
+leads through the Spiral door, the engine tracks a Wizard City side quest from the book
+instead of stopping. A quest is tracked as a player does it: by clicking its goal line in the
+book (Deimos's select_quest_from_questbook clicks it the same way).
+"""
+import asyncio
+import contextlib
+
+try:  # the choice below is tested on any Python; the clicks need the engine's runtime
+    from wizwalker import Keycode
+    from src.utils import click_window_by_path, get_window_from_path, is_visible_by_path
+except ImportError:  # pragma: no cover
+    Keycode = None
+
+BOOK = ["WorldView", "DeckConfiguration", "wndQuestList"]
+SORT_MAIN_AND_SIDE = BOOK + ["QuestLogMainlineAndSideButton"]
+NEXT_PAGE = BOOK + ["btnNextPage"]
+TRACKED = ["WorldView", "windowHUD", "QuestHelperHud", "ElementWindow", "", "txtGoalName"]
+
+
+def clean(text):
+    for tag in ("<center>", "</center>"):
+        text = (text or "").replace(tag, "")
+    return text.split("<")[0].strip()
+
+
+def pick_side_quest(entries, world="wizard city", skip=()):
+    """The first entry that is a side quest in `world` and not in `skip` (names), or None."""
+    for e in entries:
+        if e["main"] or e["name"] in skip:
+            continue
+        if world in (e["world"] + " " + e["zone"]).lower():
+            return e
+    return None
+
+
+async def text_at(client, path):
+    window = await get_window_from_path(client.root_window, path)
+    if not window:
+        return ""
+    try:
+        return clean(await window.maybe_text())
+    except Exception:
+        return ""
+
+
+async def _entry(client, i):
+    base = BOOK + [f"wndQuestInfo{i}", "questInfoWindow", "wndQuestInfo"]
+    if not await is_visible_by_path(client, base):
+        return None
+    return {"name": await text_at(client, base + ["txtName"]), "world": await text_at(client, base + ["txtWorld"]),
+            "zone": await text_at(client, base + ["txtZone"]), "goal": await text_at(client, base + ["txtGoal"]),
+            "main": await is_visible_by_path(client, base + ["LeftMainline"]), "activate": base + ["txtGoal"]}
+
+
+async def _toggle_book(client, want_open):
+    for _ in range(8):
+        if await is_visible_by_path(client, BOOK) == want_open:
+            return True
+        await client.send_key(Keycode.Q, 0.1)
+        await asyncio.sleep(0.8)
+    return await is_visible_by_path(client, BOOK) == want_open
+
+
+async def track_side_quest(client, world="wizard city", skip=()):
+    """Track a side quest in `world` from the book. Returns its entry, or None if the book
+    has none (or would not open). The book is closed again either way."""
+    if not await _toggle_book(client, True):
+        return None
+    chosen = None
+    try:
+        if await is_visible_by_path(client, SORT_MAIN_AND_SIDE):
+            await click_window_by_path(client, SORT_MAIN_AND_SIDE)
+            await asyncio.sleep(0.8)
+        seen = []
+        for _page in range(6):
+            page = [e for e in [await _entry(client, i) for i in range(4)] if e]
+            fresh = [e for e in page if (e["name"], e["goal"]) not in seen]
+            seen += [(e["name"], e["goal"]) for e in page]
+            chosen = pick_side_quest(fresh, world, skip)
+            if chosen or not fresh or not await is_visible_by_path(client, NEXT_PAGE):
+                break
+            await click_window_by_path(client, NEXT_PAGE)
+            await asyncio.sleep(0.8)
+        if chosen:
+            for _ in range(5):
+                if await is_visible_by_path(client, chosen["activate"]):
+                    await click_window_by_path(client, chosen["activate"])
+                await asyncio.sleep(0.2)
+            await asyncio.sleep(1.5)
+    finally:
+        with contextlib.suppress(Exception):
+            await _toggle_book(client, False)
+    return chosen
