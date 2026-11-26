@@ -38,7 +38,7 @@ open .build/WizardModeMac.app
 
 `prepare.sh` can also use a Deimos checkout you already have: `Tools/DeimosRuntime/prepare.sh path/to/Deimos-Wizard101` (or set `DEIMOS_UPSTREAM`). Only the pinned commit is used either way.
 
-Open the game, pick your wizard and enter the world, then press Start in WizardModeMac. With automatic login switched on, the app starts the game and logs in by itself; the login is kept in the macOS Keychain and handed to the engine without touching a file. The engine needs no macOS permission. The optional screen watchdog (pop-ups, frozen or dead game windows) needs Screen Recording. The older screen-reading prototype is still in `WizardModeCore` and reachable through `--status`, `--observe` and `--test-background-keyboard`.
+Open the game, pick your wizard and enter the world, then press Start in WizardModeMac. With automatic login switched on, the app starts the game and logs in by itself; the login is kept in the macOS Keychain and handed to the engine without touching a file. The engine needs no macOS permission. The optional screen watchdog (pop-ups, frozen or dead game windows) needs Screen Recording.
 
 ### Tests
 

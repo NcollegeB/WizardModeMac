@@ -5,35 +5,6 @@ import WizardModeCore
 @main
 struct WizardModeMain {
     @MainActor static func main() async {
-        if CommandLine.arguments.contains("--test-background-keyboard") {
-            NSApplication.shared.setActivationPolicy(.prohibited)
-            do { print(try await BackpackCheck.run()) }
-            catch { print(error.localizedDescription) }
-            return
-        }
-        if CommandLine.arguments.contains("--status") || CommandLine.arguments.contains("--observe") {
-            NSApplication.shared.setActivationPolicy(.prohibited)
-            let log = GameLogReader(); let state = try? log.poll()
-            print("Zone: \(state?.zone ?? "unknown")")
-            print("Local duel: \(state?.duel ?? "none"); planning: \(state?.planning ?? false); last selection: \(state?.selection ?? "none")")
-            guard CommandLine.arguments.contains("--observe") else { return }
-            do {
-                let windows = try await WindowVision.discover(); print("Official game windows: \(windows.count)")
-                for window in windows {
-                    let frame = try await WindowVision.observe(window)
-                    print("Game capture: \(frame.pixelWidth) × \(frame.pixelHeight); recognized lines: \(frame.lines.count)")
-                    let objective = Session.trackedObjective(frame)
-                    if !objective.isEmpty { print("Tracked quest: \(objective)") }
-                    do { print(try BackgroundInput.inspect(window).message) }
-                    catch { print("Background controls: \(error.localizedDescription)") }
-                    if !frame.cards.isEmpty { print("Visible cards: " + frame.cards.map(\.name).joined(separator: ", ")) }
-                    var planner = NativePlanner()
-                    let enemy = frame.enemyNameplates.count == 1 ? (frame.enemyNameplates.first?.text ?? "") : ""
-                    print(planner.plan(frame: frame, configuration: Session.configuration(enemyName:enemy, combat:true, dialogue:true), logState:try log.poll()).summary)
-                }
-            } catch { print("Observation unavailable: \(error.localizedDescription)") }
-            return
-        }
         if let index = CommandLine.arguments.firstIndex(of: "--watch-screen") {
             // Read-only: looks at the game window and prints what the watchdog would report.
             // `--watch-screen <folder> [minutes] [--every-seconds N]`. Sends no input and attaches nothing.
