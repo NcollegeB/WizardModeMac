@@ -587,7 +587,16 @@ async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
                     return  # a duel or a door took over; the caller looks again afterwards
                 landed = await self.body.position()
                 if landed.distance(hop) > 300:
-                    break  # this hop was refused; do not keep trying from a stale position
+                    # This hop was refused; do not keep trying from a stale position. It is
+                    # remembered like a snap-back, at the hop and at the goal: on 2026-11-26
+                    # (10:56Z, Unicorn Way) the same 4,800-unit hop toward a goal 16,000 units
+                    # off was refused six times in 25 s, each retry aimed a few hundred units
+                    # apart so none counted as the same target, and the client was lost.
+                    trail("hop_refused", to=_short(hop), goal=_short(xyz))
+                    with contextlib.suppress(Exception):
+                        remember_refusal(zone, hop)
+                        remember_refusal(zone, xyz)
+                    break
                 current = landed
     except Exception:
         pass  # any trouble planning hops falls back to the plain teleport
@@ -601,6 +610,8 @@ async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
             # could not be chained end in one jump, as long as that is within the server's reach.)
             trail("teleport_too_far", distance=round(here.distance(xyz)), to=_short(xyz))
             _note_refusal(xyz)
+            with contextlib.suppress(Exception):
+                remember_refusal(await self.zone_name(), xyz)   # the next try near here walks
             return
     with contextlib.suppress(Exception):
         await remember_ground_near(self, xyz)
