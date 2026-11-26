@@ -2885,9 +2885,13 @@ async def check_membership_wall(client) -> bool:
     wall = await worlds.find_wall(client.root_window)
     if wall is None:
         return False
-    kind = window_policy.WALL if wall["area"] else window_policy.UPSELL
+    hunting = state.get("hunt_task") is not None and not state["hunt_task"].done()
+    kind = window_policy.WALL if wall["area"] and not hunting else window_policy.UPSELL
     rule = kind if wall["decline"] is not None else window_policy.NO_SAFE_BUTTON
-    if not wall["area"]:
+    if not wall["area"] or hunting:
+        # (During the NPC hunt a pay-to-play panel is an NPC's offer, not the quest's way into a
+        # paid area: on 2026-11-26 at 15:05Z, Ravenwood's training point buyback NPC put up a
+        # crowns panel and the engine stopped as if at a membership wall.)
         # Another offer (energy, castles): closed like any box, at most every half minute.
         if time.time() - state.get("upsell_closed_at", 0) > 30:
             state["upsell_closed_at"] = time.time()
