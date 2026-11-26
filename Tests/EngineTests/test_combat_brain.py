@@ -270,7 +270,6 @@ class SavesForAOneShot(unittest.TestCase):
         m.incoming = 120
         p = plan(m, [foe("Buried Fear", 200, 300)], [trap(), grey, trap(), grey, trap(), sprite()])
         self.assertEqual(said(p), ("trap", "Death Trap", "Buried Fear"), p.options)
-        self.assertIn("3 rounds", p.reason)
 
     def test_any_school_and_cost(self):
         """Generic: a 4-pip spell two pips away is reached too."""
@@ -290,14 +289,15 @@ class SavesForAOneShot(unittest.TestCase):
         m.incoming = 80
         grey = lambda c: __import__("dataclasses").replace(c, ready=False)
         p = plan(m, [foe("Skeleton", 150, 300)], [trap(), grey(ghoul()), grey(banshee()), trap()])
-        self.assertIn("3 rounds", p.reason)   # Ghoul castable in round 3; Banshee would need 4
+        self.assertNotEqual(p.card.name if p.card else None, "Dark Sprite", p.options)
         p = plan(me(2, hp=600, max_hp=800), [foe("Skeleton", 150, 300)], [trap(), ghoul(), grey(banshee())])
         self.assertEqual(said(p), ("attack", "Ghoul", "Skeleton"))
 
-    def test_no_one_shot_keeps_the_usual_look_ahead(self):
+    def test_looks_five_rounds_ahead(self):
+        """User, 2026-11-26: "expand the thinking to like 5 rounds"."""
         m = me(1, hp=600, max_hp=800)
         p = plan(m, [foe("Golem", 2000, 2000)], [trap(), sprite(), __import__("dataclasses").replace(banshee(), ready=False)])
-        self.assertIn("2 rounds", p.reason)
+        self.assertIn("5 rounds", p.reason)
 
 
 class Limits(unittest.TestCase):

@@ -28,7 +28,7 @@ BLADE_EFFECTS = {"modify_outgoing_damage", "modify_outgoing_damage_flat"}
 # A kill only counts when the lowest roll clears the enemy's health by this factor.
 # Enemy resistance, gear damage and criticals are not read, so leave a little room.
 KILL_MARGIN = 1.05
-MAX_LOOKAHEAD = 4   # rounds; enough to save from 0 pips for a 3-pip spell, or 1 pip for a 4-pip one
+MAX_LOOKAHEAD = 5   # rounds (user, 2026-11-26: "expand the thinking to like 5 rounds"); enough to save from 0 pips for a 4-pip spell
 
 
 @dataclass(frozen=True)
@@ -51,8 +51,8 @@ MODES: Dict[str, Mode] = {
     # Hit hard and early; short fights for farming and quest mobs.
     "fast": Mode("fast", depth=2, boss_depth=2, gamma=0.75, kill_bonus=80, act_margin=1.15,
                  heal_below=0.30, heal_critical=0.20, shield_below=0.0, drain_value=0.3, self_harm=0.0, threat=30),
-    # The default: two rounds ahead, three when a boss is present.
-    "auto": Mode("auto", depth=2, boss_depth=3, gamma=0.85, kill_bonus=80, act_margin=1.0,
+    # The default: five rounds ahead (user, 2026-11-26: "expand the thinking to like 5 rounds").
+    "auto": Mode("auto", depth=5, boss_depth=5, gamma=0.85, kill_bonus=80, act_margin=1.0,
                  heal_below=0.40, heal_critical=0.25, shield_below=0.0, drain_value=0.6, self_harm=0.0, threat=40),
     # Survive first: kill attackers quickly, heal and shield early, no self-harming traps.
     "safe": Mode("safe", depth=2, boss_depth=3, gamma=0.85, kill_bonus=150, act_margin=1.0,
