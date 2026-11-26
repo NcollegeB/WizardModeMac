@@ -114,11 +114,48 @@ public struct EngineNotice: Codable, Equatable, Sendable {
     public init(id: Double, text: String) { self.id = id; self.text = text }
 }
 
+/// A pause the engine has put on questing by itself (a side-quest hunt, a world trip, the
+/// membership wall, the Spiral door). The user's switch stays as it is; the window says why
+/// questing waits. Written by the engine's holds (stability plan, package 6).
+public struct EngineHold: Codable, Equatable, Sendable {
+    /// side_quest_hunt, world_trip, membership_wall, spiral_door, objective_changed.
+    public var name: String
+    /// In words, for the window: "looking for a side quest".
+    public var reason: String
+    /// How long the hold has been on.
+    public var seconds: Double?
+    /// How long it may go without progress before it counts as stuck. Lasting holds have none.
+    public var limit: Double?
+    /// Where or what, when it helps: the wall's street.
+    public var detail: String?
+
+    public init(name: String, reason: String, seconds: Double? = nil, limit: Double? = nil, detail: String? = nil) {
+        self.name = name; self.reason = reason; self.seconds = seconds; self.limit = limit; self.detail = detail
+    }
+}
+
 /// What `Engine/engine.py` reports about twice a second.
 public struct EngineStatus: Codable, Equatable, Sendable {
     public var phase: String
     public var stopReason: String?
+    /// The stop reason as a code both sides share: requested, time_limit, objective_changed,
+    /// membership_wall, spiral_door, login_failed, client_not_started, game_closed,
+    /// game_closed_during_login, closed_too_often, loops_failing, engine_error, another_engine, other.
+    public var stopCode: String?
+    /// Written by the engine's heartbeat every couple of seconds, busy or not.
     public var updated: Double
+    /// New at every engine start (the app hands it over in WIZARDMODE_RUN_ID).
+    public var runId: String?
+    /// The Mac process id of the engine's launcher. `pid` is a Wine process id and means nothing to the Mac.
+    public var hostPid: Int32?
+    /// How late the engine's event loop is, in seconds. High while a long step blocks it.
+    public var loopLag: Double?
+    /// The commit the engine was built from.
+    public var build: String?
+    /// Tasks of an earlier set of loops that would not stop.
+    public var leftovers: Int?
+    /// Pauses the engine has put on questing by itself, oldest first.
+    public var holds: [EngineHold]?
     public var zone: String?
     public var objective: String?
     public var battle: Bool?
@@ -173,6 +210,17 @@ public struct EngineStatus: Codable, Equatable, Sendable {
     /// A status file left behind by an engine that has exited or died is not "running".
     public func isLive(now: Date = Date(), tolerance: TimeInterval = 6) -> Bool {
         phase != "stopped" && now.timeIntervalSince1970 - updated < tolerance
+    }
+
+    /// "Paused: looking for a side quest (40 s)", from the oldest hold. Nil when nothing holds questing.
+    public var pauseText: String? {
+        guard let holds, let first = holds.first else { return nil }
+        var text = "Paused: " + first.reason
+        if let detail = first.detail, !detail.isEmpty { text += ": " + detail }
+        // A lasting hold (the membership wall, the Spiral door) has no limit; its age says nothing.
+        if first.limit != nil, let seconds = first.seconds { text += " (\(Int(seconds)) s)" }
+        if holds.count > 1 { text += " +\(holds.count - 1) more" }
+        return text
     }
 
     /// "WizardCity/WC_Streets/WC_Unicorn" reads better as "Wizard City · Unicorn".
@@ -303,6 +351,7 @@ public final class DeimosEngine: @unchecked Sendable {
     public let gameApp: URL
     private let lock = NSLock()
     private var process: Process?
+    private var startedRunId: String?
 
     public static var defaultRunDirectory: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -345,8 +394,11 @@ public final class DeimosEngine: @unchecked Sendable {
          "--max-minutes", "0"] + flags.launchArguments + (withLogin ? ["--credentials-stdin"] : [])
     }
 
-    public func environment(base: [String: String] = ProcessInfo.processInfo.environment, withLogin: Bool = false) -> [String: String] {
+    public func environment(base: [String: String] = ProcessInfo.processInfo.environment, withLogin: Bool = false,
+                            runId: String? = nil) -> [String: String] {
         var environment = base
+        // The engine writes it back in its status, so the app can tell this run from an earlier one.
+        if let runId { environment["WIZARDMODE_RUN_ID"] = runId } else { environment.removeValue(forKey: "WIZARDMODE_RUN_ID") }
         environment["DEIMOS_RUNTIME"] = layout.runtime.path
         environment["DEIMOS_SRC"] = layout.source.path
         environment["WIZARD101_APP"] = gameApp.path
@@ -356,8 +408,23 @@ public final class DeimosEngine: @unchecked Sendable {
 
     /// True while a process we started is alive, or another instance's engine is still reporting.
     public var isRunning: Bool {
-        lock.lock(); let ours = process?.isRunning == true; lock.unlock()
-        return ours || status()?.isLive() == true
+        return ownProcessRunning == true || status()?.isLive() == true
+    }
+
+    /// The run this object started last, and whether its process is still alive. Nil when this
+    /// object has started nothing (the window follows an engine started earlier or elsewhere).
+    public var ownRun: (runId: String, alive: Bool)? {
+        lock.lock(); defer { lock.unlock() }
+        guard let startedRunId, let process else { return nil }
+        return (startedRunId, process.isRunning)
+    }
+
+    private var ownProcessRunning: Bool? { ownRun?.alive }
+
+    /// Whether a Mac process with this id exists. A process owned by another user counts.
+    public static func processExists(_ pid: Int32) -> Bool {
+        guard pid > 0 else { return false }
+        return kill(pid, 0) == 0 || errno == EPERM
     }
 
     public func status() -> EngineStatus? {
@@ -372,7 +439,8 @@ public final class DeimosEngine: @unchecked Sendable {
     }
 
     /// With a login the engine starts the game itself, logs in, presses Play, and recovers after a crash.
-    public func start(flags: EngineFlags, login: GameLogin? = nil) throws {
+    @discardableResult
+    public func start(flags: EngineFlags, login: GameLogin? = nil, runId: String = UUID().uuidString.lowercased()) throws -> String {
         guard layout.isComplete else { throw EngineError.notInstalled }
         guard FileManager.default.isExecutableFile(atPath: gameApp.appendingPathComponent("Contents/SharedSupport/wizard101/Wizard101/wine").path)
         else { throw EngineError.gameMissing }
@@ -386,7 +454,7 @@ public final class DeimosEngine: @unchecked Sendable {
         let launch = Process()
         launch.executableURL = URL(fileURLWithPath: "/bin/sh")
         launch.arguments = arguments(flags: flags, withLogin: login != nil)
-        launch.environment = environment(withLogin: login != nil)
+        launch.environment = environment(withLogin: login != nil, runId: runId)
         let input = login == nil ? nil : Pipe()
         launch.standardInput = input ?? FileHandle.nullDevice
         let log = try FileHandle(forWritingTo: logFile)
@@ -398,7 +466,8 @@ public final class DeimosEngine: @unchecked Sendable {
             try? input.fileHandleForWriting.write(contentsOf: login.engineLine)
             try? input.fileHandleForWriting.close()
         }
-        lock.lock(); process = launch; lock.unlock()
+        lock.lock(); process = launch; startedRunId = runId; lock.unlock()
+        return runId
     }
 
     /// Asks the engine to finish its duel or dialogue, restore every hook and exit.
