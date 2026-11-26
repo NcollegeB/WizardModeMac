@@ -4199,6 +4199,13 @@ async def hunt_side_quests(client) -> bool:
         if worlds.world_of(zone) != world:
             continue
         if await client.zone_name() != zone:
+            here = await client.zone_name() or ""
+            if here not in known_travel_zones(here):
+                # The navigator cannot start from a zone its map does not list: on 2026-11-26
+                # (13:55Z) the trip to the Duel Arena ended in its tutorial arena, and every
+                # later zone was "unreached" for an hour. The dorm is the way back onto the map.
+                emit("hunt_off_the_map", zone=here)
+                await _back_onto_the_map(client)
             from wizwalker.extensions.wizsprinter.wiz_navigator import toZone
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(toZone([client], zone), 300)
@@ -4237,6 +4244,101 @@ async def hunt_side_quests(client) -> bool:
                 return True
     emit("hunt_side_quests_done", talked=len(talked))
     return False
+
+
+async def _through_a_tutorial(client) -> int:
+    """Press NEXT on the game's tutorial window until it is gone; how many presses. While a
+    tutorial plays the HUD (and its dorm button) is hidden: on 2026-11-26 the hunt walked into the
+    Duel Arena and the "Advanced Combat" lesson held him there for an hour. SKIP TUTORIAL is never
+    pressed: it asks whether to quit the game."""
+    presses = 0
+    for _ in range(40):
+        found = None
+        with contextlib.suppress(Exception):
+            for window in await client.root_window.get_windows_with_name("TutorialWindow"):
+                if await window.is_visible():
+                    for button in await window.get_windows_with_name("NextButton"):
+                        if await button.is_visible():
+                            found = button
+                            break
+                if found:
+                    break
+        if found is None:
+            break
+        await client.mouse_handler.click_window(found)
+        presses += 1
+        await asyncio.sleep(1.5)
+        while await client.in_battle():   # a lesson duel: the combat loop plays it
+            await asyncio.sleep(2)
+    if presses:
+        emit("tutorial_stepped_through", presses=presses, zone=await client.zone_name())
+    with contextlib.suppress(Exception):
+        await _do_what_the_tutorial_asks(client)
+    return presses
+
+
+async def _tutorial_text(client) -> str:
+    for window in await client.root_window.get_windows_with_name("TutorialWindow"):
+        if await window.is_visible():
+            for text in await window.get_windows_with_name("MessageText"):
+                return (await text.maybe_text() or "").strip()
+    return ""
+
+
+async def _do_what_the_tutorial_asks(client):
+    """"Approach the puppet, and we shall begin your lesson.": walk up to what the tutorial names
+    (found among the zone's objects by that word) and let the lesson duel run. Up to 3 lessons."""
+    for _ in range(3):
+        text = await _tutorial_text(client)
+        match = re.search(r"approach the ([a-z]+)", text.lower())
+        if not match:
+            return
+        word = match.group(1)
+        target = None
+        for entity in await client.get_base_entity_list():
+            with contextlib.suppress(Exception):
+                names = " ".join(filter(None, [await entity.object_name() or "", await entity.display_name() or ""])).lower()
+                if word in names:
+                    target = await entity.location()
+                    break
+        emit("tutorial_approach", word=word, found=target is not None)
+        if target is None:
+            return
+        await client.goto(target.x, target.y)
+        for _ in range(30):   # the lesson duel starts on contact
+            if await client.in_battle():
+                break
+            await asyncio.sleep(1)
+        while await client.in_battle():
+            await asyncio.sleep(2)
+        await asyncio.sleep(3)
+        for _ in range(20):   # its closing words
+            if not await _tutorial_text(client):
+                break
+            for window in await client.root_window.get_windows_with_name("NextButton"):
+                if await window.is_visible():
+                    await client.mouse_handler.click_window(window)
+            await asyncio.sleep(1.5)
+
+
+async def _back_onto_the_map(client):
+    """Home, then out of its door: a zone the navigator's map lists."""
+    with contextlib.suppress(Exception):
+        await _through_a_tutorial(client)
+    with contextlib.suppress(Exception):
+        await close_info_box(client)
+    await go_to_dorm(client, await client.stats.current_hitpoints(), why="hunt_via_dorm")
+    for _ in range(60):
+        if at_home(await client.zone_name()) and not await client.is_loading():
+            break
+        await asyncio.sleep(0.5)
+    if at_home(await client.zone_name()):
+        await asyncio.sleep(3)
+        await leave_dorm(client)
+        for _ in range(80):
+            if left_home(await client.zone_name()) and not await client.is_loading():
+                break
+            await asyncio.sleep(0.5)
 
 
 async def _world_after_talk(client) -> str:
