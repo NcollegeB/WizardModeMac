@@ -41,6 +41,10 @@ final class DeimosEngineTests: XCTestCase {
         XCTAssertEqual(EngineFlags(travelMode: EngineFlags.defaultTravelMode).launchArguments, ["--questing", "--combat", "--dialogue"],
                        "the engine starts with the same default")
         XCTAssertEqual(EngineFlags(travelMode: "fly").travelMode, EngineFlags.defaultTravelMode)
+        XCTAssertEqual(EngineFlags(stayInWorld: true, stayWorld: "Krokotopia").launchArguments,
+                       ["--questing", "--combat", "--dialogue", "--stay-in-world", "--stay-world", "Krokotopia"])
+        XCTAssertEqual(EngineFlags(stayInWorld: true).launchArguments, ["--questing", "--combat", "--dialogue", "--stay-in-world"],
+                       "the world he is in needs no argument")
     }
 
     func testAutoEquipIsOffAndDryByDefault() throws {
@@ -83,14 +87,26 @@ final class DeimosEngineTests: XCTestCase {
         let engine = DeimosEngine(layout: .checkout(root), runDirectory: root.appendingPathComponent("run"))
         try engine.setFlags(EngineFlags(questing: true, combat: false, dialogue: true, sideQuests: false))
         let object = try JSONSerialization.jsonObject(with: Data(contentsOf: engine.controlFile)) as? [String: Any]
-        XCTAssertEqual(object?.filter { $0.key != "combatMode" && $0.key != "travelMode" } as? [String: Bool],
+        XCTAssertEqual(object?.filter { !["combatMode", "travelMode", "stayWorld"].contains($0.key) } as? [String: Bool],
                        ["questing": true, "combat": false, "dialogue": true, "sideQuests": false, "potions": true, "healthGuard": true,
                         "restartFrozenGame": false, "teamUpAfterLoss": false, "teamUpAlways": true, "stayInWorld": false, "spellTraining": false, "spellTrainingDryRun": false,
                         "autoEquip": false, "autoEquipDryRun": false, "smartCombat": true])
         XCTAssertEqual(object?["combatMode"] as? String, "auto")
         XCTAssertEqual(object?["travelMode"] as? String, EngineFlags.defaultTravelMode)
+        XCTAssertEqual(object?["stayWorld"] as? String, "", "the engine reads stayWorld; empty is the world he is in")
         let older = try JSONDecoder().decode(EngineFlags.self, from: Data(#"{"questing": false, "combat": true, "dialogue": true, "sideQuests": true}"#.utf8))
         XCTAssertEqual(older, EngineFlags(questing: false), "settings saved before the potion toggle existed still load")
+    }
+
+    func testWorldListWrittenByTheEngine() throws {
+        let root = try temporaryDirectory()
+        let file = root.appendingPathComponent("worlds.json")
+        try Data(#"{"worlds": [{"key": "WizardCity", "name": "Wizard City"}, {"key": "DragonSpire", "name": "Dragonspyre"}]}"#.utf8).write(to: file)
+        XCTAssertEqual(WorldChoice.load(from: file), [WorldChoice(key: "WizardCity", name: "Wizard City"),
+                                                      WorldChoice(key: "DragonSpire", name: "Dragonspyre")])
+        XCTAssertEqual(WorldChoice.load(from: root.appendingPathComponent("missing.json")), [])
+        let status = try JSONDecoder().decode(EngineStatus.self, from: Data(#"{"phase": "running", "updated": 1, "stayInWorld": true, "stayWorld": "Krokotopia"}"#.utf8))
+        XCTAssertEqual(status.flags(over: EngineFlags()).stayWorld, "Krokotopia")
     }
 
     func testStatusWrittenByTheEngineDecodes() throws {
