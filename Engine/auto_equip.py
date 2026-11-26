@@ -158,8 +158,8 @@ async def _step(game) -> bool:
     if _engine["state"].get("side_task") or not await game.idle_in_world():
         return False  # another side task has a window open, or a scene or popup is on
     zone = await game.zone()
-    if not zone or not zone.startswith("WizardCity/"):
-        return False
+    if not zone:
+        return False  # between zones; any world will do once he is in one (Krokotopia and on)
     level = await game.level()
     raw = await game.raw_items()
     if not raw:
