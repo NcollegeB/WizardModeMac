@@ -47,11 +47,12 @@ class World:
         self.loading = self.duel = False
         self.scene, self.scene_at = None, None
         self.loading_ended = 0.0        # when the last loading screen ended (world_state's samples)
+        self.doors = []                 # centres of the zone's door volumes
         self.spots = []                 # remembered refusals: (zone, x, y)
         self.outcomes = []              # scripted jump outcomes, in order
         self.walking_works = True
         self.walk_outcome = "arrived"   # what a walk along the graph comes to when it does not work
-        self.jumps, self.walks, self.steps, self.lines = [], [], [], []
+        self.jumps, self.walks, self.steps, self.lines, self.walked_in = [], [], [], [], []
 
     # -- the hands ----------------------------------------------------------------------
     def now(self):
@@ -71,7 +72,8 @@ class World:
                          duel=self.duel, indoors="/Interiors/" in self.zone, scene=self.scene,
                          scene_quiet=float("inf") if self.scene_at is None else self.t - self.scene_at,
                          refusals_near=gov.count_near(self.spots, self.zone, target),
-                         loading_ended=self.loading_ended)
+                         loading_ended=self.loading_ended,
+                         door_at_target=any(gov.flat(d, target) <= gov.limit("door_clearance") for d in self.doors))
 
     async def zone_map(self):
         return self.map
@@ -92,6 +94,7 @@ class World:
         return self.walk_outcome
 
     async def walk_in(self, xyz):
+        self.walked_in.append((self.t, gov.flat(self.here, xyz)))
         self.here = P(xyz.x, xyz.y, xyz.z)
         return "in"
 
@@ -371,7 +374,26 @@ class Choosing(unittest.TestCase):
         attempt.zone_map = line_map()
         step = self.choose(P(25000, 0), mode="jump", attempt=attempt)
         self.assertEqual(step.kind, gov.HOP)
-        self.assertLessEqual(gov.flat(P(0, 0), step.point), 5000, "a chain hops 5,000 at most, in every mode")
+        self.assertLessEqual(gov.flat(P(0, 0), step.point), 1500, "a chain hops short, in every mode")
+
+    def test_one_long_jump_a_minute(self):
+        self.ledger.take_slot(self.now - 20, 8000)
+        self.ledger.teleport_ended(self.now - 20)
+        attempt = gov.Attempt(zone=STREET)
+        self.assertEqual(self.choose(P(8000, 0), mode="jump", attempt=attempt).kind, gov.MAP)
+        attempt.zone_map = line_map()
+        step = self.choose(P(8000, 0), mode="jump", attempt=attempt)
+        self.assertEqual(step.kind, gov.HOP, "a long jump 20 s ago: this one hops")
+        self.assertLessEqual(gov.flat(P(0, 0), step.point), 1500)
+        self.assertEqual(self.choose(P(1400, 0), mode="jump").kind, gov.JUMP, "a short jump may go")
+        nowhere = gov.Attempt(zone=STREET, zone_map=gov.ZoneMap())
+        self.assertEqual(self.choose(P(2900, 0), mode="jump", attempt=nowhere).kind, gov.JUMP, "as in Short hops mode")
+        nowhere = gov.Attempt(zone=STREET, zone_map=gov.ZoneMap())
+        step = self.choose(P(8000, 0), mode="jump", attempt=nowhere)
+        self.assertEqual((step.kind, step.reason), (gov.WAIT, "a long jump was made only now"), "no way to hop: wait")
+        self.assertAlmostEqual(step.seconds, 40)
+        self.now += 41
+        self.assertEqual(self.choose(P(8000, 0), mode="jump").kind, gov.JUMP, "a minute later the long jump goes")
 
     def test_too_far(self):
         nowhere = gov.Attempt(zone=STREET, zone_map=gov.ZoneMap())
@@ -451,7 +473,8 @@ class Moving(unittest.IsolatedAsyncioTestCase):
     async def test_after_a_refused_jump_he_walks(self):
         w = settled(World())
         w.outcomes = ["refuse"]
-        self.assertEqual(await w.go(P(9000, 0), mode="jump"), "jumped")
+        self.assertEqual(await w.go(P(9000, 0), mode="jump"), "refused", "not reported as made")
+        self.assertNotIn("teleport_done", w.kinds())
         self.assertEqual(len(w.jumps), 1)
         w.t += 4
         self.assertEqual(await w.go(P(9000, 0), mode="jump"), "walked")
@@ -469,8 +492,10 @@ class Moving(unittest.IsolatedAsyncioTestCase):
         await w.go(P(8000, 0), mode="jump")
         self.assertIn("teleport_snapped_back", w.kinds())
         self.assertEqual(w.spots, [(STREET, 8000, 0)], "the place is remembered between runs")
-        self.assertEqual(len(w.jumps), 2, "the second jump waited out the cool-down")
-        self.assertGreaterEqual(w.jumps[1][0] - started, 26.5)
+        self.assertGreater(len(w.jumps), 1)
+        self.assertGreaterEqual(w.jumps[1][0] - started, 26.5, "the next teleport waited out the cool-down")
+        self.assertTrue(all(length <= 1500 for _, length, *_ in w.jumps[1:]),
+                        "and went in short hops: the first jump was a long one under a minute ago")
 
     async def test_a_refused_hop_ends_the_chain(self):
         w = settled(World())
@@ -504,6 +529,23 @@ class Moving(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await w.go(P(5000, 0)), "too far")
         self.assertEqual(w.spots, [(STREET, 5000, 0)])
         self.assertEqual(w.jumps, [])
+
+    async def test_a_move_onto_a_door_lands_short_and_walks_in(self):
+        for mode in ("jump", "hops"):
+            w = settled(World())
+            w.doors = [P(6100, 50)]
+            self.assertEqual(await w.go(P(6000, 0), mode=mode), "walked in", mode)
+            self.assertIn("teleport_to_door", w.kinds())
+            self.assertTrue(all(gov.flat(end, P(6100, 50)) > gov.limit("door_clearance") for *_, end in w.jumps),
+                            f"{mode}: no jump lands in the door")
+            self.assertEqual(len(w.walked_in), 1)
+        # Walk mode walks there as before; a move near no door is an ordinary move.
+        w = settled(World())
+        w.doors = [P(6100, 50)]
+        self.assertEqual(await w.go(P(6000, 0), mode="walk"), "walked")
+        w = settled(World())
+        w.doors = [P(6100, 900)]
+        self.assertEqual(await w.go(P(6000, 0), mode="jump"), "jumped")
 
     async def test_a_door_is_landed_short_of_and_walked_into(self):
         for mode, jumps in (("jump", 1), ("hops", 3)):
@@ -652,6 +694,53 @@ class TonightsDrops(unittest.IsolatedAsyncioTestCase):
         await w.go(P(6951, 0), mode="jump")
         self.assertEqual(len(w.jumps), 1)
         self.assertGreaterEqual(w.jumps[0][0] - w.loading_ended, gov.limit("zone_settle"))
+
+
+class SoakOfPR41(unittest.IsolatedAsyncioTestCase):
+    """The clients lost in the Teleport-mode soak of PR #41 (2026-11-26 16:04-19:23Z), rebuilt
+    from its action trail (zones are stand-ins). The sixth loss (19:22Z) came after the client
+    had been unreadable for 51 minutes, with no teleport near it."""
+
+    async def test_1726_1742_jumps_onto_doors_one_zone_after_another(self):
+        # Questing aimed at the next zone's door each time: 8,367 onto a door, 20 s in the next
+        # zone, 8,524 onto its door, ... one zone every 24 s; a jump at a door was refused
+        # (17:42:40Z) and the client was lost 4.5 s later.
+        w = settled(World(zone_map=line_map(length=10000)))
+        for zone, length in (("World/A", 6367), ("World/B", 8348), ("World/C", 391), ("World/D", 8524)):
+            w.zone, w.here, w.doors = zone, P(0, 0), [P(length, 0)]
+            w.loading_ended = w.t
+            await w.go(P(length, 0), mode="jump")
+            self.assertEqual(len(w.walked_in), len(w.kinds("teleport_to_door")), f"{zone}: walked into the door")
+            self.assertLessEqual(w.walked_in[-1][1], gov.limit("door_stop_short") + gov.limit("door_jump_margin"), zone)
+            w.t += 3.5
+        self.assertTrue(all(gov.flat(end, P(door, 0)) > gov.limit("door_clearance")
+                            for *_, end in w.jumps for door in (6367, 8348, 391, 8524)), "no jump lands in a door")
+        longs = [t for t, length, *_ in w.jumps if length > gov.limit("long_jump")]
+        self.assertTrue(all(b - a >= gov.limit("long_jump_every") for a, b in zip(longs, longs[1:])), longs)
+
+    async def test_1808_a_hop_and_a_jump_soon_after_a_long_jump(self):
+        # 8,582 jump; 17 s later an 11,813 move: a 4,950 hop, then a 6,889 jump 5 s later was
+        # refused, and the client was lost 4.4 s after it.
+        w = settled(World(zone_map=line_map(length=20000)))
+        await w.go(P(8582, 0), mode="jump")
+        w.t += 17
+        await w.go(P(8582 + 11813, 0), mode="jump")
+        lengths = [round(length) for _, length, *_ in w.jumps]
+        self.assertEqual(lengths[0], 8582)
+        self.assertTrue(all(length <= 1500 for length in lengths[1:]), lengths)
+
+    async def test_1818_chains_of_long_hops(self):
+        # Three moves in 70 s across one street: hops of 4,826 and 4,779 and a 6,750 jump; a
+        # 3,619 hop and an 8,484 jump; then hops of 4,501, 4,849 and 4,992, and the client was lost.
+        w = settled(World(zone_map=line_map(length=60000)))
+        for goal in (16202, 16202 + 12078, 16202 + 12078 + 19260):
+            await w.go(P(goal, 0), mode="jump")
+            w.t += 3
+        lengths = [length for _, length, *_ in w.jumps]
+        longs = [t for t, length, *_ in w.jumps if length > gov.limit("long_jump")]
+        self.assertLessEqual(len(longs), 2, lengths)
+        self.assertTrue(all(b - a >= gov.limit("long_jump_every") for a, b in zip(longs, longs[1:])), longs)
+        self.assertTrue(all(length <= 1500 for t, length, *_ in w.jumps if t not in longs), "every other one hops short")
 
 
 if __name__ == "__main__":

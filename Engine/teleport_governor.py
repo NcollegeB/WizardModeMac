@@ -12,6 +12,13 @@ measurement behind it, and two rules are new:
   and where walking cannot get there he waits until it is over. Every drop traced that night
   came within seconds of a refusal or a pull-back.
 
+The Teleport-mode soak of PR #41 (2026-11-26) lost six clients and added three more:
+
+- one long jump a minute (`long_jump`, `long_jump_every`); meanwhile, and in every chain of
+  hops, a move goes in hops of `hop_reach`, as in Short hops mode;
+- a move whose target lies in a zone door is made as a door: land short of it and walk in;
+- a refused jump is reported as refused, not as made.
+
 How it fits together. mac_adapter installs one wrapper as `Client.teleport`. Every call (Deimos's
 questing, wisps, zone trips, the engine's own moves) ends up in go(), which reads the facts
 through `hands` (mac_adapter's binding to the game), asks choose() for the next step, carries
@@ -43,12 +50,11 @@ LIMITS = {
     "jump_reach": Limit(10000.0, "units", "Teleport mode's one jump. Measured on the live client 2026-11-22: about 12,000 is "
                         "accepted and 16,000 or more is silently undone; a 12,000-unit jump then lost the client in Triton "
                         "Avenue (2026-11-25, PR #25), so there is no slack above this any more."),
-    "hop_reach": Limit(1500.0, "units", "Short hops (the default) and walk mode's fallback. probe_travel.py in the Commons, "
-                       "2026-11-25: 131 hops of 1,500, 3 s apart, no client lost. Walk mode hops short too: on 2026-11-26 "
-                       "01:30Z walking found no way across Triton Avenue and the fallback went in two 9,900-unit jumps; the "
-                       "second lost the client."),
-    "chain_hop_reach": Limit(5000.0, "units", "Longest hop in a chain of hops, in every mode. Two ~9,900-unit hops 3 s apart lost "
-                             "the client twice (2026-11-26 01:30Z Triton Avenue, 07:42:57Z leaving Firecat Alley)."),
+    "hop_reach": Limit(1500.0, "units", "Every hop of a chain, in every mode (Teleport mode chains too, when the target is "
+                       "beyond its one jump or a long jump was made lately). probe_travel.py in the Commons, 2026-11-25: 131 "
+                       "hops of 1,500, 3 s apart, no client lost. Chains of longer hops lost it again and again: two ~9,900 "
+                       "3 s apart (2026-11-26 01:30Z, 07:43Z), five ~4,900 4.3 s apart (08:03Z), and in the soak of PR #41 "
+                       "a 4,950 hop then a jump 5 s later (18:08Z) and three ~4,900 hops 4.3 s apart (18:18Z)."),
     "final_jump_hops": Limit(2.0, "hops", "Hops and walk mode: when no chain of hops gets closer, the last jump is at most this "
                              "many hops long, never the 12,000 that lost the client in Triton (2026-11-25, PR #6)."),
     "chain_most": Limit(16.0, "hops", "Hops in one move at most; a winding street that needs more is left to the caller."),
@@ -70,7 +76,8 @@ LIMITS = {
     "walk_most": Limit(180.0, "seconds", "A walk is given up after this long and the move goes on by the other rules."),
     "door_clearance": Limit(260.0, "units", "A walk that would pass this close to a zone door is not walked (a door volume is a "
                             "sphere of about 200). Walking to the Ravenwood gate went back out through the Nightside portal "
-                            "six times in two minutes and the client was lost (2026-11-26 09:07Z)."),
+                            "six times in two minutes and the client was lost (2026-11-26 09:07Z). A move whose target is this close "
+                            "to a door's centre is a trip through the door, made as one (land short, walk in)."),
     "door_is_target": Limit(500.0, "units", "A door this close to the target is the one the move is meant to take."),
     # --- places the game refused ----------------------------------------------------------
     "refused_near": Limit(1500.0, "units", "Remembered refusals within this distance of a target count for it. Triton Avenue's "
@@ -89,8 +96,14 @@ LIMITS = {
     "gap": Limit(3.0, "seconds", "Between two teleports, counted from the end of the last one. Hops 1 s apart lost the "
                  "client 3 times in 31; 3 s apart, none in 131 (probe_travel.py, 2026-11-25). A call that hopped for 10 s "
                  "was followed by another jump 0.4 s later, then a third, and the client was lost (2026-11-25 23:19Z)."),
-    "long_hop": Limit(3000.0, "units", "After a teleport longer than this..."),
-    "long_hop_extra": Limit(1.0, "seconds", "...the gap is this much longer."),
+    "long_jump": Limit(3000.0, "units", "A teleport longer than this is a long jump: the gap after it is long_jump_extra "
+                       "longer, and another comes only after long_jump_every."),
+    "long_jump_extra": Limit(1.0, "seconds", "Added to the gap after a long jump."),
+    "long_jump_every": Limit(60.0, "seconds", "At most one long jump in this time; meanwhile a move goes in short hops. Every "
+                             "client lost in the Teleport-mode soak of PR #41 (2026-11-26, 6 in 3 h) came after two or more "
+                             "jumps of 3,600 to 9,900 units within 30 s: 8,367 and 8,524 26 s apart (17:26Z), 6,367, 8,348 "
+                             "and 8,524 within 60 s (17:42Z), 8,582 then a 4,950 hop 17 s later (18:08Z), eight of 3,600 to "
+                             "8,500 in 70 s (18:18Z). So did 10:46Z: 4,800-unit jumps every 8.6 s."),
     "budget": Limit(6.0, "teleports", "At most this many teleports in any budget_window. The seven short teleports in 30 s "
                     "before the 07:57Z loss (2026-11-26) would have been held at the seventh. A chain of 1,500-unit hops 3 s "
                     "apart is slowed only after its sixth hop."),
@@ -192,6 +205,7 @@ class Ledger:
         self.made = collections.deque()      # when each teleport went, for the budget
         self.last_at = 0.0                   # end of the last teleport (or the slot just taken for the next)
         self.last_length = 0.0
+        self.long_at = -1e18                 # when the last long jump went
         self.zone, self.zone_since = None, 0.0
         self.cool_from, self.cool_why = -1e18, None
         self.failures = {}                   # target cell -> (count, when)
@@ -214,7 +228,7 @@ class Ledger:
 
     # gap and budget
     def gap_after(self, length) -> float:
-        return limit("gap") + (limit("long_hop_extra") if length > limit("long_hop") else 0.0)
+        return limit("gap") + (limit("long_jump_extra") if length > limit("long_jump") else 0.0)
 
     def budget_left(self, now) -> float:
         window, most = limit("budget_window"), int(limit("budget"))
@@ -235,6 +249,12 @@ class Ledger:
         """A teleport is about to go: it counts from now, so a second caller waits its turn."""
         self.last_at, self.last_length = now, length
         self.made.append(now)
+        if length > limit("long_jump"):
+            self.long_at = now
+
+    def long_jump_left(self, now) -> float:
+        """Seconds until a long jump may go again (0 or less: now)."""
+        return self.long_at + limit("long_jump_every") - now
 
     def teleport_ended(self, now):
         # The gap counts from the end of a teleport, not from when it was asked for.
@@ -310,6 +330,7 @@ class Facts:
     walking: bool = False              # another walk is under way
     refusals_near: int = 0             # remembered refusals near the target
     loading_ended: float = 0.0         # when the last loading screen ended (0: none seen)
+    door_at_target: bool = False       # the target lies in a zone door (its volume, from the zone's files)
 
 
 @dataclass
@@ -476,16 +497,22 @@ def choose(facts, target, purpose, mode, ledger, now, attempt) -> Step:
         seconds, why = limit("scene_quiet") - facts.scene_quiet, "a scene ended only now"
     if seconds > 0:
         return Step(WAIT, why, seconds)
-    single = reach(mode)
+    # One long jump a minute: until then a move goes as in Short hops mode.
+    single, final = reach(mode), final_reach(mode)
+    long_wait = ledger.long_jump_left(now)
+    if long_wait > 0:
+        single, final = min(single, limit("hop_reach")), min(final, limit("long_jump"))
     if distance > single and attempt.hops < limit("chain_most") and not attempt.hop_off and not attempt.no_hop:
         if attempt.zone_map is None:
             return Step(MAP)
-        hop = plan_hop(here, target, attempt.zone_map, min(single, limit("chain_hop_reach")))
+        hop = plan_hop(here, target, attempt.zone_map, limit("hop_reach"))
         if hop is not None:
             return Step(HOP, point=hop)
         attempt.no_hop = True
-    if distance > final_reach(mode):
-        return Step(TOO_FAR, f"{round(distance)} units, more than {round(final_reach(mode))}")
+    if distance > final:
+        if long_wait > 0 and distance <= final_reach(mode):
+            return Step(WAIT, "a long jump was made only now", long_wait)
+        return Step(TOO_FAR, f"{round(distance)} units, more than {round(final)}")
     return Step(JUMP, point=target)
 
 
@@ -495,7 +522,8 @@ def _short(xyz):
 
 async def go(hands, target, yaw=None, purpose="move", mode=None, ledger=None, kwargs=None):
     """Make one move under the rules, through `hands`. Returns what was done: "jumped",
-    "walked", "walked in", "skipped", "blocked", "too far" or "done".
+    "refused" (the jump was made and the game did not take it), "walked", "walked in", "skipped",
+    "blocked", "too far" or "done".
 
     `hands` provides: now(), sleep(seconds), trail(kind, **data), read() -> Facts or None,
     zone_map() -> ZoneMap, step(xyz) -> arrived, walk(xyz, avoid_doors) -> outcome,
@@ -510,6 +538,13 @@ async def go(hands, target, yaw=None, purpose="move", mode=None, ledger=None, kw
         return "skipped"
     hands.trail("teleport", zone=facts.zone, start=_short(facts.here), to=_short(target),
                 distance=round(flat(facts.here, target)), purpose=purpose)
+    if purpose == "move" and facts.door_at_target and (travel.mode() if mode is None else mode) != "walk":
+        # A jump onto a zone door changes zones mid-teleport. Questing aims at the door when its
+        # quest is in the next zone: in the soak of PR #41 (2026-11-26) three of the six losses
+        # came after runs of such jumps, one zone every 24 s (17:26Z, 17:34Z, 17:42Z), and the
+        # jumps refused just before two of them were aimed at doors. Land short and walk in.
+        purpose = "door"
+        hands.trail("teleport_to_door", to=_short(target))
     ledger.see_zone(facts.zone, hands.now(), facts.loading_ended)
     _judge_last_jump(hands, ledger, facts)
     attempt = Attempt(zone=facts.zone)
@@ -579,6 +614,7 @@ async def go(hands, target, yaw=None, purpose="move", mode=None, ledger=None, kw
             if step.kind == JUMP:
                 if outcome == "refused":
                     hands.trail("teleport_outcome", outcome="refused", to=_short(step.point))
+                    return "refused"
                 return "jumped"
             attempt.hops += 1
             if outcome != "refused":
@@ -664,6 +700,10 @@ async def _land(hands, ledger, landing, door, mode, kwargs) -> str:
             return "landed"
         hands.trail("walk_in_skipped", reason="the walk did not get there", to=_short(door))
         return "walked short"
+    if done == "refused":
+        hands.trail("walk_in_skipped", reason="the landing was refused", to=_short(door))
+        ledger.failed(door, hands.now())
+        return "missed"
     if done != "jumped":
         hands.trail("walk_in_skipped", reason=f"the landing was {done}", to=_short(door))
         return done

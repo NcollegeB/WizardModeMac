@@ -976,6 +976,11 @@ class _Hands:
             facts.loading_ended = world_state.loading_ended_at()
         with contextlib.suppress(Exception):
             facts.refusals_near = refusals_near(zone, target)
+        with contextlib.suppress(Exception):
+            import zone_volumes
+            near = teleport_governor.limit("door_clearance")
+            facts.door_at_target = any(zone_volumes.is_door_name(name) and travel.flat(XYZ(cx, cy, cz), target) <= near
+                                       for name, (cx, cy, cz) in zone_volumes.volumes(zone).items())
         return facts
 
     async def zone_map(self):
