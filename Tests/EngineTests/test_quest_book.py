@@ -45,6 +45,15 @@ class PickSideQuest(unittest.TestCase):
         self.assertEqual(quest_book.world_from_zone("WizardCity/WC_Hub"), "wizard city")
         self.assertEqual(quest_book.world_from_zone("Krokotopia/KT_Hub"), "krokotopia")
 
+    def test_message_box_answers(self):
+        # Live text, 2026-11-26: the Quest Finder in Grizzleheim, and the Quest Helper's refusal.
+        words = ("not allowed", quest_book.NO_QUESTS_HERE)
+        self.assertEqual(quest_book.box_says("There are no available quests in this world.", words),
+                         quest_book.NO_QUESTS_HERE)
+        self.assertEqual(quest_book.box_says("Quest Helper is not allowed for this quest.", words), "not allowed")
+        self.assertEqual(quest_book.box_says("Are you sure you want to leave now?", words), "")
+        self.assertEqual(quest_book.box_says("", words), "")
+
     def test_clean(self):
         self.assertEqual(quest_book.clean("<center>Hey, Penny</center>"), "Hey, Penny")
 

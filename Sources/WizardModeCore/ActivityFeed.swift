@@ -284,6 +284,23 @@ public enum ActivityText {
         case "collectible_tried":
             return ActivityLine((event["taken"] as? Bool) == true ? .quest : .problem,
                                 (event["taken"] as? Bool) == true ? "Picked up the quest item" : "Quest item not picked up")
+        case "stuck_diagnosed":
+            // The stall check's diagnosis (Engine/stuck_doctor.py): the cause and the way out, in words.
+            return ActivityLine(.problem, "Stuck: " + (text("words") ?? text("cause") ?? "unknown cause"),
+                                text("objective").flatMap(cleanObjective) ?? "")
+        case "home_world_return":
+            return ActivityLine(.movement, "Going back to his side-quest world through the dorm",
+                                text("zone").flatMap(prettyZone).map { "from \($0)" } ?? "")
+        case "world_trip":
+            return ActivityLine(.movement, "Heading to \(text("name") ?? text("world").map(prettyWorld) ?? "another world") for its side quests",
+                                "the dorm, then the Spiral door")
+        case "world_trip_done":
+            return ActivityLine(.movement, "Arrived in \(text("name") ?? text("world").map(prettyWorld) ?? "the chosen world")",
+                                text("zone").flatMap(prettyZone) ?? "")
+        case "world_trip_failed":
+            return ActivityLine(.problem, "Could not reach \(text("name") ?? text("world").map(prettyWorld) ?? "the chosen world")", text("why") ?? "")
+        case "info_box_closed":
+            return ActivityLine(.engine, "Closed a message box", text("message") ?? "")
         case "released_stuck_modifiers":
             return ActivityLine(.hook, "Released a stuck modifier key",
                                 (event["keys"] as? [Any]).map { $0.compactMap(scalar).joined(separator: ", ") } ?? "")
@@ -337,6 +354,16 @@ public enum ActivityText {
     }
 
     /// "WizardCity/WC_Streets/WC_OldeTown" reads better as "Olde Town".
+    /// "Wizard City" for "WizardCity", "Dragon Spire" for "DragonSpire".
+    public static func prettyWorld(_ world: String) -> String {
+        var out = ""
+        for character in world {
+            if character.isUppercase, let previous = out.last, previous.isLowercase { out.append(" ") }
+            out.append(character)
+        }
+        return out
+    }
+
     public static func prettyZone(_ zone: String) -> String? {
         guard let last = zone.split(separator: "/").last.map(String.init), !last.isEmpty else { return nil }
         let out = ZoneName.words(last)
