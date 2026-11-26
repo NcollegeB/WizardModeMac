@@ -2939,6 +2939,7 @@ async def session(credentials) -> str:
     state.pop("loading_since", None)
     tasks = []
     lost = False
+    mac_adapter.halted["on"] = False
     try:
         state["phase"] = "attaching"
         write_status()
@@ -3082,6 +3083,7 @@ async def session(credentials) -> str:
     finally:
         # Whatever happened above, the hooks come out of the client. BaseException on
         # purpose: a cancellation arriving here must not skip the detach.
+        mac_adapter.halted["on"] = True   # nothing still running may move him once we detach
         try:
             await cancel_all(tasks + ([team_up["task"]] if team_up.get("task") else []))
         except BaseException as exc:  # noqa: BLE001
