@@ -15,7 +15,17 @@ final class EngineSession: ObservableObject {
     @Published private(set) var status: EngineStatus?
     /// How the engine is doing beyond its phase: starting, running, busy, stopping (EngineLiveness).
     @Published private(set) var liveState: EngineLiveness.State = .idle
-    @Published private(set) var running = false { didSet { if oldValue, !running { showUserSwitches() } } }
+    @Published private(set) var running = false {
+        didSet {
+            // The Mac stays awake while an engine runs (KeepAwake), and may sleep again after.
+            keepAwake.hold(running)
+            if oldValue, !running { showUserSwitches() }
+        }
+    }
+    /// True while on battery, where a closed lid still means sleep.
+    @Published private(set) var onBattery = false
+    private let keepAwake = KeepAwake()
+    private var powerCheckedAt = Date.distantPast
     @Published private(set) var message = ""
     @Published var autoLogin: Bool { didSet { UserDefaults.standard.set(autoLogin, forKey: Self.autoLoginKey) } }
     /// The screen watchdog runs in this app while the engine runs. On unless turned off.
@@ -156,6 +166,11 @@ final class EngineSession: ObservableObject {
         while !Task.isCancelled {
             refresh()
             scanCrashReports()
+            if Date().timeIntervalSince(powerCheckedAt) >= 10 {
+                powerCheckedAt = Date()
+                let battery = KeepAwake.onBattery
+                if battery != onBattery { onBattery = battery }
+            }
             if let at = restartAt, Date() >= at {
                 restartAt = nil
                 if !running { start() }
@@ -359,13 +374,9 @@ final class EngineSession: ObservableObject {
         if closed { ghostWatchUntil = Date().addingTimeInterval(180) }
     }
 
-    /// Posted through the system's script runner, which needs no permission prompt of its own.
+    /// A macOS notification. Repeats and bursts are folded (Notices, NoticeGate).
     static func notify(_ text: String) {
-        let quoted = text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        let run = Process()
-        run.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        run.arguments = ["-e", "display notification \"\(quoted)\" with title \"WizardModeMac\" sound name \"Glass\""]
-        try? run.run()
+        Notices.post(text)
     }
 
     /// Only an edit made in this window is the user's. Switches taken over from a running engine
@@ -654,6 +665,13 @@ struct EnginePanel: View {
                 Label(session.message, systemImage: "sparkles")
                     .font(Theme.body(12.5, .medium)).foregroundStyle(Theme.ink)
                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
+            if session.running, session.onBattery {
+                // The app keeps the Mac awake while the engine runs, but nothing keeps a closed lid on battery awake.
+                Label("On battery: the Mac stays awake while this runs, but closing the lid still puts it to sleep.",
+                      systemImage: "battery.50")
+                    .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.inkSoft)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if session.running {
                 Button { session.stop() } label: { Label("Stop", systemImage: "stop.fill") }
