@@ -103,6 +103,33 @@ class DisplayNames(unittest.TestCase):
         self.assertEqual(worlds.travel_zones(ZONE_MAP, ""), set())
 
 
+class WorldOrder(unittest.TestCase):
+    # Root.wad's own strings, as read on 2026-11-26 (OrderedWorlds.lang, WorldNames.lang).
+    ORDERED = {"World_1": "Wizard City", "World_10": "Avalon", "World_2": "Krokotopia", "World_3": "Marleybone",
+               "World_4": "Mooshu", "World_5": "Dragonspyre", "World_6": "Grizzleheim"}
+    NAMES = {"WizardCity": "Wizard City", "Krokotopia": "Krokotopia", "Marleybone": "Marleybone", "MooShu": "MooShu",
+             "DragonSpire": "Dragonspyre", "Grizzleheim": "Grizzleheim", "Avalon": "Avalon", "Crafting": "Crafting",
+             "G14_DM": "Castle Darkmoor"}
+
+    def test_story_order_and_zone_keys(self):
+        self.assertEqual(worlds.ordered_worlds(self.ORDERED, self.NAMES)[:5],
+                         [("WizardCity", "Wizard City"), ("Krokotopia", "Krokotopia"), ("Marleybone", "Marleybone"),
+                          ("MooShu", "MooShu"), ("DragonSpire", "Dragonspyre")])
+        self.assertEqual(worlds.ordered_worlds(self.ORDERED, self.NAMES)[-1], ("Avalon", "Avalon"))   # World_10 after World_6
+
+    def test_only_keys_that_zones_start_with(self):
+        got = worlds.ordered_worlds(self.ORDERED, self.NAMES, zone_prefixes={"WizardCity", "Krokotopia"})
+        self.assertEqual([key for key, _ in got], ["WizardCity", "Krokotopia"])
+
+    def test_spiral_doors(self):
+        lines = ["WORLD - WizardCity", "ZONEDOOR;100;100;100;WizardCity/WC_Ravenwood_Teleporter",
+                 "NPC;1;2;3;WizardCity/WC_Hub", "ZONEDOOR;9.9;-81.2;134.3;Krokotopia/KT_WorldTeleporter"]
+        self.assertEqual(worlds.spiral_door_zones(lines), {"WizardCity": "WizardCity/WC_Ravenwood_Teleporter",
+                                                           "Krokotopia": "Krokotopia/KT_WorldTeleporter"})
+        self.assertEqual(worlds.spiral_door_spot(lines, "Krokotopia"), (9.9, -81.2, 134.3, "Krokotopia/KT_WorldTeleporter"))
+        self.assertIsNone(worlds.spiral_door_spot(lines, "MooShu"))
+
+
 def _navigator_data():
     for base in (os.environ.get("DEIMOS_SRC"), os.path.join(ROOT, ".build", "deimos-src"),
                  os.path.join(ROOT, "..", "WizardModeMac", ".build", "deimos-src")):
@@ -132,6 +159,11 @@ class TheShippedNavigatorData(unittest.TestCase):
         for world, _zone, name in entries:
             found = worlds.zone_for_place(entries, world, name)
             self.assertEqual(worlds.world_of(found), world, name)
+
+    def test_every_first_arc_world_has_a_spiral_door(self):
+        doors = worlds.spiral_door_zones(self.lines("uniqueObjectLocations.txt"))
+        for key in ("WizardCity", "Krokotopia", "Marleybone", "MooShu", "DragonSpire"):
+            self.assertTrue(doors.get(key, "").startswith(key + "/"), key)
 
     def test_the_map_knows_krokotopia(self):
         zones = worlds.travel_zones(self.lines("zoneMap.txt"), "Krokotopia")
@@ -283,6 +315,17 @@ class TheInstalledGame(unittest.TestCase):
             self.assertIn("<m_sName>subscribeBG</m_sName>", text, name)
             self.assertIn("<m_sName>btnNoThanks</m_sName>", text, name)
             self.assertIn("<m_sName>btnAccessPass</m_sName>", text, name)
+
+    def test_the_world_order_is_the_games_own(self):
+        import gear_data
+        root = gear_data.Wad(os.path.join(_game_data(), "Root.wad"))
+        try:
+            ordered, names = _lang(root, "OrderedWorlds"), _lang(root, "WorldNames")
+        finally:
+            root.close()
+        # (A world's zone files arrive only once it is visited, so they cannot tell which keys are real.)
+        got = worlds.ordered_worlds(ordered, names)
+        self.assertEqual([key for key, _ in got[:5]], ["WizardCity", "Krokotopia", "Marleybone", "MooShu", "DragonSpire"])
 
     def test_the_wall_text_is_the_games_own(self):
         import gear_data

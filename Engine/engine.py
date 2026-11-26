@@ -66,6 +66,8 @@ import stuck_policy  # noqa: E402
 import idle_policy  # noqa: E402
 import window_sweep  # noqa: E402
 import quest_book  # noqa: E402
+import home_world  # noqa: E402
+import stuck_doctor  # noqa: E402
 import zone_volumes  # noqa: E402
 import auto_equip  # noqa: E402
 import deck_update  # noqa: E402
@@ -119,6 +121,9 @@ parser.add_argument("--no-team-up-always", dest="team_up_always", action="store_
                     help="use Team Up only as a rematch after a loss (if that option is on)")
 parser.add_argument("--stay-in-world", action="store_true",
                     help="side quests of the world he is in; never the main quest out of it (quest_book.py)")
+parser.add_argument("--stay-world", default="", metavar="WORLD",
+                    help="with --stay-in-world: the world to stay in (a zone path's first part, e.g. Krokotopia); "
+                         "he is taken there and back there. Empty: the world he is in")
 parser.add_argument("--team-up-lost-to", metavar="OBJECTIVE",
                     help="count a loss on this objective that happened before the engine attached")
 parser.add_argument("--travel-mode", choices=travel.MODES, default=travel.DEFAULT,
@@ -159,7 +164,8 @@ flags.update(spellTraining=args.spell_training, spellTrainingDryRun=not args.spe
 # Auto equip (auto_equip.py). Off unless asked for, and a dry run that only reports unless
 # --auto-equip-live is given or the control file says so.
 flags.update(autoEquip=args.auto_equip, autoEquipDryRun=not args.auto_equip_live)
-settings = {"combatMode": args.combat_mode, "travelMode": args.travel_mode}   # non-toggle choices from the front end
+settings = {"combatMode": args.combat_mode, "travelMode": args.travel_mode,   # non-toggle choices from the front end
+            "stayWorld": args.stay_world or ""}
 
 
 def apply_travel_mode(name) -> bool:
@@ -266,6 +272,11 @@ def read_control(client):
     if isinstance(way, str) and way in travel.MODES and way != settings["travelMode"]:
         apply_travel_mode(way)
         emit("travel_mode", mode=way)
+    chosen = wanted.get("stayWorld")
+    if isinstance(chosen, str) and chosen != settings["stayWorld"] and (not chosen or chosen in world_keys()):
+        settings["stayWorld"] = chosen
+        home_world.save(HOME_WORLD, None)   # a chosen world replaces any "taken out of" record
+        emit("stay_world", world=chosen)
     changed = {k: bool(wanted[k]) for k in flags if k in wanted and bool(wanted[k]) != flags[k]}
     if changed:
         flags.update(changed)
@@ -484,11 +495,11 @@ async def safe_wisps(sprinter, health, maximum, mana, max_mana):
     return await sprinter.find_safe_entities_from(found) if found else []
 
 
-async def go_to_dorm(client, health):
+async def go_to_dorm(client, health, why="health_go_to_dorm"):
     """The game's own dorm teleport: out of wherever this is, into a zone with no mobs."""
     recovery["dorm_tried"] = time.time()
     zone = await client.zone_name()
-    emit("health_go_to_dorm", health=health, zone=zone)
+    emit(why, health=health, zone=zone)
     await click_window_by_path(client, DORM_BUTTON, True)
     for _ in range(40):
         await asyncio.sleep(0.5)
@@ -519,6 +530,8 @@ async def go_to_safety(client, health, from_the_hub_too=False):
     zone = await client.zone_name()
     if worlds.same_world(zone, DORM) or not worlds.world_of(zone):
         await go_to_dorm(client, health)
+    elif await taken_out_of_home_world(client) and await go_back_to_home_world(client):
+        pass   # a dialogue took him out of his side-quest world (home_world.py): home first
     elif from_the_hub_too or zone != recovery.get("hub_zone"):
         await go_to_hub(client, health)
     else:
@@ -1082,6 +1095,7 @@ async def travel_to_quest_zone(client, objective):
     target = worlds.zone_for_place(display_zones(), worlds.world_of(zone), place)
     if target is None:
         emit("travel_to_quest_zone_unknown", place=place, zone=zone)
+        state["travel_unknown"] = {"place": place, "at": time.time()}
         return
     if flags.get("stayInWorld") and target in _load_json(WALLED_ZONES, []):
         # A zone known to be behind the paywall: no trip there. The side quest that leads
@@ -2655,6 +2669,8 @@ async def close_spiral_map(client) -> bool:
     questing off, the map is theirs and is left alone (unless the engine pressed X just now)."""
     if not flags["questing"] and time.time() - mac_adapter.last_key_at("X") > 15:
         return False
+    if state.get("world_trip"):
+        return False   # the trip to the chosen world uses the map (world_trip)
     if not await is_visible_by_path(client, SPIRAL_MAP_GO):
         return False
     await click_window_by_path(client, SPIRAL_MAP_EXIT)
@@ -2738,7 +2754,9 @@ async def popup_loop(client):
         if flags["questing"] and flags.get("stayInWorld") and time.time() - state.get("world_checked", 0) >= 5:
             state["world_checked"] = time.time()
             with contextlib.suppress(Exception):
-                if await objective_outside_world(client):
+                if await taken_out_of_home_world(client) and await go_back_to_home_world(client):
+                    pass   # home first: side quests are wanted in the world he was taken from
+                elif await objective_outside_world(client):
                     # The game tracks the main quest again after each side quest; with the
                     # main quest in another world he walked back to the Spiral door every
                     # time (user, 2026-11-26: "switch off the main quest"). Switch at once.
@@ -2801,6 +2819,16 @@ async def popup_loop(client):
             if social and decline:
                 await client.mouse_handler.click_window(decline[0])
                 emit("invitation_declined", message=message[:200], button=decline[2], buttons=labels)
+                await asyncio.sleep(1)
+            elif (len(buttons) == 1 and buttons[0][2].strip().lower() in window_sweep.OK_LABELS
+                  and not quest_book.busy["on"]):
+                # Information only, nothing to choose. The Quest Finder's "There are no
+                # available quests in this world." stayed up, and while a box is up the game
+                # ignores the dorm button (user, 2026-11-26: "please hit the ok or exit out of
+                # the text box"). The quest book reads its own boxes, so not while it is busy.
+                await client.mouse_handler.click_window(buttons[0][0])
+                emit("info_box_closed", message=message[:200], button=buttons[0][2])
+                reported = None
                 await asyncio.sleep(1)
             elif (message, tuple(labels)) != reported:
                 reported = (message, tuple(labels))
@@ -2910,6 +2938,18 @@ async def watch_for_stall(client, now):
                  text="Still stuck after several restarts. He may need a hand." if failed
                  else "Stuck, restarting questing, combat and dialogue")
     state["progress_at"] = state["quest_progress_at"] = state["objective_since"] = clock
+    # What stopped him, before anything is restarted (stuck_doctor.py; user, 2026-11-26: "figure
+    # out if he gets stuck what happened" "and how he can get back").
+    diagnosis = {"cause": "unknown", "action": "restart_loops", "words": reason}
+    facts = {}
+    with contextlib.suppress(Exception):
+        facts = await asyncio.wait_for(stall_facts(client, now, reason, stuck["count"]), 10)
+        diagnosis = stuck_doctor.diagnose(facts)
+    emit("stuck_diagnosed", cause=diagnosis["cause"], action=diagnosis["action"], words=diagnosis["words"],
+         stalls=stuck["count"], zone=now.get("zone"), objective=(objective or "")[:100])
+    record_incident("stuck", "Stuck: " + diagnosis["words"], cause=diagnosis["cause"], action=diagnosis["action"],
+                    reason=reason, stalls=stuck["count"], zone=now.get("zone") or "", objective=(objective or "")[:120],
+                    **{k: facts[k] for k in FACTS_LOGGED if k in facts}, lines=mac_adapter.last_actions())
     action = stuck_policy.escalation(stuck["count"], flags["restartFrozenGame"] and bool(state.get("autoLogin")),
                                      stuck["game_restarts"])
     if action == "restart_game":
@@ -2928,27 +2968,157 @@ async def watch_for_stall(client, now):
         return
     state["restart_loops"] = {"reason": reason, "attempt": stuck["count"], "seconds": round(max(idle, circling, looping))}
     where = (objective or "").split("<")[0].strip() or "his current objective"
-    if stuck["count"] == 1:
-        notify(f"Your wizard stopped making progress on \u201c{where}\u201d. Restarting questing, combat and dialogue.")
-    elif failed and not was_failed:
-        notify(f"Your wizard is still stuck on \u201c{where}\u201d after {STUCK_RESTARTS_BEFORE_FAILED} restarts. He may need a hand.")
+    if failed and not was_failed:
+        notify(f"Your wizard is still stuck on \u201c{where}\u201d after {STUCK_RESTARTS_BEFORE_FAILED} restarts "
+               f"({diagnosis['words']}). He may need a hand.")
+    elif not failed:
+        notify(f"Your wizard got stuck on \u201c{where}\u201d: {diagnosis['words']}.")
     emit("stalled", zone=now.get("zone"), objective=now.get("objective"), battle=now.get("battle"),
          failed=failed, **state["restart_loops"])
-    if (flags.get("stayInWorld") and flags["questing"] and stuck["count"] >= STALLS_BEFORE_NEW_SIDE_QUEST
-            and not now.get("battle") and not state.get("side_quest_after_stall")):
-        # Side questing (user, 2026-11-26: "will it switch side quests if it cannot
-        # progress"): a second stall on the same step drops this side quest (it is
-        # remembered, as walled ones are) and another one is tracked.
-        state["side_quest_after_stall"] = asyncio.create_task(_switch_after_stall(client, objective))
+    if diagnosis["action"] != "restart_loops" and not now.get("battle") and not state.get("doctor_task"):
+        # The way out that fits the cause, once the loops have restarted. (Side questing's
+        # "switch side quests if it cannot progress" is one of them: a side quest step that
+        # stalls twice is dropped for another.)
+        state["doctor_task"] = asyncio.create_task(contained(doctor_action(client, diagnosis, objective)), name="stuck doctor")
 
 
 STALLS_BEFORE_NEW_SIDE_QUEST = 2
+# What the incident log keeps of a stall's facts (stuck_doctor.py), besides the last actions.
+FACTS_LOGGED = ("world", "home_world", "goal_worlds", "goal_zones", "mainline", "activity", "box_text", "box_buttons",
+                "windows", "loading", "dialogue", "dead_end", "finder_empty", "place_unknown", "stay_in_world")
+
+
+async def read_message_box(client):
+    """(text, [(window, label)]) of the message box that is up, or ("", [])."""
+    boxes = [box for box in await client.root_window.get_windows_with_name("MessageBoxModalWindow") if await box.is_visible()]
+    if not boxes:
+        return "", []
+    texts, buttons, pending = [], [], [boxes[0]]
+    while pending and len(texts) < 60:
+        window = pending.pop()
+        for child in await window.children():
+            if not await child.is_visible():
+                continue
+            name, text = await child.name(), ""
+            with contextlib.suppress(Exception):
+                text = (await child.maybe_text()).replace("<center>", "").replace("</center>", "").strip()
+            if name in ("leftButton", "rightButton", "centerButton") or name.lower().endswith(("btn", "button")):
+                buttons.append((child, text or name))
+            elif text:
+                texts.append(text)
+            pending.append(child)
+    return " ".join(texts), buttons
+
+
+async def tracked_quest_facts(client) -> dict:
+    """The tracked quest's mainline flag and the zones of its open goals (quest data)."""
+    out = {}
+    with contextlib.suppress(Exception):
+        registry = await client.character_registry()
+        quest = (await (await client.quest_manager()).quest_data()).get(await registry.active_quest_id())
+        if quest is not None:
+            with contextlib.suppress(Exception):
+                out["mainline"] = bool(await quest.mainline())
+            zones = []
+            for goal in (await quest.goal_data()).values():
+                with contextlib.suppress(Exception):
+                    if not await goal.goal_status():
+                        zone = await goal.goal_destination_zone()
+                        if zone:
+                            zones.append(zone)
+            out["goal_zones"] = zones
+            out["goal_worlds"] = sorted({worlds.world_of(z) for z in zones if worlds.world_of(z)})
+    return out
+
+
+async def stall_facts(client, now, reason, stalls) -> dict:
+    """What the game shows at a stall, for stuck_doctor.diagnose and the incident log."""
+    zone = now.get("zone") or await client.zone_name() or ""
+    objective = now.get("objective") or state.get("quest_objective") or ""
+    facts = {"zone": zone, "world": worlds.world_of(zone), "home_world": home_world_name(),
+             "stay_in_world": bool(flags.get("stayInWorld")), "questing": bool(flags["questing"] or state.get("hunt_task")),
+             "battle": bool(now.get("battle")), "objective": objective, "reason": reason, "stalls": stalls}
+    with contextlib.suppress(Exception):
+        facts["loading"] = bool(await client.is_loading())
+    with contextlib.suppress(Exception):
+        facts["dialogue"] = bool(await is_visible_by_path(client, advance_dialog_path))
+    with contextlib.suppress(Exception):
+        facts.update(await tracked_quest_facts(client))
+    with contextlib.suppress(Exception):
+        facts["activity"] = await tracked_quest_activity(client)
+    with contextlib.suppress(Exception):
+        text, buttons = await read_message_box(client)
+        if text or buttons:
+            facts["box_text"], facts["box_buttons"] = text[:200], [label for _window, label in buttons]
+    with contextlib.suppress(Exception):
+        facts["windows"] = [w["name"] for w in await window_sweep.open_windows(client.root_window)]
+    target = arrowless_target(objective)
+    facts["dead_end"] = bool(target and target in finder_dead_ends())
+    facts["finder_empty"] = time.time() - state.get("finder_empty_at", 0) < 600
+    unknown = state.get("travel_unknown") or {}
+    if unknown.get("place") and time.time() - unknown.get("at", 0) < 900 and unknown["place"] in step_key(objective):
+        facts["place_unknown"] = unknown["place"]
+    return facts
+
+
+async def doctor_action(client, diagnosis, objective):
+    """Carry out stuck_doctor's way out, after the loops have restarted."""
+    try:
+        await asyncio.sleep(3)
+        action = diagnosis["action"]
+        emit("stuck_action", action=action, cause=diagnosis["cause"])
+        if action == "close_box":
+            text, buttons = await read_message_box(client)
+            ok = next((w for w, label in buttons if label.strip().lower() in window_sweep.OK_LABELS), None)
+            if ok is not None and len(buttons) == 1:
+                await client.mouse_handler.click_window(ok)
+                emit("info_box_closed", message=text[:200], button="OK")
+        elif action == "decline_box":
+            text, buttons = await read_message_box(client)
+            no = next((w for w, label in buttons if label.strip().lower() in stuck_doctor.DECLINE_LABELS), None)
+            if no is not None:
+                await client.mouse_handler.click_window(no)
+                emit("box_declined", message=text[:200])
+        elif action == "report_box":
+            notify("A message box is waiting for an answer the engine does not give: "
+                   f"\u201c{(diagnosis.get('words') or '')[:120]}\u201d. He may need a hand.")
+        elif action == "close_windows":
+            if await menu_left_open(client):
+                await close_open_windows(client)
+        elif action == "go_home":
+            state["home_return_tried"] = 0
+            await go_back_to_home_world(client)
+        elif action == "switch_side_quest":
+            await _switch_after_stall(client, objective)
+        elif action == "find_quest":
+            state["side_quest_tried"] = 0
+            await _side_quest_instead(client, after_wall=True)
+        elif action == "reset_position":
+            state["reset_position"] = True
+    finally:
+        state["doctor_task"] = None
+
+
+GIVEN_UP = os.path.join(os.path.dirname(args.stop), "given-up-steps.json")
+
+
+def step_key(objective) -> str:
+    """An objective without its layout tags, for comparing."""
+    return (objective or "").split("<")[0].strip().lower()
+
+
+def given_up_steps() -> list:
+    """Side quest steps dropped after stalls. The hunt counted the one just dropped as a new
+    quest when the game tracked it again (2026-11-26 10:17Z, "Read The History of Magic")."""
+    return _load_json(GIVEN_UP, [])
 
 
 async def _switch_after_stall(client, objective):
     try:
         await asyncio.sleep(3)   # the loops restart first
         emit("side_quest_given_up", objective=(objective or "")[:100], stalls=stuck["count"])
+        if step_key(objective):
+            _save_json(GIVEN_UP, sorted(set(given_up_steps() + [step_key(objective)])))
         target = arrowless_target(objective or "")
         if target:   # if the Quest Finder sent him here, it is a dead end too
             _save_json(FINDER_DEAD_ENDS, sorted(set(finder_dead_ends() + [target])))
@@ -3015,6 +3185,8 @@ async def watchdog(client):
         if world and world != state.get("world"):
             if state.get("world"):
                 emit("world_changed", before=state["world"], after=world, zone=now["zone"])
+            with contextlib.suppress(Exception):
+                note_world(state.get("world"), world)
             state["world"] = world
         if "read_error" not in now:
             with contextlib.suppress(Exception):
@@ -3250,6 +3422,375 @@ def walled_quests() -> list:
     return []
 
 
+HOME_WORLD = os.path.join(os.path.dirname(args.stop), "home-world.json")
+WORLD_LIST = os.path.join(os.path.dirname(args.stop), "worlds.json")
+# The worlds offered in the app's world list, in the game's own story order (OrderedWorlds.lang):
+# the first story arc's five for now (user, 2026-11-26: "for now just focus on everything act 1").
+FIRST_ARC_WORLDS = 5
+
+
+def world_list() -> list:
+    """[(key, name)] of the worlds side questing can be pointed at: the game's ordered worlds
+    (Root.wad's OrderedWorlds.lang and WorldNames.lang) that the navigator has a Spiral door
+    for, first arc only."""
+    if "world_list" not in state:
+        found = []
+        with contextlib.suppress(Exception):
+            doors = worlds.spiral_door_zones(navigator_data("uniqueObjectLocations.txt"))
+            found = worlds.ordered_worlds(zone_volumes.lang_table("OrderedWorlds"), zone_volumes.lang_table("WorldNames"),
+                                          set(doors))[:FIRST_ARC_WORLDS]
+        state["world_list"] = found
+    return state["world_list"]
+
+
+def world_keys() -> list:
+    return [key for key, _name in world_list()]
+
+
+def write_world_list():
+    """run/worlds.json, for the app's world menu next to "Side quests in this world only"."""
+    with contextlib.suppress(Exception):
+        tmp = WORLD_LIST + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"worlds": [{"key": key, "name": name} for key, name in world_list()]}, f)
+        os.replace(tmp, WORLD_LIST)
+
+
+def chosen_world() -> str:
+    """The world picked in the app's menu ("" for the world he is in)."""
+    return settings.get("stayWorld") or ""
+
+
+def staying_in_world() -> bool:
+    """Side quests in this world only, with the engine in charge of where he goes (questing,
+    the hunt for new quests or a trip to the chosen world, which turn questing off while they run)."""
+    return bool(flags.get("stayInWorld") and (flags["questing"] or state.get("hunt_task") or state.get("world_trip")))
+
+
+def home_world_name() -> str:
+    """The world side questing belongs in: the one chosen in the app, else the one a dialogue
+    took him out of (home_world.py), else "" (wherever he is)."""
+    return chosen_world() or (home_world.load(HOME_WORLD) or {}).get("home", "")
+
+
+def world_words(world) -> str:
+    """"Wizard City" for "WizardCity": the game's own name when it has one."""
+    shown = dict(world_list()).get(world) if world else None
+    return shown or quest_book.world_from_zone((world or "") + "/").title() or "another world"
+
+
+def chosen_world_label():
+    """The chosen world as the quest book writes it ("krokotopia"), or None for the book's own."""
+    return world_words(chosen_world()).lower() if chosen_world() else None
+
+
+def note_world(before, after):
+    """Keep the pull record (home_world.py) with each new world the main loop sees."""
+    record = home_world.load(HOME_WORLD)
+    if chosen_world():
+        new = None   # a chosen world is home whatever took him where
+    elif before is None:
+        new = home_world.at_start(record, after)
+    elif staying_in_world():
+        new = home_world.after_change(record, before, after)
+    else:
+        new = None   # the player, or the main quest across worlds, chose this one
+    if new == record:
+        return
+    home_world.save(HOME_WORLD, new)
+    if new:
+        emit("taken_out_of_home_world", home=new["home"], into=new["into"])
+    else:
+        emit("home_world_record_cleared", home=record["home"], world=after)
+
+
+async def close_info_box(client) -> str:
+    """Close a message box whose only button is OK; returns its text ("" if there was none)."""
+    if quest_book.busy["on"]:
+        return ""
+    base = quest_book.NO_HELPER_BOX + ["AdjustmentWindow", "Layout"]
+    ok = base + ["rightButton"]
+    if not await is_visible_by_path(client, ok):
+        return ""
+    for other in ("leftButton", "centerButton"):
+        if await is_visible_by_path(client, base + [other]):
+            return ""
+    if (await quest_book.text_at(client, ok)).strip().lower() not in window_sweep.OK_LABELS:
+        return ""
+    text = await quest_book.text_at(client, quest_book.NO_HELPER_TEXT) or "a message box"
+    await click_window_by_path(client, ok)
+    await asyncio.sleep(1)
+    return text
+
+
+async def taken_out_of_home_world(client) -> bool:
+    """True when side questing belongs in another world than the one he is in."""
+    if not staying_in_world():
+        return False
+    world = worlds.world_of(await client.zone_name() or "")
+    if not world:
+        return False   # loading: not judged
+    if chosen_world():
+        return world != chosen_world()
+    return home_world.away(home_world.load(HOME_WORLD), world)
+
+
+async def go_back_to_home_world(client) -> bool:
+    """Take him to the world side questing belongs in: the dorm for Wizard City, the dorm and
+    then the Spiral door for any other (user, 2026-11-26: "use the dorm and then ..."; "what if
+    I want krokotopia"). True while that is under way (or was just tried)."""
+    home = home_world_name()
+    if not home or state.get("home_return_busy"):
+        return bool(home)
+    if state.get("world_trip"):
+        return True
+    state["home_return_busy"] = True
+    try:
+        zone = await client.zone_name()
+        if time.time() - state.get("home_return_tried", 0) < 60 or not await is_free(client):
+            return True   # just sent, or busy (a duel, a dialogue): the next look tries again
+        state["home_return_tried"] = time.time()
+        # While any message box is up the game ignores the dorm button (2026-11-26 10:05Z: the
+        # Quest Finder's "no available quests" box was still up and two dorm clicks did nothing).
+        closed = await close_info_box(client)
+        if closed:
+            emit("info_box_closed", message=closed[:200], button="OK")
+        into = worlds.world_of(zone or "")
+        if state.get("world_trip_wait_zone"):
+            if state["world_trip_wait_zone"] == zone:
+                return False   # a dungeon he is finishing first (world_trip)
+            state["world_trip_wait_zone"] = None
+        if home != worlds.world_of(DORM):
+            if world_trip_paused(home):
+                return False   # trips there failed: side quests where he is for now
+            state["world_trip"] = home
+            state["world_trip_task"] = asyncio.create_task(contained(world_trip(client, home)), name="world trip")
+            return True
+        if state.get("home_return_told") != into:
+            state["home_return_told"] = into
+            notify(f"Your wizard is in {world_words(into)}; his side quests are in {world_words(home)}. Taking him there.")
+        await go_to_dorm(client, await client.stats.current_hitpoints(), why="home_world_return")
+        return True
+    finally:
+        state["home_return_busy"] = False
+
+
+SPIRAL_MAP = ["WorldView", "", "messageBoxBG"]   # the Spiral door's world map (SPIRAL_MAP_GO's parents)
+WORLD_TRIP_TRIES = 3       # trips in a row before side questing goes on where he is for a while
+WORLD_TRIP_PAUSE = 600
+
+
+def world_trip_paused(world) -> bool:
+    """True after WORLD_TRIP_TRIES failed trips to `world`, for WORLD_TRIP_PAUSE seconds: side
+    questing then goes on where he is (the user: never stop on a failure)."""
+    tries = state.setdefault("world_trip_tries", {})
+    if tries.get(world, 0) < WORLD_TRIP_TRIES:
+        return False
+    if time.time() - state.get("world_trip_failed_at", 0) > WORLD_TRIP_PAUSE:
+        tries[world] = 0
+        return False
+    return True
+
+
+async def world_trip(client, world):
+    """To `world` through Wizard City: the dorm (from any world), out of it, the navigator to the
+    zone of Wizard City's Spiral door (wizsprinter's uniqueObjectLocations.txt), the door, the
+    world's button on its map ("wbtn" + the world's key, as the game names them) and Teleport.
+    Questing waits meanwhile and comes back on whatever ends the trip."""
+    flags["questing"] = client.questing_status = False
+    tries = state.setdefault("world_trip_tries", {})
+    tries[world] = tries.get(world, 0) + 1
+
+    async def in_a_dungeon() -> bool:
+        """"If you leave a Dungeon you will lose all your progress in the Dungeon...": No, and the
+        trip waits until he is out of it (2026-11-26 10:37Z, Golem Tower)."""
+        text, buttons = "", []
+        with contextlib.suppress(Exception):
+            text, buttons = await read_message_box(client)
+        if "dungeon" not in text.lower():
+            return False
+        no = next((w for w, label in buttons if label.strip().lower() in stuck_doctor.DECLINE_LABELS), None)
+        if no is not None:
+            await client.mouse_handler.click_window(no)
+        state["world_trip_wait_zone"] = started_in
+        tries[world] -= 1
+        emit("world_trip_waits", world=world, name=world_words(world), why="in a dungeon; the trip starts once he is out",
+             zone=started_in)
+        return True
+
+    async def fail(why):
+        if await in_a_dungeon():
+            return
+        state["world_trip_failed_at"] = time.time()
+        emit("world_trip_failed", world=world, name=world_words(world), why=why, zone=await client.zone_name(), attempt=tries[world])
+        if tries[world] >= WORLD_TRIP_TRIES:
+            notify(f"Your wizard could not get to {world_words(world)} ({why}). He does side quests where he is "
+                   f"and tries again in {WORLD_TRIP_PAUSE // 60} minutes.")
+
+    started_in = await client.zone_name() or ""
+    try:
+        emit("world_trip", world=world, name=world_words(world), zone=started_in, attempt=tries[world])
+        if tries[world] == 1:
+            notify(f"Taking your wizard to {world_words(world)} for its side quests: the dorm, then the Spiral door.")
+        here = await client.zone_name() or ""
+        doors = worlds.spiral_door_zones(navigator_data("uniqueObjectLocations.txt"))
+        start_door = doors.get(worlds.world_of(DORM), "")
+        if worlds.world_of(here) != worlds.world_of(DORM) or (here != start_door and spell_training._doors().route(here, start_door) is None):
+            # Any world's dorm button leads to Wizard City, and from a zone with no known doors
+            # to the Spiral door (a building, a cave, a dungeon) the dorm is the way out.
+            await close_info_box(client)
+            await go_to_dorm(client, await client.stats.current_hitpoints(), why="world_trip_dorm")
+            if await in_a_dungeon():
+                return
+        for _ in range(60):
+            if not await client.is_loading():
+                break
+            await asyncio.sleep(0.5)
+        if await client.zone_name() == DORM:
+            await asyncio.sleep(3)
+            await leave_dorm(client)
+            for _ in range(80):
+                if await client.zone_name() not in (DORM, None) and not await client.is_loading():
+                    break
+                await asyncio.sleep(0.5)
+        here = await client.zone_name() or ""
+        spot = worlds.spiral_door_spot(navigator_data("uniqueObjectLocations.txt"), worlds.world_of(here))
+        if spot is None:
+            return await fail("no Spiral door known in " + world_words(worlds.world_of(here)))
+        x, y, z, door_zone = spot
+        if here != door_zone:
+            # The doors spell training walks (door_map.py: named doors, the navigator's gates and
+            # doors seen). wizsprinter's navigator, asked for the Spiral door's room from
+            # Ravenwood, went out to the Commons instead and stood there (2026-11-26 10:30Z).
+            here = await _through_doors(client, here, door_zone)
+        if here != door_zone:
+            from wizwalker.extensions.wizsprinter.wiz_navigator import toZone
+            previous_teleport = client.__dict__.get("teleport")
+            client.teleport = walking_teleport(client)
+            try:
+                await asyncio.wait_for(toZone([client], door_zone), 300)
+            except Exception as exc:  # noqa: BLE001
+                emit("world_trip_navigator", error=type(exc).__name__)
+            finally:
+                if previous_teleport is None:
+                    client.__dict__.pop("teleport", None)
+                else:
+                    client.teleport = previous_teleport
+            await asyncio.sleep(3)
+        if await client.zone_name() != door_zone:
+            return await fail("did not reach the Spiral door's room")
+        if not await _open_spiral_map(client, x, y, z):
+            return await fail("the Spiral door's map did not open")
+        if not await _pick_world_on_map(client, world):
+            with contextlib.suppress(Exception):
+                await click_window_by_path(client, SPIRAL_MAP_EXIT)
+            return await fail("the world is not on the Spiral door's map")
+        await click_window_by_path(client, SPIRAL_MAP_GO)
+        for _ in range(120):
+            await asyncio.sleep(0.5)
+            if worlds.world_of(await client.zone_name() or "") == world and not await client.is_loading():
+                emit("world_trip_done", world=world, name=world_words(world), zone=await client.zone_name())
+                tries[world] = 0
+                return
+        return await fail("no arrival after Teleport")
+    finally:
+        state["world_trip"] = None
+        state["home_return_tried"] = time.time()
+        flags["questing"] = True
+        with contextlib.suppress(Exception):
+            client.questing_status = True
+
+
+async def _through_doors(client, here, goal) -> str:
+    """Walk the known doors from `here` to `goal` (door_map.py, as spell training does); the zone
+    he ends in."""
+    doors = spell_training._doors()
+    route = doors.route(here, goal) or []
+    game = spell_training.Game(client)
+    for door in route:
+        if door["from"] != here:
+            break
+        arrived = await game.through_door(door["spot"], here, doors.front(door))
+        emit("world_trip_door", zone=here, to=door["to"], arrived=arrived, source=door["source"])
+        if arrived != door["to"]:
+            break
+        here = arrived
+    return await client.zone_name() or here
+
+
+async def _spiral_door_here(client):
+    """Where the Spiral door stands in this zone: the game object named for the Universe
+    Teleport (each door room's own data says "Universe Teleport instance"), or None."""
+    for entity in await client.get_base_entity_list():
+        with contextlib.suppress(Exception):
+            name = (await entity.object_name() or "").lower()
+            if "universe" in name and "teleport" in name:
+                return await entity.location()
+    return None
+
+
+async def _open_spiral_map(client, x, y, z) -> bool:
+    """Stand at the Spiral door and press X until its world map shows. The door is looked up
+    in the zone; the navigator's spot for it is the fallback."""
+    if await is_visible_by_path(client, SPIRAL_MAP_GO):
+        return True
+    door = None
+    with contextlib.suppress(Exception):
+        door = await _spiral_door_here(client)
+    if door is not None:
+        here = await client.body.position()
+        d = max(((here.x - door.x) ** 2 + (here.y - door.y) ** 2) ** 0.5, 1.0)
+        x, y, z = door.x + (here.x - door.x) * 150 / d, door.y + (here.y - door.y) * 150 / d, door.z
+    emit("spiral_door_approach", found=door is not None, at=f"({x:.0f},{y:.0f},{z:.0f})")
+    with contextlib.suppress(Exception):
+        await client.teleport(XYZ(x, y, z))
+    await asyncio.sleep(2)
+    for _ in range(5):
+        if not await is_visible_by_path(client, ["WorldView", "NPCRangeWin"]):
+            with contextlib.suppress(Exception):
+                await client.goto(x, y)
+            await asyncio.sleep(1)
+        await client.send_key(Keycode.X, 0.1)
+        for _ in range(6):
+            await asyncio.sleep(0.5)
+            if await is_visible_by_path(client, SPIRAL_MAP_GO):
+                return True
+    return False
+
+
+async def _map_windows(client, name) -> list:
+    """Visible windows called `name` inside the Spiral door's map."""
+    found = []
+    top = await get_window_from_path(client.root_window, SPIRAL_MAP)
+    pending = [top] if top else []
+    while pending and len(found) < 20:
+        window = pending.pop()
+        for child in await window.children():
+            with contextlib.suppress(Exception):
+                if not await child.is_visible():
+                    continue
+                if await child.name() == name:
+                    found.append(child)
+                pending.append(child)
+    return found
+
+
+async def _pick_world_on_map(client, world) -> bool:
+    """Click the world's own button on the map ("wbtnKrokotopia"), turning pages as needed."""
+    for _page in range(6):
+        buttons = await _map_windows(client, "wbtn" + world)
+        if buttons:
+            await client.mouse_handler.click_window(buttons[0])
+            await asyncio.sleep(0.6)
+            return True
+        pages = await _map_windows(client, "rightButton")
+        if not pages:
+            return False
+        await client.mouse_handler.click_window(pages[0])
+        await asyncio.sleep(0.6)
+    return False
+
+
 async def tracked_goal_worlds(client) -> set:
     """The worlds of the tracked quest's open goals, from the game's own quest data (each goal
     carries its destination zone, e.g. "Krokotopia/KT_Pyramid/KT_AltarOfKings"); empty when
@@ -3323,6 +3864,11 @@ async def _side_quest_instead(client=None, after_wall=False):
         await asyncio.sleep(0.5)
     if time.time() - state.get("side_quest_switched", 0) < 30 or state.get("hunt_task"):
         return True   # just switched, or out finding new quests: no stop
+    first = client or next(iter(state.get("clients", [])), None)
+    if first is not None and await taken_out_of_home_world(first) and await go_back_to_home_world(first):
+        # Taken to another world by a dialogue: its Quest Finder has nothing for him
+        # (2026-11-26, Grizzleheim). Home first; the side quest is picked there.
+        return True
     if not after_wall and time.time() - state.get("side_quest_tried", 0) < 30:
         return False
     state["side_quest_lock"] = True
@@ -3332,10 +3878,18 @@ async def _side_quest_instead(client=None, after_wall=False):
             before = await read_objective(client) or ""
             read: list = []
             refused: list = []
+            finder: list = []
             picked = await asyncio.wait_for(quest_book.track_side_quest(
-                client, skip=walled_quests(), skip_tracked=True, seen_out=read, refused_out=refused), 90)
+                client, world=chosen_world_label(), skip=walled_quests(), skip_tracked=True, seen_out=read,
+                refused_out=refused, finder_out=finder), 90)
             if refused:
                 emit("quest_helper_refused", quests=refused)
+            if finder:
+                # "There are no available quests in this world.": the box is closed and the
+                # hunt below looks for quests NPC by NPC (it used to be asked again every
+                # minute, the box left up).
+                emit("quest_finder_empty", zone=await client.zone_name())
+                state["finder_empty_at"] = time.time()
             if True:  # a tracked side quest that led here (a paywall or another world) is out of reach,
                 # and one the Quest Helper refuses cannot be followed
                 walled = [e["name"] for e in read if e.get("active") and not e["main"]] + refused
@@ -3467,8 +4021,10 @@ async def hunt_side_quests(client) -> bool:
     level = await client.stats.reference_level()
     visits = _load_json(NPC_VISITS, {})
     if visits.get("level") != level:
-        visits = {"level": level, "talked": []}   # a new level can unlock new quests
-    talked = set(visits["talked"])
+        # A new level can unlock new quests. NPCs whose talk took him to another world are
+        # never talked to again, at any level.
+        visits = {"level": level, "talked": [], "never": visits.get("never", [])}
+    talked = set(visits["talked"]) | set(visits.get("never", []))
     walled = set(_load_json(WALLED_ZONES, []))
     start = await client.zone_name()
     world = worlds.world_of(start)
@@ -3498,8 +4054,20 @@ async def hunt_side_quests(client) -> bool:
             emit("hunt_npc", zone=zone, npc=name)
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(_talk_to(client, name, loc), HUNT_NPC_SECONDS + 20)
+            taken_to = await _world_after_talk(client)
+            if taken_to and taken_to != world:
+                # His talk took the wizard to another world (2026-11-26: Baldur Goldpaws in
+                # Olde Town sends players to Grizzleheim). Never again; back home, and on with
+                # the next zone (this zone's NPC positions are no use from the dorm).
+                visits["never"] = sorted(set(visits.get("never", [])) | {key})
+                _save_json(NPC_VISITS, visits)
+                emit("hunt_npc_changed_world", zone=zone, npc=name, world=taken_to)
+                home_world.save(HOME_WORLD, home_world.after_change(home_world.load(HOME_WORLD), world, taken_to))
+                await _home_for_the_hunt(client)
+                break
             now = await read_objective(client) or ""
-            if now and now != before:
+            known = {step_key(before), step_key(state.get("quest_objective"))} | set(given_up_steps())
+            if now and step_key(now) not in known:
                 emit("side_quest_found", npc=name, zone=zone, objective=now[:100])
                 notify(f"Picked up a new quest: “{now.split('<')[0][:80]}”.")
                 return True
@@ -3507,17 +4075,46 @@ async def hunt_side_quests(client) -> bool:
     return False
 
 
+async def _world_after_talk(client) -> str:
+    """The world he is in once any loading screen the talk started is over ("" if unknown)."""
+    for _ in range(60):
+        with contextlib.suppress(Exception):
+            if not await client.is_loading() and await client.zone_name():
+                return worlds.world_of(await client.zone_name())
+        await asyncio.sleep(0.5)
+    return ""
+
+
+async def _home_for_the_hunt(client):
+    """Back from the world an NPC's talk took him to, and out of the dorm, for the next zone."""
+    for _ in range(3):
+        if not await taken_out_of_home_world(client):
+            break
+        state["home_return_tried"] = 0
+        if not await go_back_to_home_world(client):
+            return   # a home the dorm does not lead to
+        await asyncio.sleep(3)
+    if await client.zone_name() == DORM:
+        await asyncio.sleep(3)
+        await leave_dorm(client)
+        for _ in range(60):
+            if await client.zone_name() not in (DORM, None) and not await client.is_loading():
+                break
+            await asyncio.sleep(0.5)
+
+
 async def _book_or_finder(client) -> bool:
     """One more look at the quest book and the Quest Finder; True when a new quest is tracked."""
     before = await read_objective(client) or ""
-    picked = await asyncio.wait_for(quest_book.track_side_quest(client, skip=walled_quests(), skip_tracked=True), 90)
+    picked = await asyncio.wait_for(quest_book.track_side_quest(client, world=chosen_world_label(), skip=walled_quests(),
+                                                                skip_tracked=True), 90)
     if not picked:
         return False
     await asyncio.sleep(3)
     now = await read_objective(client) or ""
     if picked.get("finder") and arrowless_target(now) in finder_dead_ends():
         return False
-    return bool(now) and now != before
+    return bool(now) and now != before and step_key(now) not in given_up_steps()
 
 
 HUNT_RETRY_SECONDS = 600
@@ -3721,7 +4318,8 @@ async def session(credentials) -> str:
         state["phase"] = "running"
         emit("engine_start", zone=await client.zone_name(), objective=await read_objective(client), level=client.character_level,
              health=await client.stats.current_hitpoints(), mana=await client.stats.current_mana(), foreground=client.is_foreground,
-             **flags)
+             stayWorld=settings["stayWorld"], **flags)
+        write_world_list()   # the app's world menu (game data, first arc)
         if QUIET_REALM and launched_at is not None:
             # Only after a login this engine made itself: an attach to a game the player
             # already has open leaves the realm alone.
