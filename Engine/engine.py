@@ -999,19 +999,43 @@ async def travel_to_quest_zone(client, objective):
     result = None
     previous_teleport = client.__dict__.get("teleport")  # Team Up's wrapper, if installed
     client.teleport = walking_teleport(client)
+    trip = asyncio.create_task(toZone([client], target), name="zone trip")
     try:
-        result = await asyncio.wait_for(toZone([client], target), 600)
-    except (asyncio.TimeoutError, KeyboardInterrupt, Exception) as exc:
+        # A duel on the way ends the trip: the navigator waited out the fight and then stood
+        # there for 3 minutes until the stall check (2026-11-26, Cyclops Lane -> Triton Avenue).
+        started = time.time()
+        while not trip.done() and time.time() - started < 600:
+            await asyncio.sleep(1)
+            with contextlib.suppress(Exception):
+                if await client.in_battle():
+                    result = "a duel started"
+                    break
+        if not trip.done():
+            trip.cancel()
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(trip, 5)
+            result = result or "TimeoutError"
+        else:
+            with contextlib.suppress(BaseException):
+                result = trip.result()
+    except (KeyboardInterrupt, Exception) as exc:
         if asyncio.current_task().cancelling():
+            trip.cancel()
             raise asyncio.CancelledError() from None
         result = type(exc).__name__
     finally:
+        if not trip.done():
+            trip.cancel()
         # Also on a cancellation (a stall restart or a stop): left on, every later
         # teleport of the run would walk.
         if previous_teleport is None:
             client.__dict__.pop("teleport", None)
         else:
             client.teleport = previous_teleport
+    reached = await client.zone_name() == target
+    if not reached:
+        # Try again soon rather than after the usual five minutes.
+        state["travel_tried"][place] = time.time() - 270
     emit("travel_to_quest_zone_done", place=place, result=result, zone=await client.zone_name())
 
 
