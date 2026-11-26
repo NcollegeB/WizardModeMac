@@ -21,6 +21,9 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     /// Not in Deimos, off by default: side quests of the world he is in (the quest book's own
     /// world label), switching off a main quest that leads to another world.
     public var stayInWorld: Bool
+    /// Which world "Side quests in this world only" means: "" for the world he is in, or a world's
+    /// key from the engine's `worlds.json` ("Krokotopia"), which he is taken to and kept in.
+    public var stayWorld: String
     /// Not in Deimos: learn the school's free spells from its trainers, wherever the game places them, when the level allows.
     public var spellTraining: Bool
     /// While on, spell training goes to the trainer and reports what it would learn, but buys nothing.
@@ -45,7 +48,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
 
     public init(questing: Bool = true, combat: Bool = true, dialogue: Bool = true, sideQuests: Bool = true,
                 potions: Bool = true, healthGuard: Bool = true, restartFrozenGame: Bool = false,
-                teamUpAfterLoss: Bool = false, teamUpAlways: Bool = true, stayInWorld: Bool = false,
+                teamUpAfterLoss: Bool = false, teamUpAlways: Bool = true, stayInWorld: Bool = false, stayWorld: String = "",
                 spellTraining: Bool = false, spellTrainingDryRun: Bool = false,
                 autoEquip: Bool = false, autoEquipDryRun: Bool = false, smartCombat: Bool = true, combatMode: String = "auto",
                 travelMode: String = EngineFlags.defaultTravelMode) {
@@ -53,6 +56,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
         self.potions = potions; self.healthGuard = healthGuard; self.restartFrozenGame = restartFrozenGame
         self.teamUpAfterLoss = teamUpAfterLoss; self.teamUpAlways = teamUpAlways
         self.stayInWorld = stayInWorld
+        self.stayWorld = stayWorld
         self.spellTraining = spellTraining; self.spellTrainingDryRun = spellTrainingDryRun
         self.autoEquip = autoEquip; self.autoEquipDryRun = autoEquipDryRun
         self.smartCombat = smartCombat
@@ -72,6 +76,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
         teamUpAfterLoss = try values.decodeIfPresent(Bool.self, forKey: .teamUpAfterLoss) ?? false
         teamUpAlways = try values.decodeIfPresent(Bool.self, forKey: .teamUpAlways) ?? true
         stayInWorld = try values.decodeIfPresent(Bool.self, forKey: .stayInWorld) ?? false
+        stayWorld = try values.decodeIfPresent(String.self, forKey: .stayWorld) ?? ""
         spellTraining = try values.decodeIfPresent(Bool.self, forKey: .spellTraining) ?? false
         // The dry-run switches left the app (user, 2026-11-26: not needed in a final product).
         spellTrainingDryRun = try values.decodeIfPresent(Bool.self, forKey: .spellTrainingDryRun) ?? false
@@ -101,9 +106,27 @@ public struct EngineFlags: Codable, Equatable, Sendable {
             + (sideQuests ? [] : ["--no-side-quests"]) + (potions ? [] : ["--no-potions"])
             + (healthGuard ? [] : ["--no-health-guard"]) + (restartFrozenGame ? ["--restart-frozen-game"] : [])
             + (teamUpAfterLoss ? ["--team-up-after-loss"] : []) + (teamUpAlways ? [] : ["--no-team-up-always"]) + (stayInWorld ? ["--stay-in-world"] : [])
+            + (stayWorld.isEmpty ? [] : ["--stay-world", stayWorld])
             + trainingArguments + equipArguments
             + (smartCombat ? [] : ["--no-smart-combat"]) + (combatMode == "auto" ? [] : ["--combat-mode", combatMode])
             + (travelMode == EngineFlags.defaultTravelMode ? [] : ["--travel-mode", travelMode])
+    }
+}
+
+/// A world "Side quests in this world only" can point at, as the engine lists them in
+/// `worlds.json`: the game's own world order and names (Root.wad OrderedWorlds.lang and
+/// WorldNames.lang), first story arc only for now.
+public struct WorldChoice: Codable, Equatable, Sendable, Identifiable {
+    public var key: String
+    public var name: String
+    public var id: String { key }
+    public init(key: String, name: String) { self.key = key; self.name = name }
+
+    /// The worlds in a `worlds.json` file (`{"worlds": [{"key": ..., "name": ...}]}`), or [] when unreadable.
+    public static func load(from url: URL) -> [WorldChoice] {
+        struct File: Decodable { var worlds: [WorldChoice] }
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        return (try? JSONDecoder().decode(File.self, from: data))?.worlds ?? []
     }
 }
 
@@ -173,6 +196,7 @@ public struct EngineStatus: Codable, Equatable, Sendable {
     public var teamUpAfterLoss: Bool?
     public var teamUpAlways: Bool?
     public var stayInWorld: Bool?
+    public var stayWorld: String?
     /// Set while the wizard is waiting in a Team Up queue.
     public var teamUp: String?
     /// True while the health guard is holding questing.
@@ -200,6 +224,7 @@ public struct EngineStatus: Codable, Equatable, Sendable {
                     sideQuests: sideQuests ?? base.sideQuests, potions: potions ?? base.potions,
                     healthGuard: healthGuard ?? base.healthGuard, restartFrozenGame: restartFrozenGame ?? base.restartFrozenGame,
                     teamUpAfterLoss: teamUpAfterLoss ?? base.teamUpAfterLoss, teamUpAlways: teamUpAlways ?? base.teamUpAlways, stayInWorld: stayInWorld ?? base.stayInWorld,
+                    stayWorld: stayWorld ?? base.stayWorld,
                     spellTraining: spellTraining ?? base.spellTraining,
                     spellTrainingDryRun: spellTrainingDryRun ?? base.spellTrainingDryRun,
                     autoEquip: autoEquip ?? base.autoEquip, autoEquipDryRun: autoEquipDryRun ?? base.autoEquipDryRun,
@@ -373,6 +398,8 @@ public final class DeimosEngine: @unchecked Sendable {
     }
 
     public var controlFile: URL { runDirectory.appendingPathComponent("control.json") }
+    /// The worlds the engine offers for "Side quests in this world only" (written at each start).
+    public var worldListFile: URL { runDirectory.appendingPathComponent("worlds.json") }
     public var statusFile: URL { runDirectory.appendingPathComponent("status.json") }
     public var stopFile: URL { runDirectory.appendingPathComponent("stop") }
     public var eventsFile: URL { runDirectory.appendingPathComponent("events.jsonl") }

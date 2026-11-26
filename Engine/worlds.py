@@ -116,6 +116,52 @@ def zone_named_in(zone, objective, entries=(), numbered_parts=True) -> bool:
     return bool(name) and name in text
 
 
+def ordered_worlds(ordered, names, zone_prefixes=None) -> list:
+    """[(key, name)] in the game's story order, from Root.wad's own strings: OrderedWorlds.lang
+    ("World_1" -> "Wizard City", "World_4" -> "Mooshu") gives the order, and WorldNames.lang
+    ("MooShu" -> "MooShu", "DragonSpire" -> "Dragonspyre") the key that zone paths start with.
+    Names are matched without case or spaces ("Mooshu" is "MooShu"). With `zone_prefixes` (say,
+    the worlds the navigator has a Spiral door for), a key not among them is left out. (The game's
+    zone files cannot tell: a world's arrive only once it has been visited.)"""
+    keys_by_name = {}
+    for key, text in names.items():
+        name = squash(text)
+        if name and (name not in keys_by_name or squash(key) == name):
+            keys_by_name[name] = key   # a key spelled like its name wins ("MooShu" over another "MooShu")
+    out = []
+    slots = sorted((k for k in ordered if re.fullmatch(r"World_\d+", k or "")), key=lambda k: int(k.split("_")[1]))
+    for slot in slots:
+        key = keys_by_name.get(squash(ordered[slot]))
+        if not key or key in (k for k, _ in out):
+            continue
+        if zone_prefixes is not None and key not in zone_prefixes:
+            continue
+        out.append((key, (names.get(key) or ordered[slot]).strip()))
+    return out
+
+
+def spiral_door_zones(location_lines) -> dict:
+    """{world: zone} of each world's Spiral door, from wizsprinter's traversalData/
+    uniqueObjectLocations.txt ("ZONEDOOR;x;y;z;Krokotopia/KT_WorldTeleporter"). Coming through
+    the Spiral door, a wizard arrives in that zone."""
+    out = {}
+    for line in location_lines:
+        parts = [part.strip() for part in line.strip().split(";")]
+        if len(parts) >= 5 and parts[0] == "ZONEDOOR" and "/" in parts[4]:
+            out.setdefault(world_of(parts[4]), parts[4])
+    return out
+
+
+def spiral_door_spot(location_lines, world):
+    """(x, y, z, zone) of `world`'s Spiral door, or None."""
+    for line in location_lines:
+        parts = [part.strip() for part in line.strip().split(";")]
+        if len(parts) >= 5 and parts[0] == "ZONEDOOR" and world_of(parts[4]) == world:
+            with contextlib.suppress(ValueError):
+                return float(parts[1]), float(parts[2]), float(parts[3]), parts[4]
+    return None
+
+
 def travel_zones(zone_map_lines, world) -> set:
     """Every zone of `world` on wizsprinter's traversalData/zoneMap.txt: the zones its
     navigator can start from."""
