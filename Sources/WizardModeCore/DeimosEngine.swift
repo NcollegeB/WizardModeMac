@@ -15,7 +15,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     public var restartFrozenGame: Bool
     /// Not in Deimos, off by default: after a lost duel, enter the next sigil on that objective through Team Up.
     public var teamUpAfterLoss: Bool
-    /// Not in Deimos: learn the school's free spells from its trainer in Ravenwood when the level allows.
+    /// Not in Deimos: learn the school's free spells from its trainers, wherever the game places them, when the level allows.
     public var spellTraining: Bool
     /// While on, spell training goes to the trainer and reports what it would learn, but buys nothing.
     public var spellTrainingDryRun: Bool

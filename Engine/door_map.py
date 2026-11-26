@@ -46,6 +46,7 @@ TO_NAME = re.compile(r"\(to (\S+)\)$")
 FRONT = 350.0          # how far in front of a door the wizard lands before walking through
 NEAR_DOOR = 600.0      # a zone change is put down to the door-like volume this near
 NAV_AROUND = 700.0
+APPROACH = 40.0        # how far a wizard must have closed in on a door for a zone change to be put down to it
 
 
 def _words(text) -> set:
@@ -331,7 +332,11 @@ class DoorMap:
 
     def learn(self, from_zone, last_positions, to_zone):
         """A zone change was seen: put it down to the door-like volume nearest the last places he
-        stood. Returns the door, or None when no such volume is near (then nothing is kept)."""
+        stood. Returns the door, or None when no such volume is near (then nothing is kept).
+
+        Only a wizard who was walking toward that volume went through it. One standing still
+        (or walking away) was moved by something else: the Home, Go To Hub or Recall key, a
+        trip home for health or mana. Those are not doors and are not kept."""
         if not from_zone or not to_zone or from_zone == to_zone or world_of(from_zone) != world_of(to_zone):
             return None
         read = self.zone(from_zone)
@@ -342,7 +347,7 @@ class DoorMap:
             gap = min((flat(spot, p) for p in last_positions), default=float("inf"))
             if gap <= NEAR_DOOR and (best is None or gap < best[0]):
                 best = (gap, name, spot)
-        if best is None:
+        if best is None or not walked_toward(best[2], last_positions):
             return None
         door = {"from": from_zone, "to": to_zone, "spot": list(best[2]), "volume": best[1], "source": "seen"}
         self._seen = [d for d in self._seen if (d["from"], d["volume"]) != (from_zone, best[1])] + [door]
@@ -368,6 +373,13 @@ class DoorMap:
             os.replace(self.store_file + ".tmp", self.store_file)
         except OSError:
             pass
+
+
+def walked_toward(spot, positions, by=APPROACH) -> bool:
+    """True when the positions, oldest first, close in on the spot by at least `by` units."""
+    if len(positions) < 2:
+        return False
+    return flat(spot, positions[-1]) <= flat(spot, positions[0]) - by
 
 
 class DoorWatch:

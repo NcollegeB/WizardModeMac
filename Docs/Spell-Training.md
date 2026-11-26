@@ -114,7 +114,6 @@ It only acts while Questing is on, because it runs as a step of the questing loo
 - **Doors the files do not name are only known once walked.** In Wizard City that is the waterfall into Nightside (so Dworgyn waits until the wizard has been to Nightside, which the main story does) and the dorm's door. In Krokotopia the door into the Balance school (Alhazred) is learned the same way. Until then the planner says "no way there is known yet".
 - **Some worlds have no trainer of a school.** Marleybone, MooShu and Dragonspyre place few or no professors of the wizard's own school; their spells are taught in Wizard City and Krokotopia, and a wizard in those worlds goes home to Wizard City for them (mark, home, recall). He never leaves Wizard City for a trainer in another world.
 - **Paid areas are never entered.** Niles in the Krokotopia Sphinx area, for example, stands where a pass or membership is needed, so a free wizard never visits him.
-- **The trip from another world needs questing past Wizard City** (the questing change in the same series), since otherwise the wizard is never outside Wizard City.
 - Spells that need a school quest are tried only when the wizard is at that trainer anyway, and the game decides.
 - English client only: "Free", "Yes" and the confirmation text are matched as shown.
 

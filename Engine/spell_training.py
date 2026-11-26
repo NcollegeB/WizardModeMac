@@ -213,7 +213,8 @@ def _trip(book, doors, trainer, here, home_landing):
     zone = trainer["zone"]
 
     def paid(place):
-        return book.free_to_play(place) is False
+        # The dorm is reached with its own button and left by its own door, never on a route.
+        return book.free_to_play(place) is False or place == DORM
 
     if paid(zone):
         return {"why": "teaches in an area that needs a membership or a pass"}
@@ -503,7 +504,7 @@ async def _travel(game, plan, outcome):
             return False, "could not get home"
         outcome["landing"] = landing
         here = landing
-        route = _doors().route(here, plan["zone"], avoid=lambda z: _book().free_to_play(z) is False)
+        route = _doors().route(here, plan["zone"], avoid=lambda z: _book().free_to_play(z) is False or z == DORM)
         if here == plan["zone"]:
             return True, None
         if route is None:

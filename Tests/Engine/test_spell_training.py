@@ -846,7 +846,11 @@ class DoorTests(unittest.TestCase):
             self.assertEqual(again.route(COMMONS, NIGHTSIDE)[0]["volume"], "TeleportVol_Teleport location (Hub Nightside Entrance)")
             far = doors.learn(COMMONS, [(9000.0, 9000.0, 0.0)], RAVENWOOD)
             self.assertIsNone(far, "no door near where he stood: nothing is kept")
-            self.assertIsNone(doors.learn(COMMONS, [(2300.0, 5250.0, 0.0)], KT_HUB), "another world is not a door")
+            self.assertIsNone(doors.learn(COMMONS, [(2300.0, 5250.0, 0.0), (2350.0, 5280.0, 0.0)], KT_HUB), "another world is not a door")
+            standing = [(2300.0, 5250.0, 0.0)] * 6
+            self.assertIsNone(doors.learn(COMMONS, standing, RAVENWOOD), "standing by a door and pressing Home is not walking through it")
+            away = [(2300.0, 5250.0, 0.0), (2100.0, 5000.0, 0.0)]
+            self.assertIsNone(doors.learn(COMMONS, away, RAVENWOOD), "nor is walking away from it")
 
     def test_routes_keep_out_of_paid_zones(self):
         doors = FakeDoors()
