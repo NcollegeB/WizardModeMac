@@ -994,6 +994,13 @@ async def travel_to_quest_zone(client, objective):
     if target is None:
         emit("travel_to_quest_zone_unknown", place=place, zone=zone)
         return
+    if flags.get("stayInWorld") and target in _load_json(WALLED_ZONES, []):
+        # A zone known to be behind the paywall: no trip there. The side quest that leads
+        # there is dropped for another (2026-11-26: the Colossus Boulevard smith; the trip
+        # to its gate got stuck at a door for 3 minutes before the wall was even reached).
+        emit("travel_to_walled_zone_skipped", place=place, target=target)
+        await _side_quest_instead(client, after_wall=True)
+        return
     emit("travel_to_quest_zone", place=place, start=zone, target=target)
     from wizwalker.extensions.wizsprinter.wiz_navigator import toZone
     result = None
@@ -1004,11 +1011,21 @@ async def travel_to_quest_zone(client, objective):
         # A duel on the way ends the trip: the navigator waited out the fight and then stood
         # there for 3 minutes until the stall check (2026-11-26, Cyclops Lane -> Triton Avenue).
         started = time.time()
+        last_move, last_where, last_zone = time.time(), None, await client.zone_name()
         while not trip.done() and time.time() - started < 600:
             await asyncio.sleep(1)
             with contextlib.suppress(Exception):
                 if await client.in_battle():
                     result = "a duel started"
+                    break
+                where, now_zone = await client.body.position(), await client.zone_name()
+                if (now_zone != last_zone or last_where is None or await client.is_loading()
+                        or where.distance(last_where) > 50):
+                    last_move, last_where, last_zone = time.time(), where, now_zone
+                elif time.time() - last_move > 45:
+                    # Standing still mid-trip (a door it could not walk into, 2026-11-26
+                    # leaving Firecat Alley): end the trip rather than wait for the stall check.
+                    result = "stood still for 45 s"
                     break
         if not trip.done():
             trip.cancel()
