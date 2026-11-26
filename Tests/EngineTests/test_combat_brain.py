@@ -511,3 +511,66 @@ class HitNowWhenWaitingIsNotFaster(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CardsThatHurtTheCaster(unittest.TestCase):
+    """The user's rules (2026-11-26): always check whether a card can kill him; a card that costs
+    health is fine whenever it is the better choice and can't. Numbers are Sacrifice's and Pixie's
+    as read from the live game; the code reads them from each card, nothing is tied to these two."""
+
+    def sacrifice(self):
+        return b.Card("s", "Sacrifice", "heal", pips=3, accuracy=.85, heal=700, self_damage=250)
+
+    def pixie(self):
+        return b.Card("p", "Pixie", "heal", pips=2, accuracy=1.0, heal=400)
+
+    def test_a_card_is_unsafe_when_its_own_damage_plus_the_worst_hit_reaches_his_health(self):
+        h = me(3, hp=300, max_hp=702)
+        self.assertFalse(b.would_kill_me(self.sacrifice(), h))
+        h.incoming = 50
+        self.assertTrue(b.would_kill_me(self.sacrifice(), h))          # 300 <= 250 + 50
+        self.assertFalse(b.would_kill_me(self.pixie(), h))
+        self.assertFalse(b.would_kill_me(sprite(), me(1, hp=1)))
+
+    def test_heal_gain_counts_its_own_damage_and_what_he_is_missing(self):
+        h = me(3, hp=300, max_hp=702)
+        self.assertAlmostEqual(b.heal_gain(self.sacrifice(), h), .85 * 402)   # 300 - 250 + 700 caps at 702
+        self.assertAlmostEqual(b.heal_gain(self.pixie(), h), 400)
+        self.assertAlmostEqual(b.heal_gain(self.sacrifice(), me(3, hp=300, max_hp=1500)), .85 * 450)
+        self.assertAlmostEqual(b.heal_gain(self.pixie(), me(2, hp=600, max_hp=702)), 102)
+        self.assertIsNone(b.heal_gain(pixie(), h), "a heal whose size was not read")
+
+    def test_the_heal_giving_more_health_is_cast(self):
+        big = b.Card("s", "Big Heal", "heal", pips=3, accuracy=1.0, heal=900, self_damage=250)
+        p = plan(me(3, hp=300, max_hp=1500), [foe("A", 500)], [self.pixie(), big, sprite()])
+        self.assertEqual((p.action, p.card.name), ("heal", "Big Heal"))
+
+    def test_a_heal_that_could_kill_him_is_passed_over_for_one_that_cannot(self):
+        h = me(3, hp=270, max_hp=702)
+        h.incoming = 100
+        p = plan(h, [foe("A", 500)], [self.sacrifice(), self.pixie(), sprite()])
+        self.assertEqual((p.action, p.card.name), ("heal", "Pixie"))
+
+    def test_never_cast_when_it_could_kill_him_even_as_the_only_heal(self):
+        h = me(3, hp=260, max_hp=702)
+        h.incoming = 100
+        p = plan(h, [foe("A", 500)], [self.sacrifice(), sprite()])
+        self.assertNotEqual(p.action, "heal")
+        self.assertFalse(p.card is not None and p.card.name == "Sacrifice")
+
+    def test_cast_early_while_still_safe_when_it_is_the_only_heal(self):
+        """At 450 of 702 with 190-point hits he needs a heal next round, and by then 250 of
+        its own damage plus a hit could kill him: so it goes now."""
+        h = me(3, hp=450, max_hp=702)
+        h.incoming = 190
+        p = plan(h, [foe("Boss", 900, boss=True)], [self.sacrifice(), banshee()])
+        self.assertEqual((p.action, p.card.name), ("heal", "Sacrifice"))
+        h.incoming = 60                       # small hits: no hurry, keep attacking
+        self.assertNotEqual(plan(h, [foe("Boss", 900, boss=True)], [self.sacrifice(), banshee()]).action, "heal")
+
+    def test_an_attack_that_could_kill_him_is_not_planned(self):
+        reckless = b.Card("r", "Reckless", "damage", 400, 400, "Death", pips=1, accuracy=1.0, self_damage=200)
+        p = plan(me(2, hp=150), [foe("A", 300)], [reckless, sprite()])
+        self.assertEqual(said(p)[:2], ("attack", "Dark Sprite"))
+        p = plan(me(2, hp=500), [foe("A", 300)], [reckless, sprite()])
+        self.assertEqual(said(p)[:2], ("attack", "Reckless"), "safe and the better hit: it competes like any card")

@@ -117,6 +117,11 @@ class Card:
     async def get_spell_effects(self): return list(self._effects)
     async def template_id(self): return self._template
 
+    async def accuracy(self):
+        if self._name not in ACCURACY:
+            raise ValueError("no accuracy in the stand-in")
+        return ACCURACY[self._name]
+
     async def wait_for_graphical_spell(self):
         raise ValueError("no pip data in the stand-in")
 
@@ -157,8 +162,12 @@ def dark_sprite(): return [RandomEff([Eff(E.damage, T.enemy_single, v) for v in 
 def ghoul(): return [Eff(E.steal_health, T.enemy_single, 160)]
 def wave(): return [Eff(E.damage, T.enemy_team, 60)]
 def potion_heal(): return [Eff(E.heal, T.self, 300, school="Life")]
+# Read live on 2026-11-25: 250 to the caster first, then 700 to a chosen ally (himself included)
+def sacrifice(): return [Eff(E.damage, T.self, 250, school="Moon"), Eff(E.heal, T.friendly_single, 700, school="Life")]
+def pixie(): return [Eff(E.heal, T.self, 400, school="Life")]
 
 TEMPLATES = {"Death Trap": 101, "Feint": 102, "Deathblade": 201}
+ACCURACY = {"Sacrifice": 85, "Pixie": 100}   # others fall back as before
 
 
 class Duel:
@@ -339,6 +348,36 @@ class StandInDuels(unittest.TestCase):
             f.broken = True
         duel = Duel(smart_combat.SmartCombat, foes, [("Death Trap", death_trap()), ("Dark Sprite", dark_sprite())])
         self.assertEqual(duel.play_round(), ("Death Trap", "Skeleton"))
+
+    def test_a_heal_that_hurts_him_is_read_with_its_own_damage(self):
+        duel = Duel(smart_combat.SmartCombat, [Member("A", 300)], [("Sacrifice", sacrifice())])
+        card = asyncio.run(duel.battle._card(duel.hand[0]))
+        self.assertEqual((card.kind, card.heal, card.self_damage), ("heal", 700.0, 250.0))
+
+    def test_never_casts_a_card_that_could_kill_him(self):
+        """240 health, Sacrifice does 250 to him: not cast, whatever the lines say."""
+        duel = Duel(smart_combat.SmartCombat, [Member("Skeleton", 500)],
+                    [("Sacrifice", sacrifice()), ("Dark Sprite", dark_sprite())], me=Member("Wizard", 240, 702))
+        self.assertNotEqual(duel.play_round()[0], "Sacrifice")
+
+    def test_casts_it_when_safe_and_the_better_heal(self):
+        duel = Duel(smart_combat.SmartCombat, [Member("Skeleton", 500)],
+                    [("Sacrifice", sacrifice()), ("Dark Sprite", dark_sprite())], me=Member("Wizard", 270, 702))
+        self.assertEqual(duel.play_round()[0], "Sacrifice")          # 38%: heal, and 270 can take 250
+        duel = Duel(smart_combat.SmartCombat, [Member("Skeleton", 500)],
+                    [("Sacrifice", sacrifice()), ("Pixie", pixie()), ("Dark Sprite", dark_sprite())],
+                    me=Member("Wizard", 270, 702))
+        self.assertEqual(duel.play_round()[0], "Pixie")              # 400 sure beats 0.85 x 432
+
+    def test_the_stock_lines_skip_it_too_when_the_plan_defers(self):
+        """Enemies unreadable, so Deimos's own lines choose; at 21% its heal line would take
+        Sacrifice, which would kill him at 150 health."""
+        foes = [Member("Skeleton", 300)]
+        foes[0].broken = True
+        duel = Duel(smart_combat.SmartCombat, foes, [("Sacrifice", sacrifice()), ("Dark Sprite", dark_sprite())],
+                    me=Member("Wizard", 150, 702))
+        self.assertNotEqual(duel.play_round()[0], "Sacrifice")
+        self.assertTrue(any(e.get("card") == "Sacrifice" and "own_damage" in e for e in duel.events))
 
     def test_config_lines(self):
         self.assertEqual(smart_combat.smart_config("any<damage> @ enemy", default_config), "any<damage> @ enemy")
