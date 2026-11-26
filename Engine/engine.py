@@ -68,6 +68,7 @@ import idle_policy  # noqa: E402
 import window_sweep  # noqa: E402
 import quest_book  # noqa: E402
 import home_world  # noqa: E402
+import state_store  # noqa: E402
 import stuck_doctor  # noqa: E402
 import zone_volumes  # noqa: E402
 import auto_equip  # noqa: E402
@@ -149,7 +150,7 @@ args = parser.parse_args()
 for _stream in (sys.stdout, sys.stderr):
     with contextlib.suppress(Exception):
         _stream.reconfigure(errors="replace")
-EVENTS = open(args.events, "a", encoding="utf-8")
+EVENTS = state_store.open_log(args.events)   # kept under a set size (state_store.LOGS)
 mac_adapter.set_trail_file(os.path.join(os.path.dirname(os.path.abspath(args.events)), "actions.log"))
 state = {"stop": None, "phase": "starting"}
 flags = {"questing": args.questing, "combat": args.combat, "dialogue": args.dialogue, "sideQuests": not args.no_side_quests,
@@ -198,6 +199,12 @@ def emit(kind, **data):
     EVENTS.write(json.dumps(data, sort_keys=True, default=str) + "\n")
     EVENTS.flush()
     print(kind, {k: v for k, v in data.items() if k not in ("kind", "t")}, flush=True)
+
+
+# What the engine learns and keeps between runs (state_store.py): written whole or not at all,
+# with a time on every entry so an old verdict is checked again, and his own progress kept per
+# wizard. The names below (WALLED_ZONES and the rest) are handles on its stores.
+LEARNED = state_store.open_store(os.path.dirname(os.path.abspath(args.events)), emit=emit)
 
 
 # The app takes a status file older than a few seconds (EngineStatus.isLive) for an engine
@@ -683,15 +690,11 @@ def search_on_foot() -> bool:
     return travel.mode() == "walk"
 
 
-COLLECTIBLES_FILE = os.path.join(os.path.dirname(os.path.abspath(args.events)), "collectibles.json")
+COLLECTIBLES = LEARNED.handle("collectibles")
 
 
 def known_collectibles():
-    try:
-        with open(COLLECTIBLES_FILE, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+    return COLLECTIBLES.read({})
 
 
 def remember_collectible(zone, wanted, where):
@@ -699,9 +702,7 @@ def remember_collectible(zone, wanted, where):
     spots = known.setdefault(f"{zone}|{wanted}", [])
     if all(abs(x - where.x) + abs(y - where.y) > 200 for x, y, _ in spots):
         spots.append([round(where.x, 1), round(where.y, 1), round(where.z, 1)])
-        with contextlib.suppress(OSError):
-            with open(COLLECTIBLES_FILE, "w", encoding="utf-8") as f:
-                json.dump(known, f)
+        COLLECTIBLES.write(known)
 
 
 async def visit_known_collectibles(quester, client, walker):
@@ -1277,7 +1278,7 @@ async def go_to_named(client, objective) -> bool:
         prompt = await is_visible_by_path(client, ["WorldView", "NPCRangeWin"])
         emit("named_talk", target=target, prompt=prompt)
         if not prompt:
-            _save_json(FINDER_DEAD_ENDS, sorted(set(finder_dead_ends() + [target])))
+            FINDER_DEAD_ENDS.learn(target, "no talk prompt next to them")
             if flags.get("stayInWorld") and not state.get("side_quest_lock"):
                 # Nothing to do here: look for another quest now rather than after a stall.
                 state["side_quest_tried"] = 0
@@ -1444,7 +1445,7 @@ POTION_TRIP_SECONDS = 120
 POTION_RETRY_SECONDS = 20 * 60
 HUB = "WizardCity/WC_Hub"
 POTION_GOLD_STEP = 100
-POTION_MEMORY = os.path.join(os.path.dirname(os.path.abspath(args.events)), "potion-backoff.json")
+POTION_MEMORY = LEARNED.handle("potion-backoff")
 _refill_potions = deimos_utils.refill_potions
 
 
@@ -1454,8 +1455,7 @@ async def bounded_refill_potions(client, mark=False, recall=True, original_zone=
     # A trip that failed for lack of gold is not repeated until there is clearly more gold.
     # The amount is kept in a file so a restart of the engine does not forget it.
     with contextlib.suppress(Exception):
-        with open(POTION_MEMORY, encoding="utf-8") as f:
-            short_at = json.load(f).get("gold")
+        short_at = POTION_MEMORY.read({}).get("gold")
         if short_at is not None and await client.stats.current_gold() < short_at + POTION_GOLD_STEP:
             state["potions_retry_at"] = time.time() + 60
             return
@@ -1468,8 +1468,7 @@ async def bounded_refill_potions(client, mark=False, recall=True, original_zone=
         await asyncio.wait_for(_refill_potions(client, mark=mark, recall=recall, original_zone=original_zone),
                                POTION_TRIP_SECONDS)
         emit("potion_trip_done", potions=await client.stats.potion_charge())
-        with contextlib.suppress(OSError):
-            os.remove(POTION_MEMORY)
+        POTION_MEMORY.write(None)
         return
     except (asyncio.TimeoutError, KeyboardInterrupt) as exc:
         # buy_potions turns every failure, a cancellation included, into KeyboardInterrupt.
@@ -1489,9 +1488,7 @@ async def bounded_refill_potions(client, mark=False, recall=True, original_zone=
     with contextlib.suppress(Exception):
         await asyncio.wait_for(exit_menus(client, [potion_exit_path]), 10)
     if seen.get("potions", 1) < 1 and "gold" in seen:
-        with contextlib.suppress(OSError):
-            with open(POTION_MEMORY, "w", encoding="utf-8") as f:
-                json.dump({"gold": seen["gold"]}, f)
+        POTION_MEMORY.write({"gold": seen["gold"]})
     emit("potion_trip_gave_up", retry_in_minutes=POTION_RETRY_SECONDS // 60, needs_gold_above=seen.get("gold", 0) + POTION_GOLD_STEP, **seen)
     if mark and recall and not worlds.same_world(await client.zone_name(), started_in):
         # The trip left another world for the Commons and stopped before Deimos's Recall.
@@ -1588,6 +1585,8 @@ def keep_game_log():
         name = "lost-" + time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + ".log"
         with open(os.path.join(os.path.dirname(os.path.abspath(args.events)), name), "wb") as out:
             out.write(tail)
+        with contextlib.suppress(Exception):
+            LEARNED.keep_lost_logs()   # the newest copies only (state_store.LOST_LOGS)
         return name
     except OSError:
         return None
@@ -3165,7 +3164,7 @@ async def doctor_action(client, diagnosis, objective):
         state["doctor_task"] = None
 
 
-GIVEN_UP = os.path.join(os.path.dirname(args.stop), "given-up-steps.json")
+GIVEN_UP = LEARNED.handle("given-up-steps")
 
 
 def step_key(objective) -> str:
@@ -3183,11 +3182,10 @@ async def _switch_after_stall(client, objective):
     try:
         await asyncio.sleep(3)   # the loops restart first
         emit("side_quest_given_up", objective=(objective or "")[:100], stalls=stuck["count"])
-        if step_key(objective):
-            _save_json(GIVEN_UP, sorted(set(given_up_steps() + [step_key(objective)])))
+        GIVEN_UP.learn(step_key(objective), f"stalled {stuck['count']} times")
         target = arrowless_target(objective or "")
         if target:   # if the Quest Finder sent him here, it is a dead end too
-            _save_json(FINDER_DEAD_ENDS, sorted(set(finder_dead_ends() + [target])))
+            FINDER_DEAD_ENDS.learn(target, "a step that led to them stalled")
         if await _side_quest_instead(client, after_wall=True):
             stuck.update(count=0, failed=False, loop_count=0)
     finally:
@@ -3477,18 +3475,16 @@ async def sweep_crash_dialogs():
         await asyncio.sleep(5)
 
 
-WALLED_QUESTS = os.path.join(os.path.dirname(args.stop), "walled-side-quests.json")
+WALLED_QUESTS = LEARNED.handle("walled-side-quests")
 
 
 def walled_quests() -> list:
-    """Side quests that led to a membership wall or out of Wizard City; never tracked again."""
-    with contextlib.suppress(Exception):
-        with open(WALLED_QUESTS) as f:
-            return list(json.load(f))
-    return []
+    """Side quests that led to a membership wall or out of Wizard City; not tracked again until
+    the verdict expires (state_store.py)."""
+    return WALLED_QUESTS.keys()
 
 
-HOME_WORLD = os.path.join(os.path.dirname(args.stop), "home-world.json")
+HOME_WORLD = LEARNED.handle("home-world")
 WORLD_LIST = os.path.join(os.path.dirname(args.stop), "worlds.json")
 # The worlds offered in the app's world list, in the game's own story order (OrderedWorlds.lang):
 # the first story arc's five for now (user, 2026-11-26: "for now just focus on everything act 1").
@@ -3960,10 +3956,10 @@ async def _side_quest_instead(client=None, after_wall=False):
             if True:  # a tracked side quest that led here (a paywall or another world) is out of reach,
                 # and one the Quest Helper refuses cannot be followed
                 walled = [e["name"] for e in read if e.get("active") and not e["main"]] + refused
-                if walled:
-                    # Read the list before the file is opened for writing: opening it empties it
-                    # (2026-11-26: each write kept only the newest name).
-                    _save_json(WALLED_QUESTS, sorted(set(walled_quests() + walled)))
+                for name in walled:
+                    WALLED_QUESTS.learn(name, "the Quest Helper would not follow it" if name in refused
+                                        else "it led behind the membership wall" if after_wall
+                                        else "it led out of this world")
             if picked:
                 for _ in range(6):   # the helper takes a moment to show the new quest
                     await asyncio.sleep(1)
@@ -3980,7 +3976,7 @@ async def _side_quest_instead(client=None, after_wall=False):
                     # The click did not change the tracked quest: no switch, so no pretending.
                     emit("side_quest_not_tracked", quest=picked["name"], objective=now[:80])
                     if not picked.get("finder"):   # the game's Quest Finder is never written off
-                        _save_json(WALLED_QUESTS, sorted(set(walled_quests() + [picked["name"]])))
+                        WALLED_QUESTS.learn(picked["name"], "tracking it did not change the quest he follows")
                     return False
                 state["side_quest_switched"] = time.time()
                 emit("side_quest_instead", quest=picked["name"], zone=picked["world"], was=before[:80])
@@ -4001,7 +3997,7 @@ async def _side_quest_instead(client=None, after_wall=False):
     return False
 
 
-FINDER_DEAD_ENDS = os.path.join(os.path.dirname(args.stop), "finder-dead-ends.json")
+FINDER_DEAD_ENDS = LEARNED.handle("finder-dead-ends")
 
 
 def finder_dead_ends() -> list:
@@ -4010,22 +4006,34 @@ def finder_dead_ends() -> list:
     return _load_json(FINDER_DEAD_ENDS, [])
 
 
-NPC_VISITS = os.path.join(os.path.dirname(args.stop), "npc-visits.json")
-WALLED_ZONES = os.path.join(os.path.dirname(args.stop), "walled-zones.json")
+NPC_VISITS = LEARNED.handle("npc-visits")
+WALLED_ZONES = LEARNED.handle("walled-zones")
 HUNT_NPC_SECONDS = 25   # per NPC: the walk up, the talk, any quest menu and the dialogue
 
 
-def _load_json(path, default):
+def _load_json(store, default):
+    """A learned-data store in the shape its old file had: the keys in force of a list of
+    verdicts, or a record's value (state_store.Learned.load)."""
     with contextlib.suppress(Exception):
-        with open(path) as f:
-            return json.load(f)
+        return store.load(default)
     return default
 
 
-def _save_json(path, value):
+def _save_json(store, value):
+    """Learn every key of a list, or replace a record (state_store.Learned.save). Never empties
+    a store: it is written whole to a new file that is then swapped in."""
     with contextlib.suppress(Exception):
-        with open(path, "w") as f:
-            json.dump(value, f)
+        store.save(value)
+
+
+async def identify_wizard(client):
+    """His own learned data (walled zones and quests, dead ends, who the hunt talked to, the way
+    home) is kept per wizard, in a folder named by a hash of the game's id for him, never his
+    name (state_store.py). The id is the one spell training keys its records by."""
+    character = None
+    with contextlib.suppress(Exception):
+        character = await client.client_object.global_id_full()
+    emit("learned_data", **LEARNED.set_wizard(character))
 
 
 async def _zone_npcs(client):
@@ -4417,6 +4425,7 @@ async def session(credentials) -> str:
             return "client lost" if lost and state["stop"] is None else "stopped"
         await asyncio.sleep(2)
         await init_client_attrs(client)
+        await identify_wizard(client)
         with contextlib.suppress(Exception):
             emit("ground_height_seeded", ok=await mac_adapter.seed_ground_height(client))
         state["phase"] = "running"
@@ -4593,6 +4602,7 @@ async def main():
         _another_engine()
         lifecycle.arm_exit(_report_leftovers)
         return
+    state_store.own_logs()   # this engine alone starts new parts of events.jsonl and actions.log
     # Automatic deck updating keeps its own settings and status files next to the events file.
     deck_update.configure(emit, state, os.path.dirname(os.path.abspath(args.events)))
     world_state.configure(trail=mac_adapter.trail)
