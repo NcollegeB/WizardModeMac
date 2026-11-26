@@ -589,7 +589,17 @@ _auto_collect_rewrite = Quester.auto_collect_rewrite
 # it; a quest that truly needs it shows up as a stall instead of a dead client.
 ZONE_SEARCH = os.environ.get("ENGINE_ZONE_SEARCH", "slow") != "off"  # ground points only, in the quest's own zone, paused after each jump
 SEARCH_JUMP_PAUSE = 2.0
-SEARCH_ON_FOOT = os.environ.get("ENGINE_SEARCH_ON_FOOT", "1") == "1"  # runs of teleports are what kills the client
+SEARCH_ON_FOOT = os.environ.get("ENGINE_SEARCH_ON_FOOT")  # "1" or "0" overrides; unset follows the travel mode
+
+
+def search_on_foot() -> bool:
+    """Whether a collect search walks. It follows the user's travel mode (2026-11-26: with
+    Teleport picked he still searched Triton on foot). In hops/jump mode the search's jumps
+    are short hops with a pause after each (mac_adapter), not the long runs of jumps that
+    lost the client five times on 2026-11-23/24."""
+    if SEARCH_ON_FOOT in ("0", "1"):
+        return SEARCH_ON_FOOT == "1"
+    return travel.mode() == "walk"
 
 
 COLLECTIBLES_FILE = os.path.join(os.path.dirname(os.path.abspath(args.events)), "collectibles.json")
@@ -1017,7 +1027,7 @@ async def guarded_auto_collect_rewrite(self, client):
     # and the pace (2026-11-23/24). So the search does not jump at all: for its duration the
     # client's teleport is replaced by walking along the zone's navigation graph, the way a
     # player would cover the street. Slower, and nothing a player's client is not built for.
-    if not SEARCH_ON_FOOT:
+    if not search_on_foot():
         # With teleports made by direct placement (mac_adapter, 2026-11-24) the search jumps
         # again, onto ground points only and with a pause after each jump.
         mac_adapter.after_teleport_pause = SEARCH_JUMP_PAUSE
