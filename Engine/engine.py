@@ -65,6 +65,7 @@ import screen_watch  # noqa: E402
 import stuck_policy  # noqa: E402
 import idle_policy  # noqa: E402
 import quest_book  # noqa: E402
+import zone_volumes  # noqa: E402
 import auto_equip  # noqa: E402
 import deck_update  # noqa: E402
 import spell_training  # noqa: E402
@@ -1045,8 +1046,24 @@ async def go_to_named(client, objective) -> bool:
             if best is None or key > best[0]:
                 best = (key, shown, where)
     if best is None:
-        emit("named_target_not_found", target=target, zone=await client.zone_name())
-        return False
+        # Not an object: a named spot of the zone (a "Go To" volume in the zone's own files).
+        zone = await client.zone_name()
+        spots = zone_volumes.volumes(zone)
+        name = zone_volumes.best_match(target, spots)
+        if name is None:
+            emit("named_target_not_found", target=target, zone=zone, volumes=len(spots))
+            return False
+        x, y, z = spots[name]
+        where = XYZ(x, y, z)
+        emit("named_spot", target=target, found=name, at=str(where))
+        d = max(me.distance(where), 1.0)
+        short = XYZ(where.x + (me.x - where.x) * 200 / d, where.y + (me.y - where.y) * 200 / d, where.z)
+        await client.teleport(short)
+        await asyncio.sleep(1.5)
+        with contextlib.suppress(Exception):
+            await client.goto(where.x, where.y)   # walked in, so the volume's Enter event fires
+        await asyncio.sleep(2)
+        return True
     _, shown, where = best
     emit("named_target", target=target, found=shown, at=str(where))
     d = max(me.distance(where), 1.0)
