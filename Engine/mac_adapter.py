@@ -444,6 +444,13 @@ async def _wait_until_settled(client):
     zone = await client.zone_name()
     if zone != _settle["zone"]:
         _settle.update(zone=zone, since=time.time())
+    with contextlib.suppress(Exception):
+        import world_state
+        # A zone change no teleport saw: a door walked through. On 2026-11-26 (11:00Z) he
+        # walked out of a Unicorn Way house, still "in" Unicorn Way as far as the teleports
+        # knew. A 6,951-unit jump 1.5 s after the loading screen ended was undone, and the
+        # client was lost.
+        _settle["since"] = max(_settle["since"], world_state.loading_ended_at())
     while time.time() - _settle.get("refused", 0.0) < REFUSED_HOLD_SECONDS:
         if await client.in_battle():
             break
