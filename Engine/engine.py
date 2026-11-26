@@ -64,6 +64,7 @@ import autologin  # noqa: E402
 import screen_watch  # noqa: E402
 import stuck_policy  # noqa: E402
 import idle_policy  # noqa: E402
+import window_sweep  # noqa: E402
 import auto_equip  # noqa: E402
 import deck_update  # noqa: E402
 import spell_training  # noqa: E402
@@ -2672,22 +2673,55 @@ async def watchdog(client):
 
 screen = screen_watch.Watch()
 login = {"credentials": None}  # kept in memory only, for logging in again after a kick to the login screen
-away = {"place": "world", "since": 0.0, "attempts": 0, "last": 0.0, "checked": 0.0}
+away = {"place": "world", "since": 0.0, "attempts": 0, "last": 0.0, "checked": 0.0, "windows": []}
+
+
+sweep = window_sweep.Tracker()
+SWEEP_AFTER_NO_PROGRESS = 30  # an unknown window counts only once the wizard has stopped making progress
 
 
 async def menu_left_open(client):
-    """A window from MENU_EXITS open over the world while nothing of the engine's is using it."""
+    """What is left open over the world while nothing of the engine's is using it, or None.
+
+    First the windows the engine knows by path (MENU_EXITS); then any other window with a
+    close-like button (window_sweep.py), once he has made no progress for a while. On
+    2026-11-26 a shop's sell page sat open: its Exit is not the buy page's, so MENU_EXITS
+    missed it. The player having the game in front no longer stops this (it did until then,
+    and the user looking at the stuck game is exactly when it must act)."""
     test = state.get("team_up_test")
     if state.get("side_task") or recovery["active"] or team_up["waiting"] or team_up["status"] or (test and not test.done()):
+        away["windows"] = []
         return None
-    if client.is_foreground:
-        return None  # the player has the game in front and may have opened it
     if not await is_free(client):
+        away["windows"] = []
         return None
     for path in MENU_EXITS:
         if await is_visible_by_path(client, path):
-            return path
-    return None
+            away["windows"] = []
+            return path[-2] or path[-1]
+    windows = []
+    if time.time() - state.get("progress_at", time.time()) >= SWEEP_AFTER_NO_PROGRESS:
+        windows = await window_sweep.open_windows(client.root_window)
+    open_for = sweep.seen({w["key"] for w in windows})
+    away["windows"] = [w for w in windows if sweep.may_press(w["key"])]
+    if not away["windows"]:
+        return None
+    first = away["windows"][0]
+    return f"{first['key']} ({round(open_for.get(first['key'], 0))} s)"
+
+
+async def close_open_windows(client):
+    """Close what menu_left_open found: the known exits, then each swept window's close button."""
+    await asyncio.wait_for(exit_menus(client, MENU_EXITS), 15)
+    for window in away.get("windows") or []:
+        button, name, label = window["button"]
+        with contextlib.suppress(Exception):
+            await client.mouse_handler.click_window(button)
+        last = sweep.press(window["key"])
+        emit("window_closed", window=window["key"], button=name, label=label, texts=window["texts"])
+        if last:
+            emit("window_left_alone", window=window["key"], texts=window["texts"])
+        await asyncio.sleep(0.5)
 
 
 async def check_where_he_is(client, now):
@@ -2712,7 +2746,7 @@ async def check_where_he_is(client, now):
     if where != away["place"]:
         was = away["place"]
         away.update(place=where, since=clock, attempts=0, last=0.0)
-        emit("place_changed", place=where, was=was, menu=menu[-2] if menu else None)
+        emit("place_changed", place=where, was=was, menu=menu)
         if where == "world" and was in ("character", "login"):
             # Back in the world after the game sent him out of it: the loops start over.
             state["restart_loops"] = {"reason": f"back in the world after the {was} screen"}
@@ -2726,7 +2760,7 @@ async def check_where_he_is(client, now):
     away["last"] = clock
     seconds = round(clock - away["since"])
     emit("out_of_world_action", place=where, action=action, seconds=seconds, attempt=away["attempts"],
-         menu=menu[-2] if menu else None)
+         menu=menu)
     if action == "press_play":
         # 2026-11-25 23:29Z: after "Unable to find your zone on server" the Reconnect button led
         # to the character screen, and he sat there with every loop waiting (found by the user).
@@ -2735,7 +2769,9 @@ async def check_where_he_is(client, now):
         emit("pressing_play", again=True, waited=seconds)
         await click_window_by_path(client, play_button_path, True)
     elif action == "close_menus":
-        await asyncio.wait_for(exit_menus(client, MENU_EXITS), 15)
+        if away["attempts"] == 1:
+            notify(f"A window was left open over the game ({menu}). Closing it.")
+        await close_open_windows(client)
     elif action == "relogin":
         notify("The game went back to the login screen. Logging in again.")
         ok = False
