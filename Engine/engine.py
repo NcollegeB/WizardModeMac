@@ -2609,6 +2609,8 @@ async def questing_loop(client):
 
 
 SOCIAL_WORDS = ("friend", "trade", "group", "invite", "join", "spar", "duel", "teleport to", "endorse")
+# A quest offer is accepted only when nothing in its box is about money (popup_loop).
+NEVER_FOR_QUESTS = ("buy", "purchase", "crown", "subscribe", "upgrade", "member", "pay ", "rent", "sell", "gold", "cost")
 DECLINE_WORDS = ("no", "decline", "ignore", "cancel", "reject", "not now", "close", "skip", "later", "dismiss", "x")
 # Windows that are not message boxes but still cover the screen after playing with others:
 # the post-Team Up "endorse a wizard" panel and friend request panels (user, 2026-11-23:
@@ -2828,6 +2830,15 @@ async def popup_loop(client):
                 # the text box"). The quest book reads its own boxes, so not while it is busy.
                 await client.mouse_handler.click_window(buttons[0][0])
                 emit("info_box_closed", message=message[:200], button=buttons[0][2])
+                reported = None
+                await asyncio.sleep(1)
+            elif ((accept := next((b for b in buttons if b[2].strip().lower() == "accept"), None)) is not None
+                  and "quest" in message.lower() and not quest_book.busy["on"]
+                  and not any(word in " ".join([message] + [b[2] for b in buttons]).lower() for word in NEVER_FOR_QUESTS)):
+                # A quest offered in a box (user, 2026-11-26: "it should just hit accept", "accept
+                # every quest it can"). Nothing that buys, sells or subscribes is ever pressed.
+                await client.mouse_handler.click_window(accept[0])
+                emit("quest_offer_accepted", message=message[:200], buttons=labels)
                 reported = None
                 await asyncio.sleep(1)
             elif (message, tuple(labels)) != reported:
