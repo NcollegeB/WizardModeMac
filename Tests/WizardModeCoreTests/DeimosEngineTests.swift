@@ -84,7 +84,7 @@ final class DeimosEngineTests: XCTestCase {
         let object = try JSONSerialization.jsonObject(with: Data(contentsOf: engine.controlFile)) as? [String: Any]
         XCTAssertEqual(object?.filter { $0.key != "combatMode" && $0.key != "travelMode" } as? [String: Bool],
                        ["questing": true, "combat": false, "dialogue": true, "sideQuests": false, "potions": true, "healthGuard": true,
-                        "restartFrozenGame": false, "teamUpAfterLoss": false, "teamUpAlways": false, "spellTraining": false, "spellTrainingDryRun": false,
+                        "restartFrozenGame": false, "teamUpAfterLoss": false, "teamUpAlways": false, "stayInWorld": false, "spellTraining": false, "spellTrainingDryRun": false,
                         "autoEquip": false, "autoEquipDryRun": false, "smartCombat": true])
         XCTAssertEqual(object?["combatMode"] as? String, "auto")
         XCTAssertEqual(object?["travelMode"] as? String, EngineFlags.defaultTravelMode)
@@ -124,6 +124,10 @@ final class DeimosEngineTests: XCTestCase {
                        .checkout(other))
         let pin = root.appendingPathComponent("engine-root"); try (other.path + "\n").write(to: pin, atomically: true, encoding: .utf8)
         XCTAssertEqual(EngineLayout.locate(resources: resources, executable: executable, environment: [:], pinnedRootFile: pin), .checkout(other))
+        // An installed app ignores the pinned checkout and runs its own bundled engine.
+        let installed = URL(fileURLWithPath: "/Applications/WizardModeMac.app/Contents/MacOS/WizardModeMac")
+        XCTAssertEqual(EngineLayout.locate(resources: resources, executable: installed, environment: [:], pinnedRootFile: pin),
+                       .bundled(resources.appendingPathComponent("DeimosEngine")))
     }
 
     func testProcessArgumentsAndEnvironment() throws {

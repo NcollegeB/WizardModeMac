@@ -85,6 +85,21 @@ class Routes(unittest.TestCase):
         self.assertIsNone(graph.route(0, 2))
 
 
+class RouteHops(unittest.TestCase):
+    def test_follows_a_winding_street(self):
+        # an L-shaped street: east 6,000 then north 6,000; the straight line to the end is not walkable
+        pts = [P(x, 0) for x in range(0, 6001, 1000)] + [P(6000, y) for y in range(1000, 6001, 1000)]
+        graph = travel.Graph(pts, [(i, i + 1) for i in range(len(pts) - 1)])
+        hop = travel.route_hop(graph, P(0, 0), P(6000, 6000), 5000)
+        self.assertEqual((hop.x, hop.y), (5000, 0), "the furthest point along the route within 5,000")
+        hop = travel.route_hop(graph, P(5000, 0), P(6000, 6000), 5000)
+        self.assertEqual((hop.x, hop.y), (6000, 4000))
+
+    def test_nothing_in_reach(self):
+        graph = travel.Graph([P(0, 0), P(9000, 0)], [(0, 1)])
+        self.assertIsNone(travel.route_hop(graph, P(0, 0), P(9000, 0), 5000))
+
+
 class Walking(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         travel._graphs.clear()

@@ -72,7 +72,7 @@ struct WizardModeMain {
 }
 
 /// The same engine control as the window, for a terminal:
-/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off restartFrozenGame=on teamUpAfterLoss=on teamUpAlways=on spellTraining=on spellTrainingDryRun=off autoEquip=on autoEquipDryRun=off smartCombat=off travelMode=jump|hops|walk autoLogin=on]`,
+/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off restartFrozenGame=on teamUpAfterLoss=on teamUpAlways=on stayInWorld=on spellTraining=on spellTrainingDryRun=off autoEquip=on autoEquipDryRun=off smartCombat=off travelMode=jump|hops|walk autoLogin=on]`,
 /// `--engine-set <name>=on|off ...`,
 /// `--engine-status`, `--engine-stop`.
 enum EngineCommand {
@@ -98,6 +98,7 @@ enum EngineCommand {
             case "restartFrozenGame": flags.restartFrozenGame = value
             case "teamUpAfterLoss": flags.teamUpAfterLoss = value
             case "teamUpAlways": flags.teamUpAlways = value
+            case "stayInWorld": flags.stayInWorld = value
             case "spellTraining": flags.spellTraining = value
             case "spellTrainingDryRun": flags.spellTrainingDryRun = value
             case "autoEquip": flags.autoEquip = value
