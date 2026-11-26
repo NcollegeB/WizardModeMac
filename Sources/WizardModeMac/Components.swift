@@ -287,15 +287,22 @@ struct RunState: Equatable {
     let systemImage: String
     let live: Bool
 
-    init(running: Bool, status: EngineStatus?) {
+    init(running: Bool, status: EngineStatus?, liveness: EngineLiveness.State = .running) {
         guard running else {
             title = "Stopped"; school = .death; systemImage = "pause.fill"; live = false; return
         }
         live = true
+        switch liveness {
+        case .starting: title = "Starting"; school = .storm; systemImage = "hourglass"; return
+        case .busy: title = "Busy"; school = .storm; systemImage = "hourglass"; return
+        case .stopping: title = "Detaching"; school = .balance; systemImage = "eject.fill"; return
+        default: break
+        }
         switch status?.phase {
         case "running":
             if status?.stuck != nil { title = "Stuck"; school = .myth; systemImage = "exclamationmark.triangle.fill" }
             else if status?.battle == true { title = "In a duel"; school = .fire; systemImage = "flame.fill" }
+            else if status?.pauseText != nil { title = "Paused"; school = .balance; systemImage = "pause.circle.fill" }
             else if status?.recovering == true { title = "Recovering"; school = .ice; systemImage = "heart.fill" }
             else { title = "Running"; school = .life; systemImage = "play.fill" }
         case "stopping": title = "Detaching"; school = .balance; systemImage = "eject.fill"

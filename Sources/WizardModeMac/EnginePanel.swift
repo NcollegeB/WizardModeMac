@@ -7,9 +7,25 @@ import WizardModeCore
 /// Front end for the Deimos engine: live On/Off toggles, a status readout and the live activity log.
 @MainActor
 final class EngineSession: ObservableObject {
-    @Published var flags: EngineFlags { didSet { if flags != oldValue { flagsChanged() } } }
+    /// What the window shows. While an engine runs this is what it reports; only the user's own
+    /// edits are saved (`switches`).
+    @Published var flags: EngineFlags { didSet { if flags != oldValue { flagsChanged(from: oldValue) } } }
+    /// The user's own switches, kept apart from the engine's (SwitchMemory). Saved, and used by Start.
+    private var switches: SwitchMemory
     @Published private(set) var status: EngineStatus?
-    @Published private(set) var running = false
+    /// How the engine is doing beyond its phase: starting, running, busy, stopping (EngineLiveness).
+    @Published private(set) var liveState: EngineLiveness.State = .idle
+    @Published private(set) var running = false {
+        didSet {
+            // The Mac stays awake while an engine runs (KeepAwake), and may sleep again after.
+            keepAwake.hold(running)
+            if oldValue, !running { showUserSwitches() }
+        }
+    }
+    /// True while on battery, where a closed lid still means sleep.
+    @Published private(set) var onBattery = false
+    private let keepAwake = KeepAwake()
+    private var powerCheckedAt = Date.distantPast
     @Published private(set) var message = ""
     @Published var autoLogin: Bool { didSet { UserDefaults.standard.set(autoLogin, forKey: Self.autoLoginKey) } }
     /// The screen watchdog runs in this app while the engine runs. On unless turned off.
@@ -26,6 +42,10 @@ final class EngineSession: ObservableObject {
     private var worldListRead = Date.distantPast
     /// Set while the screen watch cannot look at the game (ScreenPermission).
     @Published private(set) var screenBlind: String?
+    /// What a first run needs (SetupChecks), checked every few seconds.
+    @Published private(set) var setupChecks: [SetupCheck] = []
+    @Published private(set) var setupSeen = UserDefaults.standard.bool(forKey: EngineSession.setupSeenKey)
+    private static let setupSeenKey = "setupCardSeen"
     private var toldBlind = false
     private static let screenWatchKey = "screenWatch"
     private static let grantedBuildKey = "screenGrantedBuild"
@@ -41,11 +61,10 @@ final class EngineSession: ObservableObject {
     private static let autoLoginKey = "autoLogin"
     private let engine: DeimosEngine?
     private var stopping = false
-    /// When the engine was first seen not running. The status file is rewritten every couple
-    /// of seconds, and a read can land on the moment it is being replaced (under Wine the
-    /// replace is not atomic), so one miss is not a stop (user, 2026-11-26: "The engine stopped
-    /// unexpectedly" every 5 seconds while it ran fine).
-    private var missingSince: Date?
+    /// Follows the engine by its run id, heartbeat, event-loop lag and Mac process, so a busy
+    /// engine is not taken for a stopped one (user, 2026-11-26: "The engine stopped unexpectedly"
+    /// every 5 seconds while it ran fine; stability plan, cause C).
+    private var liveness = EngineLiveness()
     private var adopting = false
     private var lastLocalEdit = Date.distantPast
     private var lastNoticeID = 0.0
@@ -55,9 +74,10 @@ final class EngineSession: ObservableObject {
     private static let defaultsKey = "engineFlags"
 
     init() {
-        if let data = UserDefaults.standard.data(forKey: Self.defaultsKey),
-           let saved = try? JSONDecoder().decode(EngineFlags.self, from: data) { flags = saved }
-        else { flags = EngineFlags() }
+        let savedFlags = UserDefaults.standard.data(forKey: Self.defaultsKey)
+            .flatMap { try? JSONDecoder().decode(EngineFlags.self, from: $0) } ?? EngineFlags()
+        switches = SwitchMemory(saved: savedFlags)
+        flags = savedFlags
         autoLogin = UserDefaults.standard.bool(forKey: Self.autoLoginKey)
         screenWatch = UserDefaults.standard.object(forKey: Self.screenWatchKey) as? Bool ?? true
         let saved = LoginKeychain().savedUsername()
@@ -84,8 +104,12 @@ final class EngineSession: ObservableObject {
                 return
             }
         }
+        // The user's own switches, not ones an earlier engine had switched off by itself.
+        showUserSwitches()
         do {
-            try engine.start(flags: flags, login: login)
+            let runId = try engine.start(flags: switches.saved, login: login)
+            liveness.started(runId: runId)
+            liveState = liveness.state
             stopping = false; running = true; message = "Starting the engine…"
         } catch { message = error.localizedDescription }
     }
@@ -112,6 +136,9 @@ final class EngineSession: ObservableObject {
         guard let engine, running else { return }
         engine.requestStop()
         stopping = true
+        // The deadline after which the window says what is still running. A duel is played out first.
+        liveness.stopRequested(inDuel: status?.battle == true)
+        liveState = liveness.state
         message = status?.battle == true ? "Finishing the current duel, then detaching…" : "Detaching from the game…"
     }
 
@@ -143,6 +170,11 @@ final class EngineSession: ObservableObject {
         while !Task.isCancelled {
             refresh()
             scanCrashReports()
+            if Date().timeIntervalSince(powerCheckedAt) >= 10 {
+                powerCheckedAt = Date()
+                let battery = KeepAwake.onBattery
+                if battery != onBattery { onBattery = battery }
+            }
             if let at = restartAt, Date() >= at {
                 restartAt = nil
                 if !running { start() }
@@ -156,6 +188,7 @@ final class EngineSession: ObservableObject {
     func watchScreen() async {
         while !Task.isCancelled {
             checkScreenPermission()
+            checkSetup()
             // After the engine stops because the game closed, keep looking for a while: a client
             // that dies can leave its Mac window on screen with nothing behind it.
             let afterClose = Date() < ghostWatchUntil
@@ -176,6 +209,23 @@ final class EngineSession: ObservableObject {
             }
             try? await Task.sleep(nanoseconds: 3_000_000_000)
         }
+    }
+
+    /// The "Getting started" card shows while something required is missing, and on a first
+    /// launch until the user has seen it.
+    var showSetup: Bool { !setupChecks.isEmpty && (SetupChecks.needsAttention(setupChecks) || !setupSeen) }
+
+    func dismissSetup() {
+        setupSeen = true
+        UserDefaults.standard.set(true, forKey: Self.setupSeenKey)
+    }
+
+    private func checkSetup() {
+        let checks = SetupChecks.evaluate(gameFound: DeimosEngine.gameInstalled(at: engine?.gameApp ?? DeimosEngine.defaultGameApp()),
+                                          runtimeReady: engine != nil,
+                                          screenRecording: screenWatch ? CGPreflightScreenCaptureAccess() : nil,
+                                          loginSaved: savedUsername != nil)
+        if checks != setupChecks { setupChecks = checks }
     }
 
     /// Checked every three seconds, engine running or not: a blind screen watch is said loudly.
@@ -230,9 +280,6 @@ final class EngineSession: ObservableObject {
                            : "Wizard101 has died but left a window this app could not close. Force Quit it.")
     }
 
-    /// How long the engine must look gone before it counts as stopped (unless it said so).
-    static let stopGrace: TimeInterval = 10
-
     private func refresh() {
         guard let engine else { return }
         if Date().timeIntervalSince(worldListRead) > 10 {
@@ -241,84 +288,151 @@ final class EngineSession: ObservableObject {
             if found != worldChoices { worldChoices = found }
         }
         let latest = engine.status()
-        let alive = engine.isRunning
-        if alive { status = latest; missingSince = nil }
-        if !alive, running, latest?.phase != "stopped", !stopping {
-            let since = missingSince ?? Date()
-            missingSince = since
-            if Date().timeIntervalSince(since) < Self.stopGrace { return }
+        let wasActive = liveness.state.isActive
+        let state = liveness.observe(status: latest, ownProcess: engine.ownRun, processExists: DeimosEngine.processExists)
+        if state != liveState { liveState = state }
+        guard state.isActive else {
+            if wasActive || running { engineEnded(state, latest: latest) }
+            return
         }
-        if alive, !running {
+        // Only the followed run's status: while a new engine waits for an old one, the file is the old one's.
+        let current = latest.flatMap { $0.runId == nil || $0.runId == liveness.runId ? $0 : nil }
+        if let current { status = current }
+        if !running {
             // An engine started earlier (or from a terminal) is still attached: show its toggles, not ours.
             running = true
-            if let latest, latest.phase == "running" {
-                adopting = true
-                flags = latest.flags(over: flags)
-                adopting = false
-            }
+            if let current, current.phase == "running" { showEngineSwitches(current.flags(over: flags)) }
         }
-        if !alive, running {
-            let asked = stopping || latest?.stopReason == "stop file"
-            running = false; stopping = false; missingSince = nil
-            message = latest?.stopReason.map { "Stopped: \($0)" } ?? "Stopped"
-            let said = latest?.stopReason.map { "The engine stopped: \($0)" } ?? "The engine stopped unexpectedly."
-            if !asked && latest?.stopReason == nil {
-                IncidentLog.record(IncidentLog.engineStop(status: latest, runDirectory: engine.runDirectory), runDirectory: engine.runDirectory)
-            }
-            if !asked, restarts.shouldRestart(reason: latest?.stopReason, enabled: flags.restartFrozenGame && autoLogin) {
-                // Nothing drives the wizard while the engine is stopped, so it is started again.
-                restartAt = Date().addingTimeInterval(EngineRestartPolicy.delay)
-                message += ". Starting it again in a minute."
-                Self.notify(said + ". Starting it again in a minute.")
-            } else if !asked { Self.notify(said) }
-            if latest?.stopReason?.contains("closed") == true { ghostWatchUntil = Date().addingTimeInterval(180) }
-        }
-        if alive, let notice = latest?.notice, notice.id != lastNoticeID {
+        if let notice = current?.notice, notice.id != lastNoticeID {
             // A notice from before this window opened is old news.
             if Date().timeIntervalSince1970 - notice.id < 60 { Self.notify(notice.text) }
             lastNoticeID = notice.id
         }
-        if alive, let latest, latest.phase == "running", Date().timeIntervalSince(lastLocalEdit) > 2 {
+        if let current, current.phase == "running", Date().timeIntervalSince(lastLocalEdit) > 2 {
             // Toggles changed somewhere else (a terminal, another window): show what the engine has.
-            let current = latest.flags(over: flags)
-            if current != flags { adopting = true; flags = current; adopting = false }
+            showEngineSwitches(current.flags(over: flags))
         }
-        guard alive, !stopping, let latest else { return }
-        switch latest.phase {
-        case "waiting for the game": message = "Waiting for Wizard101. Open the game and enter the world."
-        case "starting the game and logging in": message = "Starting Wizard101 and logging in…"
-        case "attaching": message = "Attaching to the game…"
-        case "waiting for a wizard to enter the world": message = "Waiting for you to pick a wizard and enter the world."
-        case "running":
-            message = latest.stuck != nil ? latest.stuck!
-                : latest.battle == true ? "In a duel"
-                : latest.teamUp != nil ? latest.teamUp!
-                : latest.recovering == true ? "Recovering health before the next fight" : "Running in the background"
-        case "stopping": message = "Detaching from the game…"
-        default: break
+        message = Self.describe(state, status: current)
+    }
+
+    /// The status card's line for an engine that is there.
+    static func describe(_ state: EngineLiveness.State, status: EngineStatus?, now: Date = Date()) -> String {
+        switch state {
+        case .starting:
+            return "Starting the engine…"
+        case .busy(let seconds):
+            if let status, now.timeIntervalSince1970 - status.updated < EngineLiveness.heartbeatTolerance {
+                return "Busy with a long step (\(seconds) s behind)"
+            }
+            return "Not reporting for \(seconds) s, but its process is still running"
+        case .stopping(let seconds, let overdue):
+            guard overdue else {
+                return (status?.battle == true ? "Finishing the current duel, then detaching…" : "Detaching from the game…") + " \(seconds) s"
+            }
+            // Past the deadline: say what is still there. The game itself is never ended.
+            var still = "Not stopped after \(seconds) s. "
+            if let status, now.timeIntervalSince1970 - status.updated < EngineLiveness.heartbeatTolerance {
+                still += "The engine still reports \u{201C}\(status.phase)\u{201D}"
+                if let leftovers = status.leftovers, leftovers > 0 { still += " with \(leftovers) task\(leftovers == 1 ? "" : "s") that would not stop" }
+                still += "."
+            } else if let pid = status?.hostPid {
+                still += "The engine has gone quiet, but its process (\(pid)) is still running."
+            } else {
+                still += "The engine has gone quiet but has not exited."
+            }
+            return still + " The game is left as it is. Press Stop to ask again."
+        case .running:
+            guard let status else { return "Running" }
+            switch status.phase {
+            case "waiting for the game": return "Waiting for Wizard101. Open the game and enter the world."
+            case "starting the game and logging in": return "Starting Wizard101 and logging in…"
+            case "attaching": return "Attaching to the game…"
+            case "waiting for the last engine to exit": return "Waiting for the last engine to let go of the game…"
+            case "waiting for a wizard to enter the world": return "Waiting for you to pick a wizard and enter the world."
+            case "running":
+                return status.stuck ?? (status.battle == true ? "In a duel" : nil) ?? status.pauseText ?? status.teamUp
+                    ?? (status.recovering == true ? "Recovering health before the next fight" : "Running in the background")
+            case "stopping": return "Detaching from the game…"
+            default: return status.phase.prefix(1).uppercased() + status.phase.dropFirst()
+            }
+        case .idle, .stopped, .gone, .anotherEngine:
+            return ""
         }
     }
 
-    /// Posted through the system's script runner, which needs no permission prompt of its own.
+    /// Once for every engine that ends: the window shows it, says it once, and starts it again
+    /// only for a stop a new start can fix (EngineRestartPolicy).
+    private func engineEnded(_ state: EngineLiveness.State, latest: EngineStatus?) {
+        guard let engine else { return }
+        let askedHere = stopping
+        liveness.reset()
+        liveState = .idle
+        running = false; stopping = false
+        let code: String?, reason: String?, asked: Bool
+        switch state {
+        case .stopped(let stop):
+            code = stop.code; reason = stop.reason; asked = askedHere || stop.requested
+        case .anotherEngine:
+            // This start gave way to an engine that was already attached. If that one still
+            // reports, the next look follows it; otherwise it holds the game without reporting.
+            message = "Another engine is already attached to the game, so this one gave way. If that engine reports, the window follows it; if not, wait a minute and press Start again."
+            Self.notify("Another engine is already attached to the game, so this one did not start.")
+            return
+        default:
+            code = nil; reason = nil; asked = askedHere
+        }
+        message = asked ? "Stopped" : reason.map { "Stopped: \($0)" } ?? "The engine ended without saying why"
+        let said = reason.map { "The engine stopped: \($0)" } ?? "The engine ended without saying why"
+        if !asked, reason == nil {
+            IncidentLog.record(IncidentLog.engineStop(status: latest, runDirectory: engine.runDirectory), runDirectory: engine.runDirectory)
+        }
+        if !asked, restarts.shouldRestart(code: code, reason: reason, enabled: flags.restartFrozenGame && autoLogin) {
+            // Nothing drives the wizard while the engine is stopped, so it is started again.
+            restartAt = Date().addingTimeInterval(EngineRestartPolicy.delay)
+            message += ". Starting it again in a minute."
+            Self.notify(said + ". Starting it again in a minute.")
+        } else if !asked { Self.notify(said + ".") }
+        let closed = ["game_closed", "game_closed_during_login", "closed_too_often"].contains(code ?? "") || reason?.contains("closed") == true
+        if closed { ghostWatchUntil = Date().addingTimeInterval(180) }
+    }
+
+    /// A macOS notification. Repeats and bursts are folded (Notices, NoticeGate).
     static func notify(_ text: String) {
-        let quoted = text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        let run = Process()
-        run.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        run.arguments = ["-e", "display notification \"\(quoted)\" with title \"WizardModeMac\" sound name \"Glass\""]
-        try? run.run()
+        Notices.post(text)
     }
 
-    private func flagsChanged() {
-        if let data = try? JSONEncoder().encode(flags) { UserDefaults.standard.set(data, forKey: Self.defaultsKey) }
-        guard running, !adopting, let engine else { return }
+    /// Only an edit made in this window is the user's. Switches taken over from a running engine
+    /// are shown, never saved: the engine pauses questing by itself, and saving that left questing
+    /// off for the next Start (stability plan 2026-11-26, cause E).
+    private func flagsChanged(from old: EngineFlags) {
+        guard !adopting else { return }
+        if switches.userEdited(from: old, to: flags), let data = try? JSONEncoder().encode(switches.saved) {
+            UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+        }
+        guard running, let engine else { return }
         lastLocalEdit = Date()
         do { try engine.setFlags(flags) } catch { message = error.localizedDescription }
+    }
+
+    /// Shows what a running engine reports, without saving it.
+    private func showEngineSwitches(_ reported: EngineFlags) {
+        switches.engineReported(reported)
+        guard reported != flags else { return }
+        adopting = true; flags = reported; adopting = false
+    }
+
+    /// Back to the user's own switches once no engine is running.
+    private func showUserSwitches() {
+        switches.engineGone()
+        guard switches.shown != flags else { return }
+        adopting = true; flags = switches.shown; adopting = false
     }
 }
 
 struct EnginePanel: View {
     @ObservedObject var session: EngineSession
     @StateObject private var activity = ActivityModel()
+    @StateObject private var updater = UpdaterLink()
 
     var body: some View {
         HStack(spacing: 0) {
@@ -333,6 +447,7 @@ struct EnginePanel: View {
                             .padding(10).frame(maxWidth: .infinity, alignment: .leading)
                             .background(RoundedRectangle(cornerRadius: 10).fill(Color.red))
                     }
+                    if session.showSetup { setupCard }
                     statusCard
                     Card(title: "Automation", systemImage: nil) {
                         Toggle(isOn: $session.flags.questing) {
@@ -450,10 +565,11 @@ struct EnginePanel: View {
                     }
                     DeckSection(engineRunning: session.running)
                     loginCard
-                    Text("Runs in the background on the official game. Changes apply at once. Stays in Wizard City, one wizard, no speed changes. It hooks the game client, which can get an account banned.")
+                    Text("Runs in the background on the official game. Changes apply at once. One wizard, no speed changes. It hooks the game client, which can get an account banned.")
                         .font(Theme.body(11, .medium)).foregroundStyle(Theme.onSky.opacity(0.85)).lift()
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 6)
+                    buildFooter
                 }
                 .padding(18)
             }
@@ -472,6 +588,45 @@ struct EnginePanel: View {
         .task { await session.poll() }
         .task { await activity.run() }
         .task { await session.watchScreen() }
+        .task { await updater.poll() }
+    }
+
+    /// Which build this is, and whether the running engine is the same one. The updater installs
+    /// main by itself, so the window says which code it runs.
+    private var buildFooter: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(BuildInfo.current.label())
+                .font(Theme.body(10.5, .medium).monospacedDigit()).foregroundStyle(Theme.onSky.opacity(0.7)).lift()
+                .textSelection(.enabled)
+            if session.running, let mismatch = BuildInfo.current.mismatch(engineBuild: session.status?.build) {
+                Label(mismatch, systemImage: "exclamationmark.triangle.fill")
+                    .font(Theme.body(11, .semibold)).foregroundStyle(Theme.School.myth.bright).lift()
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            // The automatic updater, for the copy it installs: what it is doing, and its two buttons.
+            if updater.isManagedCopy, let update = updater.state {
+                if let line = update.footerLine {
+                    Label(line, systemImage: update.isProblem ? "exclamationmark.triangle.fill" : "arrow.down.circle")
+                        .font(Theme.body(11, .semibold))
+                        .foregroundStyle(update.isProblem ? Theme.School.myth.bright : Theme.onSky.opacity(0.85)).lift()
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if update.canInstall || update.canGoBack {
+                    HStack(spacing: 12) {
+                        if update.canInstall { Button("Install and reopen") { updater.install() } }
+                        if update.canGoBack { Button("Go back to the previous version") { updater.goBack() } }
+                    }
+                    .buttonStyle(.link).font(Theme.body(11, .semibold))
+                    .disabled(session.running || updater.working)
+                    .help(session.running ? "Stop the engine first." : "The app closes and opens again on the other version.")
+                }
+                if let answer = updater.answer {
+                    Text(answer).font(Theme.body(11, .medium)).foregroundStyle(Theme.onSky.opacity(0.85)).lift()
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(.horizontal, 6)
     }
 
     private var header: some View {
@@ -501,7 +656,28 @@ struct EnginePanel: View {
                 Text("Deimos for the Mac game").font(Theme.body(11.5, .medium)).foregroundStyle(Theme.onSky.opacity(0.9)).lift()
             }
             Spacer(minLength: 4)
-            StatusPill(state: RunState(running: session.running, status: session.status))
+            StatusPill(state: RunState(running: session.running, status: session.status, liveness: session.liveState))
+        }
+    }
+
+    /// What a first run needs, each with its one-line fix.
+    private var setupCard: some View {
+        Card(title: "Getting started", systemImage: nil) {
+            ForEach(session.setupChecks) { check in
+                VStack(alignment: .leading, spacing: 2) {
+                    Label(check.title, systemImage: check.ok ? "checkmark.circle.fill" : check.required ? "xmark.circle.fill" : "circle")
+                        .font(Theme.body(12.5, .semibold))
+                        .foregroundStyle(check.ok ? Theme.School.life.deep : check.required ? Color.red : Theme.inkSoft)
+                    if !check.ok {
+                        Text(check.fix)
+                            .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.inkSoft)
+                            .fixedSize(horizontal: false, vertical: true).padding(.leading, 22)
+                    }
+                }
+            }
+            if !SetupChecks.needsAttention(session.setupChecks) {
+                Button("Got it") { session.dismissSetup() }
+            }
         }
     }
 
@@ -533,6 +709,13 @@ struct EnginePanel: View {
                 Label(session.message, systemImage: "sparkles")
                     .font(Theme.body(12.5, .medium)).foregroundStyle(Theme.ink)
                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
+            if session.running, session.onBattery {
+                // The app keeps the Mac awake while the engine runs, but nothing keeps a closed lid on battery awake.
+                Label("On battery: the Mac stays awake while this runs, but closing the lid still puts it to sleep.",
+                      systemImage: "battery.50")
+                    .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.inkSoft)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if session.running {
                 Button { session.stop() } label: { Label("Stop", systemImage: "stop.fill") }
