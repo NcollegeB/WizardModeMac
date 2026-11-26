@@ -998,6 +998,75 @@ async def travel_to_quest_zone(client, objective):
     emit("travel_to_quest_zone_done", place=place, result=result, zone=await client.zone_name())
 
 
+def arrowless_target(objective):
+    """"golem court smith" from "Go To Golem Court Smith in Golem Court": who or what a
+    Go To / Talk To step names, without its place."""
+    text = (objective or "").split("<")[0].strip()
+    low = text.lower()
+    for prefix in ARROW_QUEST_PREFIXES:
+        if low.startswith(prefix):
+            text = text[len(prefix):]
+            break
+    else:
+        return ""
+    if " in " in text:
+        text = text.rsplit(" in ", 1)[0]
+    return text.strip().lower()
+
+
+async def go_to_named(client, objective) -> bool:
+    """A Go To / Talk To step with no quest arrow (the Quest Helper is not allowed for that
+    quest): find what it names among the zone's objects by their shown names, the game's own
+    names (cache_handler), go up to it and, for Talk To, press X. True when it was found.
+    Live, 2026-11-26: "Go To Golem Court Smith in Golem Court" had no arrow."""
+    target = arrowless_target(objective)
+    if len(target) < 3:
+        return False
+    tried = state.setdefault("named_tried", {})
+    if time.time() - tried.get(target, 0) < 60:
+        return False
+    tried[target] = time.time()
+    from thefuzz import fuzz
+    me = await client.body.position()
+    best = None
+    for entity in await client.get_base_entity_list():
+        with contextlib.suppress(Exception):
+            template = await entity.object_template()
+            shown = await client.cache_handler.get_langcode_name(await template.display_name())
+            if not shown:
+                continue
+            score = fuzz.token_sort_ratio(shown.lower(), target)
+            if target in shown.lower() or shown.lower() in target:
+                score = max(score, 90)
+            if score < 80:
+                continue
+            where = await entity.location()
+            key = (score, -me.distance(where))
+            if best is None or key > best[0]:
+                best = (key, shown, where)
+    if best is None:
+        emit("named_target_not_found", target=target, zone=await client.zone_name())
+        return False
+    _, shown, where = best
+    emit("named_target", target=target, found=shown, at=str(where))
+    d = max(me.distance(where), 1.0)
+    stand = XYZ(where.x + (me.x - where.x) * 150 / d, where.y + (me.y - where.y) * 150 / d, where.z)
+    await client.teleport(stand)
+    await asyncio.sleep(2)
+    if objective.lower().startswith("talk "):
+        if not await is_visible_by_path(client, ["WorldView", "NPCRangeWin"]):
+            with contextlib.suppress(Exception):
+                await client.goto(where.x, where.y)
+            await asyncio.sleep(1)
+        if await is_visible_by_path(client, ["WorldView", "NPCRangeWin"]):
+            await client.send_key(Keycode.X, 0.1)
+            await asyncio.sleep(3)
+    else:
+        with contextlib.suppress(Exception):
+            await client.goto(where.x, where.y)   # a Go To step completes by arriving
+    return True
+
+
 async def guarded_auto_collect_rewrite(self, client):
     objective = (await read_objective(client) or "").lower()
     plain_defeat = objective.startswith("defeat ") and " collect " not in objective
@@ -1005,6 +1074,12 @@ async def guarded_auto_collect_rewrite(self, client):
     # "WC_Triton" in "... in Triton Avenue", "KT_Hub" by its name "the oasis"; a building of
     # the street is not the street.
     in_quest_zone = worlds.zone_named_in(zone, objective, display_zones(), numbered_parts=False)
+    if objective.startswith(ARROW_QUEST_PREFIXES) and in_quest_zone and await is_free(client):
+        # This step has no arrow (the search only runs then); find what it names here.
+        with contextlib.suppress(Exception):
+            if await asyncio.wait_for(go_to_named(client, objective), 60):
+                await asyncio.sleep(2)
+                return
     if objective.startswith(ARROW_QUEST_PREFIXES) or plain_defeat or not ZONE_SEARCH or not in_quest_zone:
         # Deimos searches whatever zone the wizard stands in; searching Ravenwood for
         # cogs that lie in Triton Avenue only adds risk.
