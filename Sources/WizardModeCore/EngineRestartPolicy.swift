@@ -6,7 +6,7 @@ import Foundation
 /// nothing in the game drives him and the app only showed a notification. With "Restart the game
 /// if it freezes, dies or stays stuck" on, the app now starts the engine again a minute after it
 /// stops for a reason that a fresh start can fix, at most `perHour` times an hour. Stops that need
-/// the user (a stop they asked for, a login problem, leaving Wizard City, another engine) are left alone.
+/// the user (a stop they asked for, a login problem, a membership wall, another engine) are left alone.
 public struct EngineRestartPolicy: Equatable, Sendable {
     public static let delay: TimeInterval = 60
     public static let perHour = 3

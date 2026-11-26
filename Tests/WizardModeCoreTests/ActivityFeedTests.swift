@@ -223,4 +223,9 @@ final class ActivityFeedTests: XCTestCase {
         let failed = ActivityText.describeEvent(["kind": "world_trip_failed", "world": "DragonSpire", "name": "Dragonspyre", "why": "the Spiral door's map did not open"], memory: &memory)
         XCTAssertEqual(failed?.title, "Could not reach Dragonspyre")
     }
+
+    func testZonesOfOtherWorldsLoseTheirCodeToo() {
+        XCTAssertEqual(ActivityText.prettyZone("Krokotopia/KT_Interiors/KT_PalaceOfFire"), "Palace Of Fire")
+        XCTAssertEqual(ActivityText.prettyZone("WizardCity/WC_Streets/WC_OldeTown"), "Olde Town")
+    }
 }
