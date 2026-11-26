@@ -4212,6 +4212,13 @@ async def hunt_side_quests(client) -> bool:
         if worlds.world_of(zone) != world:
             continue
         if await client.zone_name() != zone:
+            here = await client.zone_name() or ""
+            if here not in known_travel_zones(here):
+                # The navigator cannot start from a zone its map does not list: on 2026-11-26
+                # (13:55Z) the trip to the Duel Arena ended in its tutorial arena, and every
+                # later zone was "unreached" for an hour. The dorm is the way back onto the map.
+                emit("hunt_off_the_map", zone=here)
+                await _back_onto_the_map(client)
             from wizwalker.extensions.wizsprinter.wiz_navigator import toZone
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(toZone([client], zone), 300)
@@ -4250,6 +4257,24 @@ async def hunt_side_quests(client) -> bool:
                 return True
     emit("hunt_side_quests_done", talked=len(talked))
     return False
+
+
+async def _back_onto_the_map(client):
+    """The dorm, then out of its door: a zone the navigator's map lists."""
+    with contextlib.suppress(Exception):
+        await close_info_box(client)
+    await go_to_dorm(client, await client.stats.current_hitpoints(), why="hunt_via_dorm")
+    for _ in range(60):
+        if await client.zone_name() == DORM and not await client.is_loading():
+            break
+        await asyncio.sleep(0.5)
+    if await client.zone_name() == DORM:
+        await asyncio.sleep(3)
+        await leave_dorm(client)
+        for _ in range(80):
+            if await client.zone_name() not in (DORM, None) and not await client.is_loading():
+                break
+            await asyncio.sleep(0.5)
 
 
 async def _world_after_talk(client) -> str:
