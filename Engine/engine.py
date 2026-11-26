@@ -2685,7 +2685,7 @@ def idle_seconds() -> float:
 def note_close(by, window, decision, **details):
     """Log one press with the closer and the rule that fired (window_policy.decide)."""
     name, label = window.buttons[decision.button] if decision.button is not None else ("", "")
-    emit("window_closed", by=by, kind=decision.kind, rule=decision.rule, window=window.key or window.name,
+    emit("window_closed", by=by, window_kind=decision.kind, rule=decision.rule, window=window.key or window.name,
          button=name, label=label, text=" ".join(window.texts)[:200], **details)
 
 
@@ -2752,7 +2752,7 @@ def record_unknown_window(window, tree, decision, seconds):
         os.makedirs(folder, exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
             json.dump(record, f, indent=1)
-    emit("window_unknown", window=window.key or window.name, kind=decision.kind, seconds=round(seconds),
+    emit("window_unknown", window=window.key or window.name, window_kind=decision.kind, seconds=round(seconds),
          texts=list(window.texts[:4]), buttons=list(window.buttons[:8]), file=os.path.basename(path))
 
 
@@ -2802,7 +2802,7 @@ async def close_spiral_map(client) -> bool:
     if not await is_visible_by_path(client, SPIRAL_MAP_GO):
         return False
     await click_window_by_path(client, SPIRAL_MAP_EXIT)
-    emit("window_closed", by="spiral map", kind=window_policy.BOX, rule="spiral_map", window="WorldView/messageBoxBG",
+    emit("window_closed", by="spiral map", window_kind=window_policy.BOX, rule="spiral_map", window="WorldView/messageBoxBG",
          button="cancelButton", label="", text="")
     return True
 
@@ -2821,12 +2821,12 @@ async def check_membership_wall(client) -> bool:
             state["upsell_closed_at"] = time.time()
             if wall["decline"] is not None:
                 await client.mouse_handler.click_window(wall["decline"])
-            emit("window_closed", by="wall check", kind=kind, rule=rule, window=wall["panel"],
+            emit("window_closed", by="wall check", window_kind=kind, rule=rule, window=wall["panel"],
                  button=wall["decline_name"] or "", label="", text=" ".join(wall["texts"])[:200])
         return False
     if wall["decline"] is not None:
         await client.mouse_handler.click_window(wall["decline"])
-        emit("window_closed", by="wall check", kind=kind, rule=rule, window=wall["panel"],
+        emit("window_closed", by="wall check", window_kind=kind, rule=rule, window=wall["panel"],
              button=wall["decline_name"], label="", text=" ".join(wall["texts"])[:200])
     await stop_at_membership_wall(client, "window", text=" ".join(wall["texts"]), button=wall["decline_name"],
                                   panel=wall["panel"], buttons=wall["buttons"])
@@ -2918,7 +2918,7 @@ async def popup_loop(client):
                 await asyncio.sleep(5 if decision.rule == "reconnect" else 1)
             elif decision.action == window_policy.LEAVE and (window.texts, window.buttons) != reported:
                 reported = (window.texts, window.buttons)
-                emit("window_left_alone", by="message box", kind=decision.kind, rule=decision.rule,
+                emit("window_left_alone", by="message box", window_kind=decision.kind, rule=decision.rule,
                      owner=decision.owner, text=" ".join(window.texts)[:200], buttons=list(window.buttons))
         except Exception:
             continue
@@ -3350,13 +3350,13 @@ async def close_open_windows(client):
     exit_button = await shop_window_exit(client)
     if exit_button is not None:
         await client.mouse_handler.click_window(exit_button)
-        emit("window_closed", by="sweep", kind=window_policy.SHOP, rule="left_open", window="WorldView/shopGUI",
+        emit("window_closed", by="sweep", window_kind=window_policy.SHOP, rule="left_open", window="WorldView/shopGUI",
              button="exit", label="", text="")
     for found in away.get("windows") or []:
         with contextlib.suppress(Exception):
             await press(client, found["window"], found["decision"], "sweep")
         if sweep.press(found["key"]):
-            emit("window_left_alone", by="sweep", kind=found["decision"].kind, rule="three_presses",
+            emit("window_left_alone", by="sweep", window_kind=found["decision"].kind, rule="three_presses",
                  window=found["key"], text=" ".join(found["window"].texts)[:200])
         await asyncio.sleep(0.5)
     away["windows"], away["menu"] = [], None
@@ -4074,7 +4074,8 @@ async def _talk_to(client, name, loc):
         sweep_module = globals().get("window_sweep")   # PR "close any menu"; absent before it
         for window in (await sweep_module.open_windows(client.root_window) if sweep_module else []):
             await client.mouse_handler.click_window(window["button"][0])
-            emit("window_closed", window=window["key"], button=window["button"][1], label=window["button"][2], texts=window["texts"])
+            emit("window_closed", by="npc hunt", window_kind=window["kind"], rule="left_open", window=window["key"],
+                 button=window["button"][1], label=window["button"][2], text=" ".join(window["texts"])[:200])
 
 
 async def hunt_side_quests(client) -> bool:

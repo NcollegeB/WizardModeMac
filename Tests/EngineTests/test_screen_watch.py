@@ -100,7 +100,7 @@ class Popups(unittest.TestCase):
         root, close, _ = endorse_ui()
         client, events = FakeClient(root), []
         report = {"popup": {"id": "p1", "kind": "endorse", "text": "Endorse a wizard you played with!"}}
-        pressed = run(sw.handle_popup(client, report, sw.Watch(), lambda k, **d: events.append(k), lambda t: None, now=100))
+        pressed = run(sw.handle_popup(client, report, sw.Watch(), lambda kind, **d: events.append(kind), lambda t: None, now=100))
         self.assertEqual(client.mouse_handler.clicked, [close])
         self.assertEqual(pressed, "CloseButton")
         self.assertIn("screen_popup_closed", events)
@@ -121,7 +121,7 @@ class Popups(unittest.TestCase):
         watch = sw.Watch()
         report = {"popup": {"id": "p2", "kind": "friend", "text": "Someone wants to be your friend"}}
         for t in (0, 1, 5, 10, 15, 20):
-            run(sw.handle_popup(client, report, watch, lambda k, **d: None, notes.append, now=t))
+            run(sw.handle_popup(client, report, watch, lambda kind, **d: None, notes.append, now=t))
         self.assertEqual(watch.popup_attempts, sw.POPUP_ATTEMPTS)
         self.assertEqual(len(notes), 1)
 
@@ -131,11 +131,11 @@ class Popups(unittest.TestCase):
         client, events, notes = FakeClient(FakeWindow("root", children=[box])), [], []
         report = {"popup": {"id": "p3", "kind": "disconnected", "text": "You have been disconnected"}}
         watch = sw.Watch()
-        run(sw.handle_popup(client, report, watch, lambda k, **d: events.append(k), notes.append, now=1))
+        run(sw.handle_popup(client, report, watch, lambda kind, **d: events.append(kind), notes.append, now=1))
         self.assertEqual(client.mouse_handler.clicked, [], "generic boxes wait in case the engine owns them")
         self.assertEqual(events, ["screen_popup_seen"])
         self.assertEqual(len(notes), 1)
-        run(sw.handle_popup(client, report, watch, lambda k, **d: events.append(k), notes.append, now=1 + sw.LINGER_SECONDS))
+        run(sw.handle_popup(client, report, watch, lambda kind, **d: events.append(kind), notes.append, now=1 + sw.LINGER_SECONDS))
         self.assertEqual(client.mouse_handler.clicked, [ok])
         self.assertEqual(events, ["screen_popup_seen", "screen_popup_closed"])
         self.assertEqual(len(notes), 1)
@@ -147,7 +147,7 @@ class Popups(unittest.TestCase):
         report = {"popup": {"id": "r", "kind": "reported", "text": "YOU HAVE BEEN REPORTED!", "button": "OK"}}
         watch = sw.Watch()
         for t in (1, 10, 20):
-            run(sw.handle_popup(client, report, watch, lambda k, **d: None, notes.append, now=t))
+            run(sw.handle_popup(client, report, watch, lambda kind, **d: None, notes.append, now=t))
         self.assertEqual(client.mouse_handler.clicked, [ok])
         self.assertEqual(len(notes), 1)
         self.assertIn("reported", notes[0])
@@ -158,7 +158,7 @@ class Popups(unittest.TestCase):
                                                             FakeWindow("yesButton", "Yes"), no])
         client = FakeClient(FakeWindow("root", children=[box]))
         report = {"popup": {"id": "f", "kind": "friend", "text": "New friend request from Lily Stormcaller"}}
-        run(sw.handle_popup(client, report, sw.Watch(), lambda k, **d: None, lambda t: None, now=0))
+        run(sw.handle_popup(client, report, sw.Watch(), lambda kind, **d: None, lambda t: None, now=0))
         self.assertEqual(client.mouse_handler.clicked, [no])
 
     def test_the_same_box_is_closed_again_on_every_new_sighting(self):
@@ -168,8 +168,8 @@ class Popups(unittest.TestCase):
         report = {"popup": {"id": "e", "kind": "endorse", "text": "Endorse a wizard you played with!"}}
         watch, t = sw.Watch(), 0
         for _ in range(sw.POPUP_ATTEMPTS + 2):  # one press per Team Up, the box gone in between
-            run(sw.handle_popup(client, report, watch, lambda k, **d: None, lambda n: None, now=t))
-            run(sw.handle_popup(client, {"popup": None}, watch, lambda k, **d: None, lambda n: None, now=t + 1))
+            run(sw.handle_popup(client, report, watch, lambda kind, **d: None, lambda n: None, now=t))
+            run(sw.handle_popup(client, {"popup": None}, watch, lambda kind, **d: None, lambda n: None, now=t + 1))
             t += 60
         self.assertEqual(len(client.mouse_handler.clicked), sw.POPUP_ATTEMPTS + 2)
 
@@ -181,7 +181,7 @@ class Popups(unittest.TestCase):
         report = {"popup": {"id": "q", "kind": "modal", "text": "New Quest: Colossal Trouble"}}
         watch = sw.Watch()
         for t in (0, 20):
-            run(sw.handle_popup(client, report, watch, lambda k, **d: None, lambda t: None, now=t))
+            run(sw.handle_popup(client, report, watch, lambda kind, **d: None, lambda t: None, now=t))
         self.assertEqual(client.mouse_handler.clicked, [ok])
 
     def test_a_quest_offer_gets_accept(self):
@@ -193,7 +193,7 @@ class Popups(unittest.TestCase):
         report = {"popup": {"id": "o", "kind": "modal", "text": "Would you like to take the quest Colossal Trouble?"}}
         watch = sw.Watch()
         for t in (0, 20):
-            run(sw.handle_popup(client, report, watch, lambda k, **d: events.append(d.get("rule")), lambda t: None, now=t))
+            run(sw.handle_popup(client, report, watch, lambda kind, **d: events.append(d.get("rule")), lambda t: None, now=t))
         self.assertEqual(client.mouse_handler.clicked, [accept])
         self.assertIn("quest_offer", events)
 
@@ -205,7 +205,7 @@ class Popups(unittest.TestCase):
         report = {"popup": {"id": "a", "kind": "modal", "text": "Abandon the quest Colossal Trouble?"}}
         watch = sw.Watch()
         for t in (0, 20, 40):
-            run(sw.handle_popup(client, report, watch, lambda k, **d: None, lambda t: None, now=t))
+            run(sw.handle_popup(client, report, watch, lambda kind, **d: None, lambda t: None, now=t))
         self.assertEqual(client.mouse_handler.clicked, [])
 
     def test_a_quest_box_that_wants_crowns_is_never_accepted(self):
@@ -216,7 +216,7 @@ class Popups(unittest.TestCase):
         report = {"popup": {"id": "c", "kind": "modal", "text": text}}
         watch = sw.Watch()
         for t in (0, 20):
-            run(sw.handle_popup(client, report, watch, lambda k, **d: None, lambda t: None, now=t))
+            run(sw.handle_popup(client, report, watch, lambda kind, **d: None, lambda t: None, now=t))
         self.assertNotIn(accept, client.mouse_handler.clicked)
 
     def test_team_up_windows_are_left_alone(self):
@@ -226,7 +226,7 @@ class Popups(unittest.TestCase):
         report = {"popup": {"id": "t", "kind": "modal", "text": "Team Up: waiting for wizards 2/4"}}
         watch = sw.Watch()
         for t in (0, 20, 40):
-            run(sw.handle_popup(client, report, watch, lambda k, **d: None, lambda t: None, now=t))
+            run(sw.handle_popup(client, report, watch, lambda kind, **d: None, lambda t: None, now=t))
         self.assertEqual(client.mouse_handler.clicked, [])
 
     def test_modal_never_gets_yes(self):
@@ -234,11 +234,11 @@ class Popups(unittest.TestCase):
         box = FakeWindow("MessageBoxModalWindow", children=[FakeWindow("txt", "Are you sure?"), yes, no])
         client = FakeClient(FakeWindow("root", children=[box]))
         report = {"popup": {"id": "m", "kind": "modal", "text": "Are you sure?"}}
-        run(sw.handle_popup(client, report, sw.Watch(), lambda k, **d: None, lambda t: None, now=100))
-        run(sw.handle_popup(client, report, sw.Watch(), lambda k, **d: None, lambda t: None, now=100))
+        run(sw.handle_popup(client, report, sw.Watch(), lambda kind, **d: None, lambda t: None, now=100))
+        run(sw.handle_popup(client, report, sw.Watch(), lambda kind, **d: None, lambda t: None, now=100))
         watch = sw.Watch()
         for t in (0, sw.LINGER_SECONDS):
-            run(sw.handle_popup(client, report, watch, lambda k, **d: None, lambda t: None, now=t))
+            run(sw.handle_popup(client, report, watch, lambda kind, **d: None, lambda t: None, now=t))
         self.assertEqual(client.mouse_handler.clicked, [no])
 
 
@@ -250,7 +250,7 @@ class Reconnect(unittest.TestCase):
             FakeWindow("txt", "Unable to find your zone on server (connect too long?)"), reconnect, quit_])
         client = FakeClient(FakeWindow("root", children=[box]))
         report = {"popup": {"id": "z", "kind": "reconnect", "text": "Unable to find your zone on server (connect too long?)"}}
-        run(sw.handle_popup(client, report, sw.Watch(), lambda k, **d: None, lambda t: None, now=1))
+        run(sw.handle_popup(client, report, sw.Watch(), lambda kind, **d: None, lambda t: None, now=1))
         self.assertEqual(client.mouse_handler.clicked, [reconnect])
 
 

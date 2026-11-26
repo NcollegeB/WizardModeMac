@@ -251,18 +251,18 @@ async def handle_popup(client, report, watch, emit, notify, now=None, idle=None,
         return None  # Team Up windows and the dialogue have code of their own (the queue has a Cancel button)
     if popup.get("kind") not in CLOSABLE_KINDS and popup.get("id") != watch.popup_id:
         watch.popup_id = popup.get("id")
-        emit("screen_popup_seen", kind=popup.get("kind"), text=text[:200])
+        emit("screen_popup_seen", popup_kind=popup.get("kind"), text=text[:200])
         return None
     if popup.get("kind") in NOTIFY_KINDS and popup.get("id") not in watch.popup_notified:
         watch.popup_notified.add(popup.get("id"))
-        emit("screen_popup_seen", kind=popup.get("kind"), text=text[:200])
+        emit("screen_popup_seen", popup_kind=popup.get("kind"), text=text[:200])
         notify(NOTIFY_KINDS[popup["kind"]])
     if not watch.popup_due(popup, now):
         return None
     found = await find_popup(client.root_window, popup.get("text") or "")
     if not found:
         exhausted = watch.popup_pressed(now)
-        emit("screen_popup_unmatched", kind=popup["kind"], text=text[:200], gave_up=exhausted)
+        emit("screen_popup_unmatched", popup_kind=popup["kind"], text=text[:200], gave_up=exhausted)
         if exhausted:
             notify(f"A pop-up is on screen that the engine could not close: “{text[:80]}”")
         return None
@@ -276,14 +276,14 @@ async def handle_popup(client, report, watch, emit, notify, now=None, idle=None,
         return None   # its owner or its own code answers it, or not yet
     exhausted = watch.popup_pressed(now)
     if decision.action != policy.PRESS:
-        emit("screen_popup_no_safe_button", kind=popup["kind"], panel=panel, buttons=[(b[1], b[2]) for b in buttons],
+        emit("screen_popup_no_safe_button", popup_kind=popup["kind"], panel=panel, buttons=[(b[1], b[2]) for b in buttons],
              rule=decision.rule)
         if exhausted:
             notify(f"A pop-up is on screen with no safe button to close it: “{text[:80]}”")
         return None
     button = buttons[decision.button]
     await client.mouse_handler.click_window(button[0])
-    emit("screen_popup_closed", kind=popup["kind"], panel=panel, button=button[1], label=button[2],
+    emit("screen_popup_closed", popup_kind=popup["kind"], panel=panel, button=button[1], label=button[2],
          text=text[:200], attempt=watch.popup_attempts, rule=decision.rule, window_kind=decision.kind)
     return button[2] or button[1]
 
