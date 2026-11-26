@@ -196,7 +196,7 @@ final class DeimosEngineTests: XCTestCase {
     }
 
     func testKeychainRoundTripInAScratchService() throws {
-        let keychain = LoginKeychain(service: "io.github.NcollegeB.WizardModeMac.tests." + UUID().uuidString)
+        let keychain = LoginKeychain(service: "io.github.NcollegeB.WizardModeMac.tests." + UUID().uuidString, readsThroughSecurityTool: false)
         defer { keychain.delete() }
         XCTAssertNil(keychain.savedUsername()); XCTAssertNil(keychain.load())
         do { try keychain.save(GameLogin(username: "first", password: "one")) }
@@ -206,6 +206,22 @@ final class DeimosEngineTests: XCTestCase {
         XCTAssertEqual(keychain.load(), GameLogin(username: "second", password: "two"))
         keychain.delete()
         XCTAssertNil(keychain.load())
+    }
+
+    func testPasswordReadThroughTheSecurityTool() throws {
+        // A stand-in for /usr/bin/security that answers only the exact question the app asks.
+        let root = try temporaryDirectory()
+        let tool = root.appendingPathComponent("security")
+        try Data("""
+        #!/bin/sh
+        [ "$1 $2 $3 $4 $5 $6" = "find-generic-password -s the.service -a someone -w" ] || exit 44
+        printf 'p@ss word\\n'
+        """.utf8).write(to: tool)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        XCTAssertEqual(LoginKeychain.passwordThroughSecurityTool(service: "the.service", account: "someone", tool: tool.path), "p@ss word")
+        XCTAssertNil(LoginKeychain.passwordThroughSecurityTool(service: "other", account: "someone", tool: tool.path))
+        XCTAssertNil(LoginKeychain.passwordThroughSecurityTool(service: "the.service", account: "someone", tool: root.appendingPathComponent("missing").path))
+        XCTAssertEqual(LoginKeychain.passwordLine(Data("two\n\n".utf8)), "two\n", "only the tool's own newline is taken off")
     }
 
     func testStartRefusesWithoutEngineFilesAndStopOnlyWritesAFile() throws {
