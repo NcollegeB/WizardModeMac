@@ -63,6 +63,7 @@ import mac_adapter  # noqa: E402,F401
 import autologin  # noqa: E402
 import screen_watch  # noqa: E402
 import stuck_policy  # noqa: E402
+import idle_policy  # noqa: E402
 import auto_equip  # noqa: E402
 import deck_update  # noqa: E402
 import spell_training  # noqa: E402
@@ -83,6 +84,10 @@ from src.paths import (  # noqa: E402
     advance_dialog_path, cancel_multiple_quest_menu_path, cancel_spell_vendor, decline_quest_path,
     exit_equipment_shop_path, exit_recipe_shop_path, exit_reagent_shop_path, exit_snack_shop_path, exit_tc_vendor,
     play_button_path, potion_exit_path, quest_name_path,
+)
+from src.paths import (  # noqa: E402
+    close_real_friend_list_button_path, close_spellbook_path, exit_pet_leveled_up_button_path,
+    exit_skipped_pet_leveled_up_path, exit_true_friend_window, exit_won_pet_leveled_up_path,
 )
 from src.questing import Quester  # noqa: E402
 from src.sprinty_client import SprintyClient  # noqa: E402
@@ -2203,6 +2208,12 @@ QUEST_MENU = ["WorldView", "NPCServicesWin"]
 TRAINER_EXIT = cancel_spell_vendor[:-1] + ["ExitButton"]
 SHOP_EXITS = (exit_recipe_shop_path, exit_equipment_shop_path, cancel_spell_vendor, exit_snack_shop_path,
               exit_reagent_shop_path, exit_tc_vendor, potion_exit_path, TRAINER_EXIT)
+# Every window the engine knows how to close that can be left open over the world: the shops,
+# the spell book (Esc opens it on its settings page; the realm switch and the deck update use
+# it), the friends list and the pet level-up boxes (Deimos's paths).
+MENU_EXITS = SHOP_EXITS + (close_spellbook_path, close_real_friend_list_button_path, exit_true_friend_window,
+                           exit_pet_leveled_up_button_path, exit_won_pet_leveled_up_path,
+                           exit_skipped_pet_leveled_up_path)
 
 
 async def quest_menu_loop(client):
@@ -2482,9 +2493,9 @@ async def restart_loops(client, tasks, why):
     closed = None
     with contextlib.suppress(Exception):
         # A shop left open keeps the wizard "not free", and every loop then waits on it.
-        closed = [path[-1] for path in SHOP_EXITS if await is_visible_by_path(client, path)]
+        closed = [path[-1] for path in MENU_EXITS if await is_visible_by_path(client, path)]
         if closed:
-            await asyncio.wait_for(exit_menus(client, SHOP_EXITS), 15)
+            await asyncio.wait_for(exit_menus(client, MENU_EXITS), 15)
     if why.get("attempt") == 2 and not (await read_objective(client) or "").lower().startswith("collect "):
         # (not on a collect quest: those have no arrow to lead him back from the dorm)
         state["reset_position"] = True  # same objective twice: start from the dorm instead of from here
@@ -2580,23 +2591,6 @@ async def read_objective(client):
     return None
 
 
-async def press_play_if_at_character_screen(client):
-    """Back at the character screen while attached: press Play, as the login does.
-
-    2026-11-25 23:29Z: after "Unable to find your zone on server" the Reconnect button led to
-    the character screen, and he sat there with every loop waiting for a world that did not
-    come; the user found him there."""
-    if not await is_visible_by_path(client, play_button_path):
-        state.pop("at_character_screen", None)
-        return
-    first = state.setdefault("at_character_screen", time.time())
-    if time.time() - first < 8 or time.time() - state.get("play_pressed_again", 0) < 30:
-        return
-    state["play_pressed_again"] = time.time()
-    emit("pressing_play", again=True, waited=round(time.time() - first))
-    await click_window_by_path(client, play_button_path, True)
-
-
 async def watchdog(client):
     last = {}
     first_objective = None
@@ -2606,8 +2600,6 @@ async def watchdog(client):
             request_stop("stop file")
             break
         read_control(client)
-        with contextlib.suppress(Exception):
-            await press_play_if_at_character_screen(client)
         with contextlib.suppress(Exception):
             await world_state.sample(client)  # scenes, popups, dialogue: for the waits before teleports and side tasks
         released = mac_adapter.release_stuck_modifiers(client.is_foreground)
@@ -2660,8 +2652,15 @@ async def watchdog(client):
                 flags["questing"] = client.questing_status = False
                 emit("objective_changed", before=first_objective, after=now["objective"])
                 request_stop("objective changed")
+        where = "world"
         with contextlib.suppress(Exception):
-            await watch_for_stall(client, now)
+            where = await check_where_he_is(client, now)
+        if where in ("character", "login"):
+            # Not in the world: the stall clocks would only restart loops that have nothing to do.
+            state["progress_at"] = state["quest_progress_at"] = state["objective_since"] = time.time()
+        else:
+            with contextlib.suppress(Exception):
+                await watch_for_stall(client, now)
         with contextlib.suppress(Exception):
             await act_on_screen(client)
         changed = {k: v for k, v in now.items() if last.get(k) != v}
@@ -2672,6 +2671,90 @@ async def watchdog(client):
 
 
 screen = screen_watch.Watch()
+login = {"credentials": None}  # kept in memory only, for logging in again after a kick to the login screen
+away = {"place": "world", "since": 0.0, "attempts": 0, "last": 0.0, "checked": 0.0}
+
+
+async def menu_left_open(client):
+    """A window from MENU_EXITS open over the world while nothing of the engine's is using it."""
+    test = state.get("team_up_test")
+    if state.get("side_task") or recovery["active"] or team_up["waiting"] or team_up["status"] or (test and not test.done()):
+        return None
+    if client.is_foreground:
+        return None  # the player has the game in front and may have opened it
+    if not await is_free(client):
+        return None
+    for path in MENU_EXITS:
+        if await is_visible_by_path(client, path):
+            return path
+    return None
+
+
+async def check_where_he_is(client, now):
+    """Every few seconds: is he in the world? If the game left him at the character screen, the
+    login screen, a menu or unreadable, act on it (idle_policy.py). Returns the place."""
+    clock = time.time()
+    if clock - away["checked"] < 3:
+        return away["place"]
+    away["checked"] = clock
+    play = login_box = False
+    menu = None
+    with contextlib.suppress(Exception):
+        play = await is_visible_by_path(client, play_button_path)
+    if not play:
+        with contextlib.suppress(Exception):
+            login_box = await autologin._visible_named(client, "loginName") is not None
+    readable = "read_error" not in now
+    if not (play or login_box) and readable:
+        with contextlib.suppress(Exception):
+            menu = await menu_left_open(client)
+    where = idle_policy.place(play, login_box, menu is not None, readable)
+    if where != away["place"]:
+        was = away["place"]
+        away.update(place=where, since=clock, attempts=0, last=0.0)
+        emit("place_changed", place=where, was=was, menu=menu[-2] if menu else None)
+        if where == "world" and was in ("character", "login"):
+            # Back in the world after the game sent him out of it: the loops start over.
+            state["restart_loops"] = {"reason": f"back in the world after the {was} screen"}
+        return where
+    auto = bool(login["credentials"])
+    action = idle_policy.next_step(where, clock - away["since"], away["attempts"], clock - away["last"], auto,
+                                   flags["restartFrozenGame"] and auto)
+    if action is None:
+        return where
+    away["attempts"] += 1
+    away["last"] = clock
+    seconds = round(clock - away["since"])
+    emit("out_of_world_action", place=where, action=action, seconds=seconds, attempt=away["attempts"],
+         menu=menu[-2] if menu else None)
+    if action == "press_play":
+        # 2026-11-25 23:29Z: after "Unable to find your zone on server" the Reconnect button led
+        # to the character screen, and he sat there with every loop waiting (found by the user).
+        if away["attempts"] == 1:
+            notify("Your wizard was sent back to the character screen. Pressing Play.")
+        emit("pressing_play", again=True, waited=seconds)
+        await click_window_by_path(client, play_button_path, True)
+    elif action == "close_menus":
+        await asyncio.wait_for(exit_menus(client, MENU_EXITS), 15)
+    elif action == "relogin":
+        notify("The game went back to the login screen. Logging in again.")
+        ok = False
+        with contextlib.suppress(Exception):
+            ok = await autologin.fill_login(client, login["credentials"], emit, lambda: os.path.exists(args.stop), timeout=15)
+        if not ok:
+            # The relaunch logs in from scratch.
+            emit("relogin_failed_restarting_game", ok=screen_watch.terminate_client(client.window_handle))
+    elif action == "restart_game":
+        ended = screen_watch.terminate_client(client.window_handle)
+        emit("out_of_world_game_restarted", place=where, ok=ended)
+        notify(("Your wizard was stuck at the character screen" if where == "character"
+                else "The game stopped answering") + (", so the game is being restarted." if ended
+                                                      else " and the game could not be restarted. He may need a hand."))
+    elif action == "tell_user":
+        notify({"character": "Your wizard is at the character screen and Play did not get him in. He may need a hand.",
+                "login": "The game is at the login screen. Log in (or turn on automatic login) so the engine can carry on.",
+                "unreadable": "The engine cannot read the game any more. It may need restarting."}[where])
+    return where
 
 
 async def act_on_screen(client):
@@ -2770,14 +2853,16 @@ async def wait_for_world(client, credentials):
             await asyncio.sleep(1)
             continue
         gone_since = None
-        if credentials:
-            # With automatic login the character screen's Play button is pressed too.
+        # With automatic login the character screen's Play button is pressed at once. Without it,
+        # after a minute: the user pressed Start, so a wizard sitting at the character screen
+        # is one left there (2026-11-25), not one being picked.
+        if credentials or time.time() - started > 60:
             with contextlib.suppress(Exception):
                 if time.time() - pressed_play > 10 and await is_visible_by_path(client, play_button_path):
                     emit("pressing_play")
                     pressed_play = time.time()
                     await click_window_by_path(client, play_button_path, True)
-            if pressed_play == 0.0 and time.time() - started > 120:
+            if credentials and pressed_play == 0.0 and time.time() - started > 120:
                 state["no_relaunch"] = True
                 request_stop("automatic login did not reach the character screen; check the saved login")
                 return False
@@ -3012,6 +3097,7 @@ async def main():
     world_state.configure(trail=mac_adapter.trail)
     credentials = autologin.read_credentials_from_stdin() if args.credentials_stdin else None
     state["autoLogin"] = credentials is not None
+    login["credentials"] = credentials
     relaunches = []
     sweeper = asyncio.create_task(sweep_crash_dialogs(), name="crash dialogs")
     while True:

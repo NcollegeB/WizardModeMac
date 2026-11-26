@@ -35,6 +35,9 @@ final class EngineSession: ObservableObject {
     private var adopting = false
     private var lastLocalEdit = Date.distantPast
     private var lastNoticeID = 0.0
+    /// Starts the engine again after it stops on its own (see EngineRestartPolicy).
+    private var restarts = EngineRestartPolicy()
+    private var restartAt: Date?
     private static let defaultsKey = "engineFlags"
 
     init() {
@@ -54,6 +57,7 @@ final class EngineSession: ObservableObject {
     var canStart: Bool { engine != nil && !running }
 
     func start() {
+        restartAt = nil
         guard let engine else { return }
         var login: GameLogin?
         if autoLogin {
@@ -90,6 +94,7 @@ final class EngineSession: ObservableObject {
     }
 
     func stop() {
+        restartAt = nil
         guard let engine, running else { return }
         engine.requestStop()
         stopping = true
@@ -99,6 +104,10 @@ final class EngineSession: ObservableObject {
     func poll() async {
         while !Task.isCancelled {
             refresh()
+            if let at = restartAt, Date() >= at {
+                restartAt = nil
+                if !running { start() }
+            }
             try? await Task.sleep(nanoseconds: 500_000_000)
         }
     }
@@ -159,7 +168,13 @@ final class EngineSession: ObservableObject {
             let asked = stopping || latest?.stopReason == "stop file"
             running = false; stopping = false
             message = latest?.stopReason.map { "Stopped: \($0)" } ?? "Stopped"
-            if !asked { Self.notify(latest?.stopReason.map { "The engine stopped: \($0)" } ?? "The engine stopped unexpectedly.") }
+            let said = latest?.stopReason.map { "The engine stopped: \($0)" } ?? "The engine stopped unexpectedly."
+            if !asked, restarts.shouldRestart(reason: latest?.stopReason, enabled: flags.restartFrozenGame && autoLogin) {
+                // Nothing drives the wizard while the engine is stopped, so it is started again.
+                restartAt = Date().addingTimeInterval(EngineRestartPolicy.delay)
+                message += ". Starting it again in a minute."
+                Self.notify(said + ". Starting it again in a minute.")
+            } else if !asked { Self.notify(said) }
             if latest?.stopReason?.contains("closed") == true { ghostWatchUntil = Date().addingTimeInterval(180) }
         }
         if alive, let notice = latest?.notice, notice.id != lastNoticeID {
@@ -287,7 +302,7 @@ struct EnginePanel: View {
                             Text("Restart the game if it freezes, dies or stays stuck").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
                         }
                         .disabled(!session.autoLogin).padding(.leading, 38)
-                        .help("Needs automatic login. The game is closed and started again after three minutes of a still screen and no progress, when it has died but left its window, or when three restarts of questing, combat and dialogue did not get the wizard moving on his objective (twice per objective at most). Freezes and dead windows also need the screen watch.")
+                        .help("Needs automatic login. The game is closed and started again after three minutes of a still screen and no progress, when it has died but left its window, or when three restarts of questing, combat and dialogue did not get the wizard moving on his objective (twice per objective at most), or when Play and a fresh login did not get him back from the character screen. The engine itself is started again a minute after it stops on an error (three times an hour at most). Freezes and dead windows also need the screen watch.")
                         if !session.screenLine.isEmpty {
                             Label(session.screenLine, systemImage: "eye")
                                 .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.inkSoft)

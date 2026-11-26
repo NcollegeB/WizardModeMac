@@ -325,6 +325,14 @@ class StandInDuels(unittest.TestCase):
         self.assertEqual(duel.flask[0], 1.0)
         self.assertTrue(any(e.get("used") for e in duel.events))
 
+    def test_a_planned_wait_is_not_undone_by_the_enemies_line(self):
+        """Live 2026-11-25: the plan said wait, and the default config's late
+        'any<damage> @ enemies' line cast Dark Sprite anyway."""
+        import combat_brain
+        duel = Duel(smart_combat.SmartCombat, [Member("Fodder", 150)], [("Dark Sprite", dark_sprite())])
+        with mock.patch.object(combat_brain, "plan_round", lambda *a, **k: combat_brain.Plan("pass", reason="test")):
+            self.assertEqual(duel.play_round(), ("pass", None))
+
     def test_unreadable_effects_fall_back_to_stock(self):
         foes = [Member("Skeleton", 300), Member("Wraith", 320)]
         for f in foes:
