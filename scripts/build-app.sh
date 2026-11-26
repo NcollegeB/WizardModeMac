@@ -20,6 +20,18 @@ install -m 755 Tools/DeimosRuntime/run-engine.sh Tools/DeimosRuntime/wine-run.sh
 rsync -a --delete .build/deimos-runtime/ "$engine/runtime/"
 rsync -a --delete --exclude '__pycache__' .build/deimos-src/ "$engine/src/"
 install -m 644 LICENSE NOTICE.md "$app/Contents/Resources/"
-codesign --force --sign - --identifier io.github.NcollegeB.WizardModeMac "$app"
+# macOS ties Screen Recording and the Keychain item to the app's designated requirement. An
+# ad-hoc signature's default requirement is its code hash, which changes with every build: the
+# switch in System Settings stays on, but it belongs to the old build and this one is refused
+# (2026-11-26: watchdog.json "permission": false with the switch on). Naming the requirement
+# keeps it the same from build to build, so one grant lasts. WIZARDMODE_SIGN_IDENTITY can name
+# a signing certificate in the login keychain instead.
+id=io.github.NcollegeB.WizardModeMac
+if [ -n "${WIZARDMODE_SIGN_IDENTITY:-}" ]; then
+    codesign --force --sign "$WIZARDMODE_SIGN_IDENTITY" --identifier "$id" "$app"
+else
+    codesign --force --sign - --identifier "$id" -r="designated => identifier \"$id\"" "$app"
+fi
+codesign --display -r- "$app" 2>&1 | grep designated || true
 codesign --verify --strict "$app"
 echo "$app"

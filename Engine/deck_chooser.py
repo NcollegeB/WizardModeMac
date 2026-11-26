@@ -156,6 +156,20 @@ def heal_of(effects) -> float:
     return _total(effects, lambda e: float(e.param) if _is_heal(e) and e.target in CASTABLE_ON_SELF else 0.0)
 
 
+def self_damage_of(effects) -> float:
+    """Damage a cast does to the caster himself (Sacrifice hurts him before it heals)."""
+    return _total(effects, lambda e: float(e.param) if e.kind in DAMAGE_EFFECTS and e.target == "self" and e.param > 0 else 0.0)
+
+
+def _accuracy(card) -> float:
+    return (card.accuracy if card.accuracy is not None and 0 < card.accuracy <= 100 else 100) / 100.0
+
+
+def heal_value(card) -> float:
+    """Expected health a heal gives him, after the damage it does to him."""
+    return (heal_of(card.effects) - self_damage_of(card.effects)) * _accuracy(card)
+
+
 def hits_every_enemy(effects) -> bool:
     """Same test as combat's `any<damage & aoe>`: area damage and no single-target damage."""
     hits = [e for e in _leaves(effects) if _is_damage(e)]
@@ -186,8 +200,9 @@ def trap_of(card, school) -> float:
 
 
 def strength(card) -> float:
-    accuracy = card.accuracy if card.accuracy is not None and 0 < card.accuracy <= 100 else 100
-    return damage_of(card.effects) * accuracy / 100.0 * (AREA_BONUS if hits_every_enemy(card.effects) else 1.0)
+    """Expected damage of an attack, less any damage it does to the caster."""
+    hit = damage_of(card.effects) * (AREA_BONUS if hits_every_enemy(card.effects) else 1.0)
+    return (hit - self_damage_of(card.effects)) * _accuracy(card)
 
 
 def role_of(card, school):
@@ -200,7 +215,9 @@ def role_of(card, school):
         return "blade"
     if trap_of(card, school) > 0:
         return "trap"
-    if heal_of(card.effects) > 0:
+    if heal_of(card.effects) > self_damage_of(card.effects):
+        # A heal that hurts him first still belongs here when it gives back more than it costs:
+        # combat casts it only while his health can take its own damage (combat_brain.would_kill_me).
         return "heal"
     return None
 
@@ -277,14 +294,6 @@ def _round_robin(cards, value, most):
     return picks
 
 
-def _heal_order(cards, most):
-    ranked = sorted(cards, key=lambda c: (-heal_of(c.effects), c.pips or 0, c.name))
-    picks = []
-    for card in ranked:
-        picks += [card.name] * min(card.max_copies, most - len(picks))
-    return picks
-
-
 def pick_order(cards, school, keep=()):
     """Every card worth having, one entry per copy, most wanted first.
 
@@ -301,7 +310,9 @@ def pick_order(cards, school, keep=()):
         "attack": _attacks_strong_then_filler(by_role["attack"], school),
         "blade": _round_robin(by_role["blade"], lambda c: blade_of(c, school), MOST_COPIES["blade"]),
         "trap": _round_robin(by_role["trap"], lambda c: trap_of(c, school), MOST_COPIES["trap"]),
-        "heal": _heal_order(by_role["heal"], MOST_COPIES["heal"]),
+        # Different heals before second copies: one he can cast at any health, and one that
+        # gives more but hurts him first, beat two of either.
+        "heal": _round_robin(by_role["heal"], heal_value, MOST_COPIES["heal"]),
     }
     taken = Counter()
     order = []
