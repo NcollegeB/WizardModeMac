@@ -35,7 +35,9 @@ SCENES = ("cinematic", "dialogue",  # what a teleport waits out
           "popup PopupWindow", "popup simplePopup")
 
 UI_QUIET_SECONDS = 8.0        # deck, backpack and trainer work starts only after this long with nothing going on
-TELEPORT_QUIET_SECONDS = 2.0  # a teleport waits this long after a scene ends
+TELEPORT_QUIET_SECONDS = 5.0  # a teleport waits this long after a scene ends. 2 s was not enough:
+                              # after Harold Argleston's dialogue and the goal popup, a jump 2 s
+                              # later was refused and the client was lost (2026-11-26 09:45Z)
 TELEPORT_WAIT_SECONDS = 20.0  # ...but no longer than this for the scene to end
 SAMPLE_FRESH_SECONDS = 3.0
 
