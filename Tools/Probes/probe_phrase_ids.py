@@ -5,6 +5,7 @@ It reads only the installed game's files (Root.wad's Locale/en-US/*.lang) and ne
 the game, so it can run at any time, also while the engine runs, with the Mac's own Python:
 
     python3 Tools/Probes/probe_phrase_ids.py [GAME_DATA_FOLDER] [--json]
+    python3 Tools/Probes/probe_phrase_ids.py [GAME_DATA_FOLDER] --grep "friend"
 
 GAME_DATA_FOLDER is the game's Data/GameData folder, found as the engine finds it when left out
 (gear_data.find_game_data). It prints, for each phrase:
@@ -12,6 +13,9 @@ GAME_DATA_FOLDER is the game's Data/GameData folder, found as the engine finds i
 - how many texts contain it, and the first few,
 - the ids whose own name holds it (for the string tags in the table, such as "accesspasszones").
 With --json it prints all of that as JSON instead, to paste back so the ids can go in the table.
+With --grep it prints every string whose text holds the given words instead (a regular
+expression, lower case), to find the game's own words for a window the table does not know yet
+(a friend request's text, for one).
 
 A phrase found as a whole text is most likely that string. A phrase found only inside longer
 texts is a part of one of them; which one the engine meets is for the table's author to judge.
@@ -71,17 +75,24 @@ def look_up(entry, word, table):
     return {"entry": entry.name, "side": entry.side, "phrase": word, "exact": exact[:SHOWN],
             "exact_count": len(exact), "in_text_count": len(inside),
             "in_text": [[string_id, text[:140]] for string_id, text in inside[:SHOWN]], "by_name": by_name[:SHOWN],
-            "known": list(entry.ids)}
+            "known": list(entry.ids.get(word, ()))}
 
 
 def main(argv):
     as_json = "--json" in argv
-    folders = [arg for arg in argv if not arg.startswith("--")]
+    grep = argv[argv.index("--grep") + 1] if "--grep" in argv[:-1] else None
+    folders = [arg for i, arg in enumerate(argv) if not arg.startswith("--") and (i == 0 or argv[i - 1] != "--grep")]
     game_data = gear_data.find_game_data(folders[0] if folders else None)
     if not game_data:
         print("No game data found: pass the game's Data/GameData folder (the one holding Root.wad).")
         return 2
     table = strings(game_data)
+    if grep:
+        finder = re.compile(grep)
+        for string_id, text in table:
+            if finder.search(text):
+                print(f"{string_id} | {text[:300]}")
+        return 0
     found = [look_up(entry, word, table) for entry in phrases.TABLE for word in entry.words]
     if as_json:
         print(json.dumps({"strings": len(table), "phrases": found}, indent=1))

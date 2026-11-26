@@ -1,0 +1,28 @@
+{
+ "name": "tutorial-lesson",
+ "seen": "2026-11-26 13:55Z: the hunt walked into the Duel Arena and its Advanced Combat lesson held him there for an hour; the window was classed social because its text says \"my friend\".",
+ "source": "Window and button names as engine._through_a_tutorial and _tutorial_text read them. The text is made up around the words reported from that run (\"my friend\", \"Approach the puppet, and we shall begin your lesson.\").",
+ "context": {
+  "seconds_up": 90,
+  "idle": 120,
+  "popup": true
+ },
+ "tree": {
+  "name": "TutorialWindow",
+  "children": [
+   {
+    "name": "MessageText",
+    "text": "Welcome to your first duel lesson, my friend. Approach the puppet, and we shall begin your lesson."
+   },
+   {
+    "name": "NextButton",
+    "text": "NEXT"
+   }
+  ]
+ },
+ "expect": {
+  "kind": "dialogue",
+  "action": "leave",
+  "rule": "dialogue"
+ }
+}

@@ -4304,7 +4304,7 @@ async def _do_what_the_tutorial_asks(client):
     (found among the zone's objects by that word) and let the lesson duel run. Up to 3 lessons."""
     for _ in range(3):
         text = await _tutorial_text(client)
-        match = re.search(r"approach the ([a-z]+)", text.lower())
+        match = phrases.TUTORIAL_APPROACH.search(text.lower())
         if not match:
             return
         word = match.group(1)

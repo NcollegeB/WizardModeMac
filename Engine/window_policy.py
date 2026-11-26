@@ -76,7 +76,11 @@ UNKNOWN = "unknown"
 SCREEN_NAMES = ("windowHUD", "PageFlip", "TransitionWindow", "WorldView")
 SCREEN_PARTS = ("hud", "chat", "radar", "compass", "minimap", "cursor", "tooltip", "loading", "duel", "combat",
                 "battle")
-DIALOGUE_NAMES = ("wndDialogMain", "NPCServicesWin", "NPCRangeWin")
+# A game tutorial (TutorialWindow) is the game's own lesson, not a pop-up: NEXT steps through it
+# (engine._through_a_tutorial) and SKIP TUTORIAL asks whether to quit the game, so no closer
+# answers it. Its words are no guide: the Duel Arena's lesson says "my friend" and was taken for
+# a player's request (live run, 2026-11-26).
+DIALOGUE_NAMES = ("wndDialogMain", "NPCServicesWin", "NPCRangeWin", "TutorialWindow")
 SOCIAL_NAME_PARTS = ("endorse", "friendrequest", "friendinvite")
 # The texts that tell a window's kind are phrases.py's. A player's request (SOCIAL_TEXT)
 # wins over quest words, so a player's invitation that names a quest is never accepted as a quest

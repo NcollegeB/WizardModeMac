@@ -7,8 +7,13 @@ the English game client only. Each entry below says what its words find, who rea
 them, and the game's own string ids where they are known: the key in the client's
 Locale/en-US/*.lang file whose text the words come from ("GUI.lang PayToPlay"). With every id
 known, a client in another language could be read through its own strings instead of these
-words. Tools/Probes/probe_phrase_ids.py looks each phrase up in the game's string files and
-prints the ids it finds, to fill in the rest.
+words.
+
+The ids below come from Tools/Probes/probe_phrase_ids.py, run on the Mac on 2026-11-26 over the
+installed client's 225,674 strings. An id is given only where a string's whole text is the
+phrase and its key names it (the "Decline" button is GUI.lang DECLINE), or where one string
+holds the phrase (the membership wall). A common label is the whole text of dozens of strings
+("Close" of 45, "OK" of 18), and those are left without an id; run the probe for the list.
 
 Not phrases, because they read the same in every language: window names ("btnClose",
 "wndQuestList"), string tags such as <string;GUI_Training>, zone paths, and values of the game's
@@ -24,7 +29,7 @@ Nothing here imports wizwalker.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 ENGINE, APP = "engine", "app"
 
@@ -35,7 +40,7 @@ class Phrases:
     words: tuple         # as matched: lower case; for a pattern, the regular-expression parts
     finds: str           # what the words find
     read_by: tuple       # the modules (engine) or Swift files (app) that read them
-    ids: tuple = ()      # the game's string ids the words come from, "File.lang Key"
+    ids: dict = field(default_factory=dict, hash=False)   # {word: the game's string ids, "File.lang Key"}
     side: str = ENGINE
     pattern: bool = False   # the words are parts of a regular expression
 
@@ -52,31 +57,45 @@ TABLE = (
         "teleport", "go", "play", "quit", "logout", "log out",
         # changing what he has
         "delete", "trash", "discard", "equip", "learn", "train",
-    ), "Button labels no closer ever presses.", ("window_policy",)),
+    ), "Button labels no closer ever presses.", ("window_policy",),
+        ids={"buy": ("CrownShopSWF.lang Buy", "ConfirmationWindowSWF.lang Buy"), "purchase": ("GUI2.lang PurchaseWord",),
+             "crowns": ("CrownShopSWF.lang Crowns",), "upgrade": ("GUI.lang ButtonUpgradeText", "GUI.lang Subscribe"),
+             "gift": ("CrownShopSWF.lang Gift", "GiftConfirmationSWF.lang Gift"), "accept": ("GUI.lang ACCEPT",),
+             "confirm": ("GUI2.lang Confirm",), "teleport": ("GUI.lang Teleport",), "log out": ("GUI.lang Logout",),
+             "train": ("GUI.lang Training",)}),
     Phrases("QUEST_OFFER_MAY_PRESS", ("accept",),
-            "The one never-press word a quest offer lifts.", ("window_policy",)),
+            "The one never-press word a quest offer lifts.", ("window_policy",), ids={"accept": ("GUI.lang ACCEPT",)}),
     Phrases("MONEY_WORDS", ("buy", "sell", "purchase", "crown", "crowns", "gold", "pay", "subscribe", "membership",
                             "member", "upgrade", "unlock", "rent", "trade"),
             "Words in a box that keep its Accept from being pressed even on a quest offer.", ("window_policy",)),
     Phrases("CLOSE_LABELS", ("close", "not now", "no thanks", "no", "decline", "reject", "ignore", "cancel", "skip",
                              "later", "dismiss", "exit", "done", "x"),
-            "Labels of buttons that close without agreeing to anything, in order of preference.", ("window_policy",)),
+            "Labels of buttons that close without agreeing to anything, in order of preference.", ("window_policy",),
+            ids={"no": ("GUI.lang No",), "decline": ("GUI.lang DECLINE",), "ignore": ("GUI.lang IgnoreDo",),
+                 "later": ("GUI.lang Later",), "dismiss": ("GUI.lang Dismiss",), "done": ("GUI.lang DONE",)}),
     Phrases("OK_LABELS", ("ok", "okay"), "A lone OK, which only acknowledges.", ("window_policy",)),
-    Phrases("ACCEPT_LABELS", ("accept", "accept quest"), "A quest offer's Accept.", ("window_policy",)),
+    Phrases("ACCEPT_LABELS", ("accept", "accept quest"), "A quest offer's Accept.", ("window_policy",),
+            ids={"accept": ("GUI.lang ACCEPT",)}),
     Phrases("RECONNECT_LABEL", ("reconnect",),
-            "The Reconnect button of the \"Unable to find your zone\" box.", ("window_policy",)),
+            "The Reconnect button of the \"Unable to find your zone\" box.", ("window_policy",),
+            ids={"reconnect": ("GUI.lang Reconnect",)}),
 
     # --- box texts: what kind of window it is (window_policy.py) -----------------------------
     Phrases("RECONNECT_TEXT", ("unable to find your zone",),
             "The box shown when the client cannot reach its zone's server (Reconnect is pressed).",
-            ("window_policy",)),
+            ("window_policy",), ids={"unable to find your zone": ("GUI.lang NoZoneOnServer",)}),
     Phrases("ERROR_TEXT", ("disconnected", "you have been reported", "lost connection", "connection to the server"),
-            "Disconnect messages and the \"You have been reported!\" warning.", ("window_policy",)),
+            "Disconnect messages and the \"You have been reported!\" warning.", ("window_policy",),
+            ids={"you have been reported": ("GUI.lang HarassmentTitle",)}),
     Phrases("ENDORSE_TEXT", (" endorse",), "The panel asking to endorse a wizard after a Team Up.",
-            ("window_policy",)),
-    Phrases("SOCIAL_TEXT", ("friends?", "trade", "group", r"invit\w*", "join", "teleport to", r"endorse\w*"),
+            ("window_policy",), ids={" endorse": ("GaryGUI.lang 00000081",)}),
+    # "Friend" alone is not a request: the Duel Arena's Advanced Combat tutorial says "my friend"
+    # and was taken for one (live run, 2026-11-26). Only the words of a request count.
+    Phrases("SOCIAL_TEXT", ("friends? requests?", r"be (?:your )?friends?", "add (?:you )?as a friend", "friends? list",
+                            "trade", "group", r"invit\w*", "join", "teleport to", r"endorse\w*"),
             "A request from another player (whole words). It wins over QUEST_TEXT, so an "
-            "invitation that names a quest is never accepted as a quest offer.", ("window_policy",), pattern=True),
+            "invitation that names a quest is never accepted as a quest offer.", ("window_policy",), pattern=True,
+            ids={r"invit\w*": ("GUI.lang 00001031",)}),
     Phrases("CHALLENGE_TEXT", ("spar", "duel"),
             "A challenge to a duel (whole words), checked after QUEST_TEXT: \"Duel the Rattlebones\" is a quest.",
             ("window_policy",), pattern=True),
@@ -91,17 +110,22 @@ TABLE = (
                              # the same strings still as the tags a window can hold
                              "accesspasszones", "gui_premiumarea", "subscriberonlyzone"),
             "The game's words for an area it wants paid for, plain or as string tags.", ("worlds",),
-            ids=("GUI.lang AccessPassZones", "GUI.lang PayToPlay", "GUI.lang PremiumArea", "GUI.lang 00000756",
-                 "WizardZone.lang SubscriberOnlyZoneText")),
+            ids={"pay by zone": ("GUI.lang AccessPassZones",), "upgrade to a membership": ("GUI.lang AccessPassZones",),
+                 "access pass holders": ("GUI.lang PayToPlay",), "only available to subscribers": ("GUI.lang PayToPlay",),
+                 "zone is for subscribers only": ("WizardZone.lang SubscriberOnlyZoneText", "WizardZone.lang 00000959"),
+                 "premium zone": ("GUI.lang PremiumArea",), "unlocks these premium areas": ("GUI.lang 00000756",),
+                 "accesspasszones": ("GUI.lang AccessPassZones",), "gui_premiumarea": ("GUI.lang PremiumArea",),
+                 "subscriberonlyzone": ("WizardZone.lang SubscriberOnlyZoneText",)}),
     Phrases("WALL_PLACE", (r"to play in (.+?) you will need",),
             "The area a wall names: \"To play in the Pyramid of the Sun you will need to either Pay by Zone OR "
-            "upgrade to a Membership!\".", ("worlds",), pattern=True),
+            "upgrade to a Membership!\".", ("worlds",), pattern=True,
+            ids={r"to play in (.+?) you will need": ("GUI.lang AccessPassZones",)}),
 
     # --- quest objectives (engine.py, team_up_rules.py) ---------------------------------------
     Phrases("ARROW_QUEST_PREFIXES", ("talk ", "go to ", "leave ", "enter "),
             "How objectives that always have a quest arrow begin (\"Talk To Olivia Dawnwillow\").", ("engine",)),
     Phrases("DEFEAT", ("defeat",), "How a fight's objective begins (\"Defeat 3 Rattlebones\").",
-            ("engine", "team_up_rules")),
+            ("engine", "team_up_rules"), ids={"defeat": ("WizardQuestGoals.lang Kill",)}),
     Phrases("COLLECT", ("collect",), "The word of a collect objective (\"Collect 5 Pages\").", ("engine",)),
 
     # --- the quest book (quest_book.py) ---------------------------------------------------------
@@ -117,7 +141,14 @@ TABLE = (
 
     # --- the login screen and Team Up (engine.py) -----------------------------------------------
     Phrases("REALM_LOAD", ("perfect", "normal", "busy", "crowded", "full"),
-            "How full each realm is on the realm list, quietest first.", ("engine",)),
+            "How full each realm is on the realm list, quietest first.", ("engine",),
+            ids={"perfect": ("GUI.lang RealmPopulationLow",), "normal": ("GUI.lang RealmPopulationMedium",),
+                 "crowded": ("GUI.lang RealmPopulationHigh",), "full": ("GUI.lang RealmPopulationFull",)}),
+
+    # --- game tutorials (engine.py) -------------------------------------------------------------
+    Phrases("TUTORIAL_APPROACH", (r"approach the ([a-z]+)",),
+            "What a tutorial asks him to walk up to (\"Approach the puppet, and we shall begin your lesson.\"); "
+            "the group is the word to look for among the zone's objects.", ("engine",), pattern=True),
     Phrases("TEAM_UP_LEAVE", ("cancel", "leave", "quit"),
             "Buttons of the Team Up queue that leave it.", ("engine",)),
 
@@ -133,11 +164,15 @@ TABLE = (
     # --- the app's screen watchdog (ScreenWatchdog.swift, PopupClassifier) ----------------------
     Phrases("closeLabels", ("close", "not now", "no thanks", "no", "decline", "ignore", "cancel", "skip", "later",
                             "ok", "done"),
-            "Labels of buttons that close a pop-up read off the screen.", ("ScreenWatchdog.swift",), side=APP),
+            "Labels of buttons that close a pop-up read off the screen.", ("ScreenWatchdog.swift",), side=APP,
+            ids={"no": ("GUI.lang No",), "decline": ("GUI.lang DECLINE",), "ignore": ("GUI.lang IgnoreDo",),
+                 "later": ("GUI.lang Later",), "done": ("GUI.lang DONE",)}),
     Phrases("otherLabels", ("yes", "accept", "endorse", "join", "add friend", "trade", "confirm", "buy", "teleport",
                             "reconnect", "quit"),
             "Other button labels, read so they are not taken for the box's text.", ("ScreenWatchdog.swift",),
-            side=APP),
+            side=APP, ids={"accept": ("GUI.lang ACCEPT",), "confirm": ("GUI2.lang Confirm",),
+                           "buy": ("CrownShopSWF.lang Buy", "ConfirmationWindowSWF.lang Buy"),
+                           "teleport": ("GUI.lang Teleport",), "reconnect": ("GUI.lang Reconnect",)}),
     Phrases("login", ("password", "login", "account"), "The game's own login box (left to automatic login).",
             ("ScreenWatchdog.swift",), side=APP),
     Phrases("quest and Team Up", ("quest", "quests", "team up", "teamup"),
@@ -145,9 +180,12 @@ TABLE = (
             side=APP),
     Phrases("reconnect", ("unable to find your zone", "connect too long", "reconnect"),
             "The \"Unable to find your zone on server (connect too long?)\" box.", ("ScreenWatchdog.swift",),
-            side=APP),
+            side=APP, ids={"unable to find your zone": ("GUI.lang NoZoneOnServer",),
+                           "connect too long": ("GUI.lang NoZoneOnServer",), "reconnect": ("GUI.lang Reconnect",)}),
     Phrases("reported", ("you have been reported", "account suspension", "inappropriate language"),
-            "The \"You have been reported!\" warning.", ("ScreenWatchdog.swift",), side=APP),
+            "The \"You have been reported!\" warning.", ("ScreenWatchdog.swift",), side=APP,
+            ids={"you have been reported": ("GUI.lang HarassmentTitle",),
+                 "account suspension": ("GUI.lang HarassmentMsg",), "inappropriate language": ("GUI.lang HarassmentMsg",)}),
     Phrases("disconnected", ("disconnected", "lost connection", "connection to the server",
                              "connection has been lost"),
             "Disconnect messages.", ("ScreenWatchdog.swift",), side=APP),
@@ -157,11 +195,13 @@ TABLE = (
             "Friend requests.", ("ScreenWatchdog.swift",), side=APP),
     Phrases("invitation", ("invited you", "invites you", "wants to trade", "would like to trade",
                            "join their group", "join the group", "group invite", "challenges you", "spar"),
-            "Invitations and challenges from other players.", ("ScreenWatchdog.swift",), side=APP),
+            "Invitations and challenges from other players.", ("ScreenWatchdog.swift",), side=APP,
+            ids={"invited you": ("GUI.lang 00001031",)}),
     Phrases("upsell", ("become a member", "membership", "upgrade now"), "Membership offers.",
-            ("ScreenWatchdog.swift",), side=APP),
+            ("ScreenWatchdog.swift",), side=APP, ids={"become a member": ("GUI.lang SubscriptionDescription",)}),
     Phrases("modal buttons", ("ok", "cancel", "yes", "no", "close"),
-            "The only buttons a plain message box has.", ("ScreenWatchdog.swift",), side=APP),
+            "The only buttons a plain message box has.", ("ScreenWatchdog.swift",), side=APP,
+            ids={"no": ("GUI.lang No",)}),
     Phrases("crash title", ("program error",), "The title of Wine's crash box.", ("ScreenWatchdog.swift",),
             side=APP),
 )
@@ -203,11 +243,12 @@ TRAINER_ENTRY = re.compile("|".join(words("TRAINER_ENTRY")), re.IGNORECASE)
 TRAINER_FREE = words("TRAINER_FREE")[0]
 REALM_LOAD = words("REALM_LOAD")
 TEAM_UP_LEAVE = words("TEAM_UP_LEAVE")
+TUTORIAL_APPROACH = re.compile(words("TUTORIAL_APPROACH")[0])
 DOOR_PROMPT = words("DOOR_PROMPT")[0]
 DOOR_PROMPT_NOT = words("DOOR_PROMPT_NOT")[0]
 CRASH_TITLES = words("CRASH_TITLES")
 
 
 def known_ids() -> dict:
-    """{entry name: its string ids} for the entries whose ids are known."""
-    return {entry.name: entry.ids for entry in TABLE if entry.ids}
+    """{(side, entry name): {word: string ids}} for the entries with an id known."""
+    return {(entry.side, entry.name): entry.ids for entry in TABLE if entry.ids}

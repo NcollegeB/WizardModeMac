@@ -54,10 +54,22 @@ class TheTable(unittest.TestCase):
             for word in entry.words:
                 self.assertEqual(word, word.lower(), entry.name)
 
-    def test_string_ids_are_written_as_file_and_key(self):
+    def test_string_ids_are_given_per_word_as_file_and_key(self):
         for entry in phrases.TABLE:
-            for string_id in entry.ids:
-                self.assertRegex(string_id, ID, entry.name)
+            self.assertIsInstance(entry.ids, dict, entry.name)
+            for word, string_ids in entry.ids.items():
+                self.assertIn(word, entry.words, entry.name)
+                self.assertIsInstance(string_ids, tuple, entry.name)
+                for string_id in string_ids:
+                    self.assertRegex(string_id, ID, entry.name)
+
+    def test_the_same_word_has_the_same_ids_everywhere(self):
+        seen = {}
+        for entry in phrases.TABLE:
+            for word, string_ids in entry.ids.items():
+                for other in seen.get(word.strip(), ()):
+                    self.assertTrue(set(string_ids) & set(other), f"{entry.name}: {word!r}")
+                seen.setdefault(word.strip(), []).append(string_ids)
 
     def test_patterns_compile(self):
         for entry in phrases.TABLE:
@@ -112,6 +124,15 @@ class TheEngineReadsTheTable(unittest.TestCase):
         self.assertTrue(phrases.TEAM_UP_TEXT.search("join a team up"))
         self.assertFalse(phrases.QUEST_TEXT.search("a friend request"))
         self.assertTrue(phrases.TRAINER_ENTRY.search("Train Spells"))
+        self.assertEqual(phrases.TUTORIAL_APPROACH.search("approach the puppet, and we shall begin").group(1), "puppet")
+
+    def test_a_request_needs_the_words_of_one(self):
+        # "Friend" alone is not a player's request (a tutorial said "my friend", 2026-11-26).
+        for text in ("new friend request from a wizard", "a wizard has invited you to join their group.",
+                     "would like to ask a wizard to be your friend?", "cannot add friend. friends list is full."):
+            self.assertTrue(phrases.SOCIAL_TEXT.search(text), text)
+        for text in ("welcome back, my friend.", "a friend of the headmaster", "your friend is busy right now."):
+            self.assertFalse(phrases.SOCIAL_TEXT.search(text), text)
 
 
 class TheAppReadsTheSameWords(unittest.TestCase):
