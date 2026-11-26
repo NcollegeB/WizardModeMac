@@ -12,6 +12,7 @@ read fails, the round is stock Deimos.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Callable, Dict, FrozenSet, List, Optional, Tuple
 
 from loguru import logger
@@ -272,11 +273,14 @@ class SmartCombat(SprintyCombat):
         self._learn_from_hits(round_no, foes)
         for f in foes:
             f.taken = dict(TAKEN.get(f.name, {}))
-        cards = [await self._card(c) for c in await self.get_castable_cards()]
-        try:   # the whole hand, castable or not, for the event log (team fight 2026-11-24 cast nothing for 17 rounds)
-            whole = [f"{await c.name()}{'' if await c.is_castable() else ' (grey)'}" for c in await self.get_cards()]
-        except Exception:
-            whole = None
+        # The whole hand: greyed cards (not enough pips yet) are planned for later rounds,
+        # never cast now, so a cheap hit can wait for Banshee instead of using the traps up.
+        cards, whole = [], []
+        for c in await self.get_cards():
+            ready = await c.is_castable()
+            parsed = replace(await self._card(c), ready=ready)   # a copy: the parse cache stays clean
+            cards.append(parsed)
+            whole.append(f"{parsed.name}{'' if ready else ' (grey)'}")
         plan = brain.plan_round(me, foes, cards, self.mode, self._allowed)
         self._plan_key, self._plan = key, plan
         self._remember_hit(round_no, plan, me, foes)
@@ -286,7 +290,7 @@ class SmartCombat(SprintyCombat):
                           score=plan.score, options=plan.options, health=me.health, pips=me.pips,
                           incoming=self._incoming,
                           enemies=[(f.name, f.health, len(f.traps())) for f in foes],
-                          hand=whole, castable=[f"{c.name}:{c.kind}" for c in cards],
+                          hand=whole, castable=[f"{c.name}:{c.kind}" for c in cards if c.ready],
                           taken={f.name: f.taken for f in foes if f.taken})
         return plan
 
@@ -469,11 +473,23 @@ class SmartCombat(SprintyCombat):
             return None
         target = move_config.target
         ttype = target.target_type if target is not None else None
-        if ttype in (TargetType.type_spell, TargetType.type_named, TargetType.type_ally, TargetType.type_allies,
-                     TargetType.type_select, TargetType.type_enemies):
-            return None
-        if ttype is TargetType.type_enemy and target.extra_data is not None:
-            return None   # enemy(2): the player chose
+        if ttype in (TargetType.type_spell, TargetType.type_ally, TargetType.type_allies):
+            return None   # enchants and helping allies stay as the config says
+        if ttype in (TargetType.type_named, TargetType.type_select, TargetType.type_enemies) or (
+                ttype is TargetType.type_enemy and target.extra_data is not None):
+            # Lines that pick their own enemy. They used to run untouched, and the default
+            # config's late "any<damage> @ enemies" line cast Dark Sprite in rounds the plan
+            # said to wait (live, 2026-11-25). With a plan in hand they no longer cast attacks,
+            # traps, blades or heals; with no plan (defer) they run as written.
+            plan = await self._current_plan()
+            if plan.action == "defer":
+                return None
+            matches = await super().try_get_spell(spell, only_enchantable=move.enchant is not None, multi=True)
+            if not matches or isinstance(matches, str):
+                return None
+            matches = matches if isinstance(matches, list) else [matches]
+            kinds = {(await self._card(c)).kind for c in matches}
+            return "skip" if kinds & {"damage", "trap", "blade", "heal", "ward"} else None
 
         matches = await super().try_get_spell(spell, only_enchantable=move.enchant is not None, multi=True)
         if not matches or isinstance(matches, str):

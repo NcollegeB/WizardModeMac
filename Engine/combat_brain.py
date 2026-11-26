@@ -18,7 +18,7 @@ shields are decided first, by health thresholds that depend on the mode.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 UNIVERSAL_SCHOOLS = {"", "all", "universal", "any", "none"}
@@ -133,6 +133,7 @@ class Card:
     places: Optional[Modifier] = None      # what a trap/blade/ward hangs on its target
     self_mod: Optional[Modifier] = None    # what it also hangs on the caster (Feint's +30%)
     enchanted: bool = False
+    ready: bool = True                     # castable this round (not greyed out)
 
 
 @dataclass
@@ -249,12 +250,12 @@ class _State:
     threat: float = 0.0
 
 
-def _actions(state: _State, cards: Sequence[Card], allowed: FrozenSet[str]):
+def _actions(state: _State, cards: Sequence[Card], allowed: FrozenSet[str], root: bool = False):
     seen = set()
     alive = [f for f in state.foes if f.hp > 0]
     for pos, ci in enumerate(state.hand):
         card = cards[ci]
-        if _cost(card) > state.pips:
+        if _cost(card) > state.pips or (root and not card.ready):
             continue
         sig = (card.name, card.enchanted)
         if sig in seen:
@@ -390,15 +391,89 @@ def _free_cycle(cards: Sequence[Card], foes: Sequence[Member], alive: Sequence[M
     return (c, target) if c.kind == "trap" else (c, None)
 
 
+MAX_ROUNDS_TO_SAVE = 6   # never wait longer than this for a bigger spell's pips
+
+
+def _hold_traps_for(action, cards: Sequence[Card], me: Member, foes: Sequence[Member], pips: int, in_danger: bool,
+                    threat: float = 0.0, low: bool = False):
+    """The user's rule (2026-11-25): look at the health of the enemy about to be hit. If a
+    cheap attack would use up the traps on it without killing it, while a bigger attack in
+    hand kills it through those same traps (or gains more from them than the cheap hit is
+    worth), hold the traps for the bigger one, for any
+    school and any pip cost (a 6-pip spell too). How long it may wait is set by how long
+    Wizard can last: the rounds until the bigger spell is affordable (a pip a round) must
+    be fewer than the rounds of incoming damage his health can take, and at most
+    MAX_ROUNDS_TO_SAVE. Returns (bigger card, target) when the planned hit should wait."""
+    kind, pos, tgt = action
+    if kind != "attack" or in_danger or tgt is None:
+        return None
+    card, target = cards[pos], foes[tgt]
+    if kills(card, me, target):
+        return None
+    if low and card.drain > 0:
+        return None   # user: with low health, an attack that heals (Ghoul) goes now
+    traps = [m for m in target.traps() if applies(m, card.school)]
+    if not traps:
+        return None
+    hit_per_round = max(me.incoming, threat, 1.0)
+    can_last = int(me.health // hit_per_round) - 1          # rounds he can wait and still act
+    for big in cards:
+        if not (big.kind == "damage" and not big.aoe and big.damage and big.damage > (card.damage or 0)):
+            continue
+        # Worth holding if the big hit kills through the traps, or if the traps add more on
+        # the big hit than the cheap hit is worth: casting cheap now gives cheap*M + big later,
+        # holding gives big*M later, so hold when big*(M-1) > cheap*M.
+        mult = _scale(1.0, big.school, [], target.modifiers)[0]
+        worth = big.damage * (mult - 1) > (card.damage or 0) * _scale(1.0, card.school, [], target.modifiers)[0]
+        if not (kills(big, me, target) or worth):
+            continue
+        wait = max(0, _cost(big) - pips)
+        if wait <= min(can_last, MAX_ROUNDS_TO_SAVE):
+            return big, target
+    return None
+
+
+def _quick_kill(cards: Sequence[Card], me: Member, foes: Sequence[Member], pips: int):
+    """(card index, enemy index) of a ready single-target attack whose two casts in a row
+    (this round and next, at average damage and accuracy) kill an enemy, preferring the
+    cheapest card and then the enemy with the least health; None if there is none."""
+    best = None
+    for ci, c in enumerate(cards):
+        if not (c.ready and c.kind == "damage" and not c.aoe and c.damage and _cost(c) <= pips):
+            continue
+        twice_affordable = 2 * _cost(c) <= pips + 1
+        for fi, f in enumerate(foes):
+            if not f.alive:
+                continue
+            first = estimate_damage(c, me, f) or 0.0
+            plain = c.damage * f.taken_from(c.school)           # buffs are used up by the first
+            if twice_affordable and c.accuracy * (first + plain) >= f.health * KILL_MARGIN:
+                key = (_cost(c), f.health)
+                if best is None or key < best[0]:
+                    best = (key, ci, fi)
+    return (best[1], best[2]) if best else None
+
+
 def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: Mode = MODES[DEFAULT_MODE],
                allowed: FrozenSet[str] = ALL_ACTIONS) -> Plan:
-    """The one action to take this round. `cards` are the castable cards in hand."""
+    """The one action to take this round.
+
+    `cards` is the whole hand. Cards with ready=False are greyed out this round (not enough
+    pips yet); they are never cast now, but later rounds of the lookahead may use them, so
+    the planner can hold a cheap hit and the traps already up for a bigger spell that becomes
+    affordable in a round or two. Live team fight vs Lord Nightshade, 2026-11-25: with two
+    Death Traps on a Field Guard and 1 pip, a Dark Sprite used both traps up for about 115
+    because Banshee (3 pips) was not even considered."""
     alive = living(foes)
     if not alive:
         return Plan("defer", reason="no enemy standing")
     pips = me.pips
     if pips is None:   # unknown: anything castable now is affordable
-        pips = max([_cost(c) for c in cards] + [0])
+        pips = max([_cost(c) for c in cards if c.ready] + [0])
+    # a greyed card whose pip cost could not be read costs at least one more than we have
+    cards = [c if c.ready or c.pips is not None else replace(c, pips=pips + 1) for c in cards]
+    hand = cards
+    cards = [c for c in hand if c.ready]   # what can be cast this round
 
     # 1. Survival first
     share = me.health_share
@@ -425,7 +500,7 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
                 return Plan("ward", c, me, reason=f"health {share:.0%} and no heal in hand")
 
     # 2. Damage plan
-    plannable = [c for c in cards if c.kind in ("damage", "trap", "blade")]
+    plannable = [c for c in hand if c.kind in ("damage", "trap", "blade")]
     if any(c.kind == "damage" and not c.damage for c in plannable):
         return Plan("defer", reason="an attack's damage is unreadable; stock choice")
     if not plannable:
@@ -442,7 +517,7 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
                for c in plannable if c.kind == "damage" and c.damage and _cost(c) > 0 and not c.aoe]
     memo["pip_worth"] = 0.5 * max(per_pip) if per_pip else 0.0
     scored = []
-    for action in _actions(state, plannable, allowed):
+    for action in _actions(state, plannable, allowed, root=True):
         nxt, value = _apply(state, action, plannable, mode)
         total = value + mode.gamma * _best(nxt, plannable, mode, allowed, depth - 1, memo)
         scored.append((total, action))
@@ -476,6 +551,38 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
         return " ".join(x for x in (kind, name, "->" if who else "", who) if x)
 
     kind, pos, tgt = best
+    if share <= mode.heal_below and best[0] not in ("attack", "aoe"):
+        # user (2026-11-25): with low health and no heal to cast, an attack that heals
+        # (Ghoul and other drains, any school) beats waiting
+        drains = [(t, a) for t, a in scored if a[0] == "attack" and plannable[a[1]].drain > 0]
+        if drains:
+            best_total, best = drains[0]
+            kind, pos, tgt = best
+    if kind not in ("attack", "aoe", "heal"):
+        # Waiting is only worth it when it kills sooner. If a hit cast now and the same hit
+        # next round kill the target anyway, hit now: the wait costs a round of damage taken
+        # (live, 2026-11-25: Rotting Fodder 150 took three rounds after a pass where two
+        # Dark Sprites win in two).
+        quick = _quick_kill(plannable, me, foes, pips)
+        if quick is not None:
+            card_pos, target_idx = quick
+            hit = ("attack", card_pos, target_idx)
+            best_total = next((t for t, a in scored if a == hit), best_total)
+            best = hit
+            kind, pos, tgt = best
+    held = _hold_traps_for(best, plannable, me, foes, pips, in_danger,
+                           threat=state.threat * len(alive), low=share <= mode.heal_below)
+    if held is not None:
+        bigger, target = held
+        keep = [(t, a) for t, a in scored
+                if not (a[0] == "attack" and a[2] == tgt) and a[0] != "aoe"]
+        if keep:
+            best_total, best = keep[0]
+            kind, pos, tgt = best
+            if kind == "pass":
+                return Plan("pass", None, None,
+                            reason=f"keeping the traps on {target.name} for {bigger.name}, which kills it",
+                            score=round(best_total, 1), options=[(label(a), round(t, 1)) for t, a in scored[:5]])
     if kind == "pass" and not any(c.kind == "damage" for c in plannable):
         # Passing keeps a clogged hand clogged: no card leaves it, so none is drawn. Live
         # fight vs Lord Nightshade, 2026-11-24: a hand of Death Traps already in play passed
