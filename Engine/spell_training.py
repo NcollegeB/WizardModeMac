@@ -39,7 +39,7 @@ import spell_plan
 from spell_plan import Row, clean
 
 DORM = "WizardCity/Interiors/WC_Housing_Dorm_Interior"
-CHECK_EVERY = 10.0      # seconds between looks at level and plan
+CHECK_EVERY = 600.0     # seconds between looks at level and plan (user, 2026-11-26: about every 10 min)
 RETRY_AFTER = 600.0     # after a visit that went wrong
 MAX_FAILURES = 3        # per wizard level
 VISIT_SECONDS = 150.0   # under the engine's 180 s "nothing changed" limit, so a visit is never taken for a stall

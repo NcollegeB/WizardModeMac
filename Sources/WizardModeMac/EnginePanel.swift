@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Security
 import SwiftUI
@@ -20,7 +21,12 @@ final class EngineSession: ObservableObject {
         }
     }
     @Published private(set) var screenLine = ""
+    /// Set while the screen watch cannot look at the game (ScreenPermission).
+    @Published private(set) var screenBlind: String?
+    private var toldBlind = false
     private static let screenWatchKey = "screenWatch"
+    private static let grantedBuildKey = "screenGrantedBuild"
+    private let thisBuild = ScreenPermission.currentBuild()
     private let watchdog: ScreenWatchdog?
     private var lastCrashBox: String?
     private var lastGhost: UInt32?
@@ -32,6 +38,11 @@ final class EngineSession: ObservableObject {
     private static let autoLoginKey = "autoLogin"
     private let engine: DeimosEngine?
     private var stopping = false
+    /// When the engine was first seen not running. The status file is rewritten every couple
+    /// of seconds, and a read can land on the moment it is being replaced (under Wine the
+    /// replace is not atomic), so one miss is not a stop (user, 2026-11-26: "The engine stopped
+    /// unexpectedly" every 5 seconds while it ran fine).
+    private var missingSince: Date?
     private var adopting = false
     private var lastLocalEdit = Date.distantPast
     private var lastNoticeID = 0.0
@@ -116,6 +127,7 @@ final class EngineSession: ObservableObject {
     /// on it for the engine. It only looks; the engine does any clicking.
     func watchScreen() async {
         while !Task.isCancelled {
+            checkScreenPermission()
             // After the engine stops because the game closed, keep looking for a while: a client
             // that dies can leave its Mac window on screen with nothing behind it.
             let afterClose = Date() < ghostWatchUntil
@@ -138,6 +150,46 @@ final class EngineSession: ObservableObject {
         }
     }
 
+    /// Checked every three seconds, engine running or not: a blind screen watch is said loudly.
+    private func checkScreenPermission() {
+        guard screenWatch else { screenBlind = nil; return }
+        let allowed = CGPreflightScreenCaptureAccess()
+        if allowed { UserDefaults.standard.set(thisBuild, forKey: Self.grantedBuildKey) }
+        let problem = ScreenPermission.problem(allowed: allowed,
+                                               grantedBuild: UserDefaults.standard.string(forKey: Self.grantedBuildKey),
+                                               currentBuild: thisBuild)
+        screenBlind = problem.map(ScreenPermission.advice)
+        if let screenBlind, !toldBlind {
+            toldBlind = true
+            Self.notify(screenBlind)
+        }
+    }
+
+    func openScreenRecordingSettings() { NSWorkspace.shared.open(ScreenPermission.settingsURL) }
+
+    /// Clears this app's Screen Recording entry, which macOS keeps for an older build, and asks again.
+    func resetScreenPermission() {
+        let reset = Process()
+        reset.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        reset.arguments = ["reset", "ScreenCapture", Bundle.main.bundleIdentifier ?? "io.github.NcollegeB.WizardModeMac"]
+        try? reset.run()
+        reset.waitUntilExit()
+        CGRequestScreenCaptureAccess()
+        openScreenRecordingSettings()
+    }
+
+    /// macOS applies a new Screen Recording grant only to an app started after it.
+    func relaunch() {
+        if running { stop() }
+        let open = Process()
+        open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        open.arguments = ["-n", Bundle.main.bundleURL.path]
+        DispatchQueue.main.asyncAfter(deadline: .now() + (running ? 5 : 0.5)) {
+            try? open.run()
+            NSApp.terminate(nil)
+        }
+    }
+
     /// The game process behind this window is gone; only its Mac window is left.
     private func handleGhost(_ ghost: GhostWindow) async {
         guard flags.restartFrozenGame, autoLogin else {
@@ -150,11 +202,19 @@ final class EngineSession: ObservableObject {
                            : "Wizard101 has died but left a window this app could not close. Force Quit it.")
     }
 
+    /// How long the engine must look gone before it counts as stopped (unless it said so).
+    static let stopGrace: TimeInterval = 10
+
     private func refresh() {
         guard let engine else { return }
         let latest = engine.status()
         let alive = engine.isRunning
-        if alive { status = latest }
+        if alive { status = latest; missingSince = nil }
+        if !alive, running, latest?.phase != "stopped", !stopping {
+            let since = missingSince ?? Date()
+            missingSince = since
+            if Date().timeIntervalSince(since) < Self.stopGrace { return }
+        }
         if alive, !running {
             // An engine started earlier (or from a terminal) is still attached: show its toggles, not ours.
             running = true
@@ -166,7 +226,7 @@ final class EngineSession: ObservableObject {
         }
         if !alive, running {
             let asked = stopping || latest?.stopReason == "stop file"
-            running = false; stopping = false
+            running = false; stopping = false; missingSince = nil
             message = latest?.stopReason.map { "Stopped: \($0)" } ?? "Stopped"
             let said = latest?.stopReason.map { "The engine stopped: \($0)" } ?? "The engine stopped unexpectedly."
             if !asked, restarts.shouldRestart(reason: latest?.stopReason, enabled: flags.restartFrozenGame && autoLogin) {
@@ -229,6 +289,14 @@ struct EnginePanel: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     header
+                    if session.screenBlind != nil {
+                        // Said at the top as well: a blind screen watch is how a stuck menu went unseen (2026-11-26).
+                        Label("Screen watch is blind: no Screen Recording for this build. See Screen watch below.",
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(Theme.body(13, .bold)).foregroundStyle(.white)
+                            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(Color.red))
+                    }
                     statusCard
                     Card(title: "Automation", systemImage: nil) {
                         Toggle(isOn: $session.flags.questing) {
@@ -248,14 +316,6 @@ struct EnginePanel: View {
                             Text("Pick cards and targets by enemy health").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
                         }
                         .disabled(!session.flags.combat).padding(.leading, 38)
-                        Picker("Combat style", selection: $session.flags.combatMode) {
-                            Text("Balanced").tag("auto")
-                            Text("Fast").tag("fast")
-                            Text("Safe").tag("safe")
-                            Text("Boss").tag("boss")
-                        }
-                        .pickerStyle(.segmented)
-                        .disabled(!session.flags.combat || !session.flags.smartCombat).padding(.leading, 38)
                         Toggle(isOn: $session.flags.dialogue) {
                             OptionLabel(title: "Dialogue", detail: "Clicks through NPC talk", systemImage: "text.bubble.fill", school: .ice)
                         }
@@ -288,10 +348,6 @@ struct EnginePanel: View {
                             OptionLabel(title: "Learn school spells", detail: "Visits the trainer when a new spell opens up",
                                         systemImage: "book.closed.fill", school: .death)
                         }
-                        Toggle(isOn: $session.flags.spellTrainingDryRun) {
-                            Text("Dry run: only report what it would learn").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
-                        }
-                        .disabled(!session.flags.spellTraining).padding(.leading, 38)
                         if session.flags.spellTraining, let note = session.status?.spellTrainingNote, !note.isEmpty {
                             Label(note, systemImage: "sparkles")
                                 .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.inkSoft)
@@ -308,7 +364,20 @@ struct EnginePanel: View {
                         }
                         .disabled(!session.autoLogin).padding(.leading, 38)
                         .help("Needs automatic login. The game is closed and started again after three minutes of a still screen and no progress, when it has died but left its window, or when three restarts of questing, combat and dialogue did not get the wizard moving on his objective (twice per objective at most), or when Play and a fresh login did not get him back from the character screen. The engine itself is started again a minute after it stops on an error (three times an hour at most). Freezes and dead windows also need the screen watch.")
-                        if !session.screenLine.isEmpty {
+                        if let blind = session.screenBlind {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Label(blind, systemImage: "exclamationmark.triangle.fill")
+                                    .font(Theme.body(12.5, .bold)).foregroundStyle(.red)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                HStack {
+                                    Button("Open settings") { session.openScreenRecordingSettings() }
+                                    Button("Reset permission") { session.resetScreenPermission() }
+                                    Button("Quit and reopen") { session.relaunch() }
+                                }
+                            }
+                            .padding(10)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(Color.red.opacity(0.12)))
+                        } else if !session.screenLine.isEmpty {
                             Label(session.screenLine, systemImage: "eye")
                                 .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.inkSoft)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -319,10 +388,6 @@ struct EnginePanel: View {
                             OptionLabel(title: "Wear the best gear", detail: "Damage first, from what is in the backpack",
                                         systemImage: "shield.lefthalf.filled", school: .balance)
                         }
-                        Toggle(isOn: $session.flags.autoEquipDryRun) {
-                            Text("Dry run: only report what it would put on").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
-                        }
-                        .disabled(!session.flags.autoEquip).padding(.leading, 38)
                         if session.flags.autoEquip, let note = session.status?.autoEquipNote, !note.isEmpty {
                             Label(note, systemImage: "sparkles")
                                 .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.inkSoft)

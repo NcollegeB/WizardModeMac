@@ -28,7 +28,11 @@ DIALOGUE_WINDOWS = ("wndDialogMain", "NPCServicesWin")
 # page or backpack opened under one of them is how earlier deck updates failed.
 POPUP_WINDOWS = ("MessageBoxModalWindow", "TipWindow", "TutorialWindow", "NewSpellbookLayoutWarningWindow",
                  "PopupWindow", "simplePopup", "HelpQuestingTips")
-SCENES = ("cinematic", "dialogue")  # what a teleport waits out
+SCENES = ("cinematic", "dialogue",  # what a teleport waits out
+          # The quest-goal toast: the client is "Interacting" while it shows. A 9,834-unit
+          # hop made under it was refused and the client was lost 9 s later (2026-11-26
+          # 07:38Z, Triton Avenue, right after a smith goal).
+          "popup PopupWindow", "popup simplePopup")
 
 UI_QUIET_SECONDS = 8.0        # deck, backpack and trainer work starts only after this long with nothing going on
 TELEPORT_QUIET_SECONDS = 2.0  # a teleport waits this long after a scene ends
