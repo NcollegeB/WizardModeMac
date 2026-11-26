@@ -64,6 +64,7 @@ import autologin  # noqa: E402
 import screen_watch  # noqa: E402
 import stuck_policy  # noqa: E402
 import idle_policy  # noqa: E402
+import window_sweep  # noqa: E402
 import auto_equip  # noqa: E402
 import deck_update  # noqa: E402
 import spell_training  # noqa: E402
@@ -206,7 +207,7 @@ def read_control(client):
         state["control_stamp"] = None  # half-written; read it again next time
         return
     mode = wanted.get("combatMode")
-    if isinstance(mode, str) and mode in ("auto", "fast", "safe", "boss") and mode != settings["combatMode"]:
+    if isinstance(mode, str) and mode == "auto" and mode != settings["combatMode"]:
         settings["combatMode"] = mode
         emit("combat_mode", mode=mode)
     way = wanted.get("travelMode")
@@ -589,7 +590,17 @@ _auto_collect_rewrite = Quester.auto_collect_rewrite
 # it; a quest that truly needs it shows up as a stall instead of a dead client.
 ZONE_SEARCH = os.environ.get("ENGINE_ZONE_SEARCH", "slow") != "off"  # ground points only, in the quest's own zone, paused after each jump
 SEARCH_JUMP_PAUSE = 2.0
-SEARCH_ON_FOOT = os.environ.get("ENGINE_SEARCH_ON_FOOT", "1") == "1"  # runs of teleports are what kills the client
+SEARCH_ON_FOOT = os.environ.get("ENGINE_SEARCH_ON_FOOT")  # "1" or "0" overrides; unset follows the travel mode
+
+
+def search_on_foot() -> bool:
+    """Whether a collect search walks. It follows the user's travel mode (2026-11-26: with
+    Teleport picked he still searched Triton on foot). In hops/jump mode the search's jumps
+    are short hops with a pause after each (mac_adapter), not the long runs of jumps that
+    lost the client five times on 2026-11-23/24."""
+    if SEARCH_ON_FOOT in ("0", "1"):
+        return SEARCH_ON_FOOT == "1"
+    return travel.mode() == "walk"
 
 
 COLLECTIBLES_FILE = os.path.join(os.path.dirname(os.path.abspath(args.events)), "collectibles.json")
@@ -1017,7 +1028,7 @@ async def guarded_auto_collect_rewrite(self, client):
     # and the pace (2026-11-23/24). So the search does not jump at all: for its duration the
     # client's teleport is replaced by walking along the zone's navigation graph, the way a
     # player would cover the street. Slower, and nothing a player's client is not built for.
-    if not SEARCH_ON_FOOT:
+    if not search_on_foot():
         # With teleports made by direct placement (mac_adapter, 2026-11-24) the search jumps
         # again, onto ground points only and with a pause after each jump.
         mac_adapter.after_teleport_pause = SEARCH_JUMP_PAUSE
@@ -2672,24 +2683,64 @@ async def watchdog(client):
 
 screen = screen_watch.Watch()
 login = {"credentials": None}  # kept in memory only, for logging in again after a kick to the login screen
-away = {"place": "world", "since": 0.0, "attempts": 0, "last": 0.0, "checked": 0.0}
+away = {"place": "world", "since": 0.0, "attempts": 0, "last": 0.0, "checked": 0.0, "windows": []}
+
+
+sweep = window_sweep.Tracker()
+SWEEP_AFTER_NO_PROGRESS = 30  # an unknown window counts only once the wizard has stopped making progress
 
 
 async def menu_left_open(client):
-    """A window from MENU_EXITS open over the world while nothing of the engine's is using it."""
+    """What is left open over the world while nothing of the engine's is using it, or None.
+
+    First the windows the engine knows by path (MENU_EXITS), then a shopGUI window (the bank),
+    then any other window with a close-like button (window_sweep.py), once he has made no
+    progress for a while: on 2026-11-26 the bank sat open and nothing knew it. With questing
+    on, the player having the game in front does not stop this; with questing off it does."""
     test = state.get("team_up_test")
     if state.get("side_task") or recovery["active"] or team_up["waiting"] or team_up["status"] or (test and not test.done()):
+        away["windows"] = []
         return None
     if client.is_foreground and not flags["questing"]:
-        return None  # the player has the game in front and may have opened it
+        away["windows"] = []
+        return None  # the player has the game in front, not questing, and may have opened it
     if not await is_free(client):
+        away["windows"] = []
         return None
     for path in MENU_EXITS:
         if await is_visible_by_path(client, path):
-            return path
+            away["windows"] = []
+            return path[-2] or path[-1]
     if await shop_window_exit(client):
-        return SHOP_GUI
-    return None
+        away["windows"] = []
+        return "shopGUI"
+    windows = []
+    if time.time() - state.get("progress_at", time.time()) >= SWEEP_AFTER_NO_PROGRESS:
+        windows = await window_sweep.open_windows(client.root_window)
+    open_for = sweep.seen({w["key"] for w in windows})
+    away["windows"] = [w for w in windows if sweep.may_press(w["key"])]
+    if not away["windows"]:
+        return None
+    first = away["windows"][0]
+    return f"{first['key']} ({round(open_for.get(first['key'], 0))} s)"
+
+
+async def close_open_windows(client):
+    """Close what menu_left_open found: the known exits, a shopGUI window's exit (the bank), then
+    each swept window's close button."""
+    await asyncio.wait_for(exit_menus(client, MENU_EXITS), 15)
+    exit_button = await shop_window_exit(client)
+    if exit_button is not None:
+        await client.mouse_handler.click_window(exit_button)
+    for window in away.get("windows") or []:
+        button, name, label = window["button"]
+        with contextlib.suppress(Exception):
+            await client.mouse_handler.click_window(button)
+        last = sweep.press(window["key"])
+        emit("window_closed", window=window["key"], button=name, label=label, texts=window["texts"])
+        if last:
+            emit("window_left_alone", window=window["key"], texts=window["texts"])
+        await asyncio.sleep(0.5)
 
 
 # The bank (and other "shopGUI" windows) keep their exit button at different depths. On
@@ -2738,7 +2789,7 @@ async def check_where_he_is(client, now):
     if where != away["place"]:
         was = away["place"]
         away.update(place=where, since=clock, attempts=0, last=0.0)
-        emit("place_changed", place=where, was=was, menu=menu[-2] if menu else None)
+        emit("place_changed", place=where, was=was, menu=menu)
         if where == "world" and was in ("character", "login"):
             # Back in the world after the game sent him out of it: the loops start over.
             state["restart_loops"] = {"reason": f"back in the world after the {was} screen"}
@@ -2752,7 +2803,7 @@ async def check_where_he_is(client, now):
     away["last"] = clock
     seconds = round(clock - away["since"])
     emit("out_of_world_action", place=where, action=action, seconds=seconds, attempt=away["attempts"],
-         menu=menu[-2] if menu else None)
+         menu=menu)
     if action == "press_play":
         # 2026-11-25 23:29Z: after "Unable to find your zone on server" the Reconnect button led
         # to the character screen, and he sat there with every loop waiting (found by the user).
@@ -2761,11 +2812,9 @@ async def check_where_he_is(client, now):
         emit("pressing_play", again=True, waited=seconds)
         await click_window_by_path(client, play_button_path, True)
     elif action == "close_menus":
-        exit_button = await shop_window_exit(client)
-        if exit_button is not None:
-            await client.mouse_handler.click_window(exit_button)
-        else:
-            await asyncio.wait_for(exit_menus(client, MENU_EXITS), 15)
+        if away["attempts"] == 1:
+            notify(f"A window was left open over the game ({menu}). Closing it.")
+        await close_open_windows(client)
     elif action == "relogin":
         notify("The game went back to the login screen. Logging in again.")
         ok = False
@@ -2939,6 +2988,7 @@ async def session(credentials) -> str:
     state.pop("loading_since", None)
     tasks = []
     lost = False
+    mac_adapter.halted["on"] = False
     try:
         state["phase"] = "attaching"
         write_status()
@@ -3082,6 +3132,7 @@ async def session(credentials) -> str:
     finally:
         # Whatever happened above, the hooks come out of the client. BaseException on
         # purpose: a cancellation arriving here must not skip the detach.
+        mac_adapter.halted["on"] = True   # nothing still running may move him once we detach
         try:
             await cancel_all(tasks + ([team_up["task"]] if team_up.get("task") else []))
         except BaseException as exc:  # noqa: BLE001
@@ -3130,6 +3181,7 @@ async def main():
     login["credentials"] = credentials
     relaunches = []
     sweeper = asyncio.create_task(sweep_crash_dialogs(), name="crash dialogs")
+    heartbeat = asyncio.create_task(status_heartbeat(), name="status heartbeat")
     while True:
         outcome = await session(credentials)
         if outcome != "client lost" or state["stop"] is not None:
@@ -3150,8 +3202,21 @@ async def main():
         emit("relaunching", attempt=len(relaunches))
         await asyncio.sleep(8)
     sweeper.cancel()
+    heartbeat.cancel()
     state["phase"] = "stopped"
     write_status()
+
+
+async def status_heartbeat():
+    """Keep the status file fresh for the engine's whole life. The app counts an engine whose
+    status is over 6 s old as gone: while the game was being started again after a lost
+    client (8 s pause, then login and attach) it said "The engine stopped unexpectedly" and
+    scheduled a second engine (2026-11-26, user: "it keeps saying the engine stopped")."""
+    while True:
+        await asyncio.sleep(2)
+        if state.get("phase") != "stopped":
+            with contextlib.suppress(Exception):
+                write_status()
 
 
 logger.remove()
