@@ -163,6 +163,17 @@ class Kinds(unittest.TestCase):
     def test_friend_request_is_no_quest(self):
         self.assertEqual(self.kind(texts=["New friend request from a wizard"]), wp.SOCIAL)
 
+    def test_a_player_naming_a_quest_is_still_a_player(self):
+        self.assertEqual(self.kind(texts=["A wizard invites you to join their group for the quest Colossal Trouble"]),
+                         wp.SOCIAL)
+        window = wp.Window(texts=("A wizard invites you to join their group for the quest Colossal Trouble",),
+                           buttons=(("btnAccept", "Accept"), ("btnDecline", "Decline")))
+        self.assertEqual(wp.decide(window, now=0).button, 1, "declined, never accepted")
+
+    def test_a_duel_quest_is_a_quest_and_a_challenge_is_social(self):
+        self.assertEqual(self.kind(texts=["New quest: Duel the Rattlebones"]), wp.QUEST)
+        self.assertEqual(self.kind(texts=["A wizard challenges you to a duel"]), wp.SOCIAL)
+
     def test_the_endorse_panel_after_a_team_up_is_social(self):
         self.assertEqual(self.kind(texts=["Endorse the wizards of your Team Up!"]), wp.SOCIAL)
         self.assertEqual(self.kind(texts=["Would you like to join a Team Up?"]), wp.TEAM_UP)

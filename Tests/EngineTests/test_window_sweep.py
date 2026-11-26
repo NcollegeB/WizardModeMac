@@ -110,5 +110,46 @@ class Scan(unittest.TestCase):
         self.assertEqual(found[1]["button"][1], "btnOk")
 
 
+class Reading(unittest.TestCase):
+    def test_a_snapshot_is_a_fixture_tree(self):
+        box = FakeWindow("MessageBoxModalWindow", [FakeWindow("messageBoxBG", [
+            FakeWindow("CaptionText", text="<center>There are no available quests in this world.</center>"),
+            FakeWindow("leftButton", text="Yes", visible=False), FakeWindow("rightButton", text="OK")])])
+        tree = asyncio.run(ws.snapshot(box))
+        window = ws.policy.read_tree(tree, "MessageBoxModalWindow")
+        self.assertEqual(window.texts, ("There are no available quests in this world.",))
+        self.assertEqual(window.buttons, (("rightButton", "OK"),))
+        self.assertEqual(ws.policy.decide(window, now=0).rule, "ok_only")
+
+    def test_a_label_that_reads_as_stray_symbols_counts_as_none(self):
+        # wizwalker's maybe_text follows a pointer that a short label does not use.
+        button = FakeWindow("rightButton", text="\u4e2d\x01")
+        self.assertEqual(asyncio.run(ws.read_text(button)), "")
+        self.assertEqual(asyncio.run(ws.read_text(FakeWindow("CaptionText", text="Caf\u00e9 open"))), "Caf\u00e9 open")
+
+    def test_a_look_reads_each_window_once_until_the_cache_is_cleared(self):
+        reads = []
+
+        class Counting(FakeWindow):
+            async def children(self):
+                reads.append(self._name)
+                return self._children
+
+        shop = Counting("shopGUI", [FakeWindow("exit")])
+        root = FakeWindow("root", [FakeWindow("WorldView", [shop])])
+        cache = {}
+        asyncio.run(ws.look(root, cache))
+        asyncio.run(ws.look(root, cache))
+        self.assertEqual(reads.count("shopGUI"), 1)
+        cache.clear()
+        found = asyncio.run(ws.look(root, cache))
+        self.assertEqual(reads.count("shopGUI"), 2)
+        self.assertEqual([key for key, _tree, _window in found], ["WorldView/shopGUI"])
+
+    def test_open_windows_names_the_kind(self):
+        root = FakeWindow("root", [FakeWindow("WorldView", [FakeWindow("shopGUI", [FakeWindow("exit")])])])
+        self.assertEqual(asyncio.run(ws.open_windows(root))[0]["kind"], "shop")
+
+
 if __name__ == "__main__":
     unittest.main()

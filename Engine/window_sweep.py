@@ -69,11 +69,48 @@ async def _children(window) -> list:
     return []
 
 
-async def _text(window) -> str:
+def _readable(text) -> str:
+    """The text if it reads like text, else nothing: a wrong read comes back as stray symbols."""
+    text = (text or "").replace("\x00", "")
+    return text if all(ch == "\n" or " " <= ch <= "~" or ch in "\u2018\u2019\u201c\u201d\u2026" for ch in text) else ""
+
+
+async def _wide_string(window, offset) -> str:
+    """A window's text read the way the client stores it: up to seven characters sit inside the
+    string object itself, longer ones behind a pointer. wizwalker's maybe_text always follows the
+    pointer, so short labels ("OK", "Yes", "No", "Accept", "Close") came back empty or as stray
+    symbols (found by the spell trainer, Docs/Spell-Training.md; spell_training.py reads the same way)."""
+    from wizwalker.constants import Primitive
+
+    base = await window.read_base_address() + offset
+    length = await window.read_typed(base + 16, Primitive.int32)
+    capacity = await window.read_typed(base + 24, Primitive.int32)
+    if not 0 < length <= 4096:
+        return ""
+    address = base if capacity < 8 else await window.read_typed(base, Primitive.int64)
+    return (await window.read_bytes(address, length * 2)).decode("utf-16-le", errors="replace")
+
+
+async def _text(window, label=False) -> str:
+    """A window's text without layout tags. label=True for a button: its short label is read where
+    the client keeps it (_wide_string), then as wizwalker reads it."""
+    if label:
+        with contextlib.suppress(Exception):
+            kind = await window.maybe_read_type_name()
+            text = _readable(await _wide_string(window, 712 if kind in ("ControlText", "ControlList") else 736))
+            if text:
+                return re.sub(r"<[^>]+>", "", text).strip()
     with contextlib.suppress(Exception):
         text = await window.maybe_text()
-        return re.sub(r"<[^>]+>", "", text or "").strip()
+        text = _readable(text) if label else (text or "").replace("\x00", "")
+        return re.sub(r"<[^>]+>", "", text).strip()
     return ""
+
+
+async def read_text(window, name=None) -> str:
+    """A window's text; a button's label is read so that short labels come out right."""
+    name = await _name(window) if name is None else name
+    return await _text(window, label=policy.is_button(name))
 
 
 async def snapshot(window, limit=SNAPSHOT_LIMIT, name=None) -> dict:
@@ -89,8 +126,9 @@ async def snapshot(window, limit=SNAPSHOT_LIMIT, name=None) -> dict:
             if not await _visible(child):
                 continue
             budget[0] -= 1
-            entry = {"name": await _name(child), "_handle": child, "children": []}
-            text = await _text(child)
+            child_name = await _name(child)
+            entry = {"name": child_name, "_handle": child, "children": []}
+            text = await read_text(child, child_name)
             if text:
                 entry["text"] = text
             node["children"].append(entry)
@@ -103,11 +141,13 @@ def _quick_skip(name) -> bool:
     return policy.classify(policy.Window(name=name)) in (policy.SCREEN, policy.DIALOGUE)
 
 
-async def look(root):
+async def look(root, cache=None):
     """Every visible top window over the world, as [(key, tree, Window)].
 
     The key is the window's path of names, which is how the same window is recognised from one
-    look to the next. The HUD and the dialogue box are not read (the HUD is the biggest tree)."""
+    look to the next. The HUD and the dialogue box are not read (the HUD is the biggest tree).
+    With `cache` (a dict kept by the caller), a window seen at the last look is not read again,
+    which keeps a look every few seconds cheap; clear it to read everything afresh."""
     tops = []
     for child in await _children(root):
         if not await _visible(child):
@@ -124,8 +164,14 @@ async def look(root):
     for window, key, name in tops[:MAX_WINDOWS]:
         if _quick_skip(name):
             continue
+        if cache is not None and key in cache:
+            out.append(cache[key])
+            continue
         tree = await snapshot(window, name=name)
         out.append((key, tree, policy.read_tree(tree, key)))
+    if cache is not None:
+        cache.clear()
+        cache.update({entry[0]: entry for entry in out})
     return out
 
 

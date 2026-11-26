@@ -26,6 +26,7 @@ import re
 import time
 
 import window_policy as policy
+import window_sweep
 
 REPORT_MAX_AGE = 15.0           # an older report is from an app that stopped watching
 FREEZE_NOTICE_SECONDS = 60      # screen unchanged this long while the engine also saw no progress
@@ -109,12 +110,10 @@ def is_button(name):
 
 
 async def _read(window):
-    name, text = "", ""
+    name = ""
     with contextlib.suppress(Exception):
-        name = await window.name()
-    with contextlib.suppress(Exception):
-        text = await window.maybe_text()
-    return name or "", text or ""
+        name = await window.name() or ""
+    return name, await window_sweep.read_text(window, name)   # short button labels read right
 
 
 async def find_popup(root, seen_text, max_windows=1500):

@@ -32,6 +32,8 @@ import re
 import time
 from dataclasses import dataclass, field
 
+import worlds   # the game's own words and window names for a paywall (it imports this module lazily)
+
 # --- the one never-press list -------------------------------------------------------------
 
 # A button whose label or name says one of these is never pressed by any closer.
@@ -92,7 +94,11 @@ SCREEN_PARTS = ("hud", "chat", "radar", "compass", "minimap", "cursor", "tooltip
                 "battle")
 DIALOGUE_NAMES = ("wndDialogMain", "NPCServicesWin", "NPCRangeWin")
 SOCIAL_NAME_PARTS = ("endorse", "friendrequest", "friendinvite")
-SOCIAL_TEXT = re.compile(r"\b(friends?|trade|group|invit\w*|join|spar|duel|teleport to|endorse\w*)\b")
+# Words of a player's request. They win over quest words, so a player's invitation that names a
+# quest is never accepted as a quest offer. A challenge to a duel is checked after the quest
+# words instead: "Duel the Rattlebones" is a quest.
+SOCIAL_TEXT = re.compile(r"\b(friends?|trade|group|invit\w*|join|teleport to|endorse\w*)\b")
+CHALLENGE_TEXT = re.compile(r"\b(spar|duel)\b")
 TEAM_UP_TEXT = re.compile(r"\bteam ?up\b")
 QUEST_TEXT = re.compile(r"\bquests?\b")
 RECONNECT_TEXT = "unable to find your zone"
@@ -262,8 +268,6 @@ def read_tree(tree, key="") -> Window:
 
 
 def _wall_kind(window):
-    import worlds   # worlds holds the game's own words for a paywall; it imports this module back
-
     if window.name in worlds.WALL_WINDOWS:
         button_names = [name for name, _ in window.buttons]
         if (window.name == "buyAccessPassWindow" and "AccessPassWindow" not in window.names
@@ -305,6 +309,8 @@ def classify(window) -> str:
         return SOCIAL
     if "quest" in name or QUEST_TEXT.search(words):
         return QUEST
+    if CHALLENGE_TEXT.search(words):
+        return SOCIAL
     if any(text in words for text in ERROR_TEXT):
         return ERROR
     if any(part in name for part in REWARD_NAME_PARTS):
@@ -428,15 +434,16 @@ class Owners:
         self._follows[name] = (check, seconds, tuple(kinds))
 
     def owner(self, kind=None, now=None):
-        """The name of whoever holds windows of `kind` now (any kind when None), or None."""
+        """The name of whoever holds windows of `kind` now (any kind when None), or None. Every hold
+        is looked at, so each one's time is kept even while another one answers."""
         now = time.time() if now is None else now
+        found = None
         for name, (since, seconds, kinds) in list(self._holds.items()):
             if seconds is not None and now - since > seconds:
                 del self._holds[name]
                 self._overdue.append((name, round(now - since)))
-                continue
-            if kind is None or kind in kinds:
-                return name
+            elif found is None and (kind is None or kind in kinds):
+                found = name
         for name, (check, seconds, kinds) in self._follows.items():
             value = None
             with contextlib.suppress(Exception):
@@ -451,10 +458,9 @@ class Owners:
             if seconds is not None and now - since > seconds:
                 self._spent.add(name)
                 self._overdue.append((name, round(now - since)))
-                continue
-            if kind is None or kind in kinds:
-                return value if isinstance(value, str) else name
-        return None
+            elif found is None and (kind is None or kind in kinds):
+                found = value if isinstance(value, str) else name
+        return found
 
     def active(self, now=None) -> list:
         """Every name holding something now, for the status."""
