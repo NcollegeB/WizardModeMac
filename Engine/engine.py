@@ -2865,15 +2865,28 @@ async def _side_quest_instead(client=None, after_wall=False):
         for client in ([client] if client else state.get("clients", [])[:1]):
             before = await read_objective(client) or ""
             read: list = []
+            refused: list = []
             picked = await asyncio.wait_for(quest_book.track_side_quest(
-                client, skip=walled_quests(), skip_tracked=True, seen_out=read), 60)
-            if True:  # a tracked side quest that led here (a paywall or another world) is out of reach
-                walled = [e["name"] for e in read if e.get("active") and not e["main"]]
+                client, skip=walled_quests(), skip_tracked=True, seen_out=read, refused_out=refused), 90)
+            if refused:
+                emit("quest_helper_refused", quests=refused)
+            if True:  # a tracked side quest that led here (a paywall or another world) is out of reach,
+                # and one the Quest Helper refuses cannot be followed
+                walled = [e["name"] for e in read if e.get("active") and not e["main"]] + refused
                 if walled:
                     with contextlib.suppress(Exception):
                         with open(WALLED_QUESTS, "w") as f:
                             json.dump(sorted(set(walled_quests() + walled)), f)
             if picked:
+                await asyncio.sleep(1)
+                now = await read_objective(client) or ""
+                if now and now == before:
+                    # The click did not change the tracked quest: no switch, so no pretending.
+                    emit("side_quest_not_tracked", quest=picked["name"], objective=now[:80])
+                    with contextlib.suppress(Exception):
+                        with open(WALLED_QUESTS, "w") as f:
+                            json.dump(sorted(set(walled_quests() + [picked["name"]])), f)
+                    return False
                 state["side_quest_switched"] = time.time()
                 emit("side_quest_instead", quest=picked["name"], zone=picked["world"], was=before[:80])
                 why = ("That quest leads behind the membership paywall" if after_wall
