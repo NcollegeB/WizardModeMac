@@ -173,6 +173,18 @@ def apply_travel_mode(name) -> bool:
 apply_travel_mode(args.travel_mode)
 
 
+def record_incident(component, summary, **details):
+    """One line in run/incidents.jsonl, the same file the app writes its own incidents to
+    (user, 2026-11-26: log every "quit unexpectedly" with what quit and why)."""
+    with contextlib.suppress(Exception):
+        path = os.path.join(os.path.dirname(os.path.abspath(args.events)), "incidents.jsonl")
+        line = {"time": time.time(), "component": component, "summary": summary,
+                "details": {k: str(v)[:300] for k, v in details.items() if k != "lines"},
+                "lines": [str(x)[:300] for x in details.get("lines", [])][-30:]}
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(line) + "\n")
+
+
 def emit(kind, **data):
     now = time.time()
     data.update(kind=kind, t=time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + f".{int(now * 1000) % 1000:03d}Z")
@@ -3566,7 +3578,11 @@ async def session(credentials) -> str:
                 gone_since = gone_since or time.time()
                 if time.time() - gone_since > 5:
                     lost = True
-                    emit("client_lost", last_actions=mac_adapter.last_actions(), game_log_kept=keep_game_log())
+                    kept = keep_game_log()
+                    emit("client_lost", last_actions=mac_adapter.last_actions(), game_log_kept=kept)
+                    record_incident("game", "The game client was lost", zone=state.get("last_zone", ""),
+                                    objective=state.get("last_objective", ""), game_log=kept,
+                                    lines=mac_adapter.last_actions())
                     guard.cancel()
                     break
             else:
@@ -3636,6 +3652,8 @@ async def session(credentials) -> str:
     except Exception as exc:
         if not client_alive(client):
             emit("client_lost", error=repr(exc)[:200], last_actions=mac_adapter.last_actions())
+            record_incident("game", "The game client was lost (read error)", error=repr(exc)[:200],
+                            lines=mac_adapter.last_actions())
             lost = True
             return "client lost"
         emit("engine_error", error=repr(exc)[:300], trace=traceback.format_exc()[-1800:])
