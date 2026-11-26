@@ -514,14 +514,21 @@ async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
         current = await self.body.position()
         if current.distance(xyz) > MAX_TELEPORT_HOP:
             zone, vertices = await _zone_vertices(self)
-            for _ in range(8):
+            for _ in range(16):
                 remaining = current.distance(xyz)
                 if remaining <= MAX_TELEPORT_HOP or not vertices:
                     break
-                closer = [v for v in vertices if current.distance(v) <= min(MAX_TELEPORT_HOP, CHAIN_HOP_UNITS) and v.distance(xyz) < remaining - 500]
-                if not closer:
-                    break
-                hop = min(closer, key=lambda v: v.distance(xyz))
+                limit = min(MAX_TELEPORT_HOP, CHAIN_HOP_UNITS)
+                closer = [v for v in vertices if current.distance(v) <= limit and v.distance(xyz) < remaining - 500]
+                if closer:
+                    hop = min(closer, key=lambda v: v.distance(xyz))
+                else:
+                    # A winding street: follow the walking route instead of the straight line.
+                    import travel
+                    hop = travel.route_hop(await travel.graph_for(self), current, xyz, limit)
+                    if hop is None or current.distance(hop) < 300:
+                        break
+                    hop = XYZ(hop.x, hop.y, hop.z)
                 trail("hop", to=_short(hop), length=round(current.distance(hop)), left=round(hop.distance(xyz)))
                 await _direct_teleport(self, hop, **kwargs)
                 _settle["last"] = time.time()
