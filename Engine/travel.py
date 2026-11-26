@@ -49,6 +49,18 @@ def mode() -> str:
     return current["mode"]
 
 
+def final_jump_limit(hop_limit: float) -> float:
+    """How far the one plain jump at the end of a teleport may go.
+
+    In jump mode, up to the server's reach (with the old 20% slack). In hops and walk mode,
+    at most two hops: when no chain of hops gets closer, the jump used to go up to 12,000
+    units anyway, the size that lost the client in Triton (2026-11-25, PR #25). Refusing
+    leaves him in place, and the stuck handling takes over."""
+    if hop_limit >= FARTHEST_JUMP:
+        return FARTHEST_JUMP * 1.2
+    return hop_limit * 2
+
+
 def hop_limit() -> float:
     """The longest single teleport the current mode allows."""
     # Walk mode's fallback hops short too: on 2026-11-26 (01:30Z) walking found no way across
