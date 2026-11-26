@@ -15,6 +15,9 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     public var restartFrozenGame: Bool
     /// Not in Deimos, off by default: after a lost duel, enter the next sigil on that objective through Team Up.
     public var teamUpAfterLoss: Bool
+    /// Not in Deimos, off by default: try Team Up first at every boss or dungeon entrance that offers it,
+    /// once per objective, without waiting for a loss. The game's own Team Up button decides where it applies.
+    public var teamUpAlways: Bool
     /// Not in Deimos, off by default: side quests of the world he is in (the quest book's own
     /// world label), switching off a main quest that leads to another world.
     public var stayInWorld: Bool
@@ -42,13 +45,13 @@ public struct EngineFlags: Codable, Equatable, Sendable {
 
     public init(questing: Bool = true, combat: Bool = true, dialogue: Bool = true, sideQuests: Bool = true,
                 potions: Bool = true, healthGuard: Bool = true, restartFrozenGame: Bool = false,
-                teamUpAfterLoss: Bool = false, stayInWorld: Bool = false,
+                teamUpAfterLoss: Bool = false, teamUpAlways: Bool = true, stayInWorld: Bool = false,
                 spellTraining: Bool = false, spellTrainingDryRun: Bool = false,
                 autoEquip: Bool = false, autoEquipDryRun: Bool = false, smartCombat: Bool = true, combatMode: String = "auto",
                 travelMode: String = EngineFlags.defaultTravelMode) {
         self.questing = questing; self.combat = combat; self.dialogue = dialogue; self.sideQuests = sideQuests
         self.potions = potions; self.healthGuard = healthGuard; self.restartFrozenGame = restartFrozenGame
-        self.teamUpAfterLoss = teamUpAfterLoss
+        self.teamUpAfterLoss = teamUpAfterLoss; self.teamUpAlways = teamUpAlways
         self.stayInWorld = stayInWorld
         self.spellTraining = spellTraining; self.spellTrainingDryRun = spellTrainingDryRun
         self.autoEquip = autoEquip; self.autoEquipDryRun = autoEquipDryRun
@@ -67,6 +70,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
         healthGuard = try values.decodeIfPresent(Bool.self, forKey: .healthGuard) ?? true
         restartFrozenGame = try values.decodeIfPresent(Bool.self, forKey: .restartFrozenGame) ?? false
         teamUpAfterLoss = try values.decodeIfPresent(Bool.self, forKey: .teamUpAfterLoss) ?? false
+        teamUpAlways = try values.decodeIfPresent(Bool.self, forKey: .teamUpAlways) ?? true
         stayInWorld = try values.decodeIfPresent(Bool.self, forKey: .stayInWorld) ?? false
         spellTraining = try values.decodeIfPresent(Bool.self, forKey: .spellTraining) ?? false
         // The dry-run switches left the app (user, 2026-11-26: not needed in a final product).
@@ -96,7 +100,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
         (questing ? ["--questing"] : []) + (combat ? ["--combat"] : []) + (dialogue ? ["--dialogue"] : [])
             + (sideQuests ? [] : ["--no-side-quests"]) + (potions ? [] : ["--no-potions"])
             + (healthGuard ? [] : ["--no-health-guard"]) + (restartFrozenGame ? ["--restart-frozen-game"] : [])
-            + (teamUpAfterLoss ? ["--team-up-after-loss"] : []) + (stayInWorld ? ["--stay-in-world"] : [])
+            + (teamUpAfterLoss ? ["--team-up-after-loss"] : []) + (teamUpAlways ? [] : ["--no-team-up-always"]) + (stayInWorld ? ["--stay-in-world"] : [])
             + trainingArguments + equipArguments
             + (smartCombat ? [] : ["--no-smart-combat"]) + (combatMode == "auto" ? [] : ["--combat-mode", combatMode])
             + (travelMode == EngineFlags.defaultTravelMode ? [] : ["--travel-mode", travelMode])
@@ -130,6 +134,7 @@ public struct EngineStatus: Codable, Equatable, Sendable {
     public var healthGuard: Bool?
     public var restartFrozenGame: Bool?
     public var teamUpAfterLoss: Bool?
+    public var teamUpAlways: Bool?
     public var stayInWorld: Bool?
     /// Set while the wizard is waiting in a Team Up queue.
     public var teamUp: String?
@@ -157,7 +162,7 @@ public struct EngineStatus: Codable, Equatable, Sendable {
         EngineFlags(questing: questing ?? base.questing, combat: combat ?? base.combat, dialogue: dialogue ?? base.dialogue,
                     sideQuests: sideQuests ?? base.sideQuests, potions: potions ?? base.potions,
                     healthGuard: healthGuard ?? base.healthGuard, restartFrozenGame: restartFrozenGame ?? base.restartFrozenGame,
-                    teamUpAfterLoss: teamUpAfterLoss ?? base.teamUpAfterLoss, stayInWorld: stayInWorld ?? base.stayInWorld,
+                    teamUpAfterLoss: teamUpAfterLoss ?? base.teamUpAfterLoss, teamUpAlways: teamUpAlways ?? base.teamUpAlways, stayInWorld: stayInWorld ?? base.stayInWorld,
                     spellTraining: spellTraining ?? base.spellTraining,
                     spellTrainingDryRun: spellTrainingDryRun ?? base.spellTrainingDryRun,
                     autoEquip: autoEquip ?? base.autoEquip, autoEquipDryRun: autoEquipDryRun ?? base.autoEquipDryRun,
@@ -284,7 +289,7 @@ public enum EngineError: LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .notInstalled: return "The engine files are missing. Rebuild the app with scripts/build-app.sh."
-        case .gameMissing: return "The official Wizard101 app is not installed."
+        case .gameMissing: return "The official Wizard101 app was not found in Applications. Set WIZARD101_APP if it is somewhere else."
         case .alreadyRunning: return "The engine is already running."
         }
     }
@@ -305,8 +310,22 @@ public final class DeimosEngine: @unchecked Sendable {
     }
 
     public init(layout: EngineLayout, runDirectory: URL = DeimosEngine.defaultRunDirectory,
-                gameApp: URL = URL(fileURLWithPath: "/Applications/Wizard101.app")) {
+                gameApp: URL = DeimosEngine.defaultGameApp()) {
         self.layout = layout; self.runDirectory = runDirectory; self.gameApp = gameApp
+    }
+
+    /// The official game: WIZARD101_APP if set, else the first Applications folder that holds it
+    /// (/Applications, then ~/Applications). The engine's scripts are given the same one (`environment`).
+    public static func defaultGameApp(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                      applications: [URL] = [URL(fileURLWithPath: "/Applications"),
+                                                             FileManager.default.homeDirectoryForCurrentUser
+                                                                .appendingPathComponent("Applications")]) -> URL {
+        if let override = environment["WIZARD101_APP"], !override.isEmpty {
+            return URL(fileURLWithPath: override)
+        }
+        let places = applications.map { $0.appendingPathComponent("Wizard101.app") }
+        return places.first { FileManager.default.fileExists(atPath: $0.path) }
+            ?? places.first ?? URL(fileURLWithPath: "/Applications/Wizard101.app")
     }
 
     public var controlFile: URL { runDirectory.appendingPathComponent("control.json") }

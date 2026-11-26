@@ -68,11 +68,11 @@ final class ActivityFeedTests: XCTestCase {
 
     func testEventsDescribeCombatAndQuestSteps() throws {
         var memory = ActivityText.Memory()
-        let plan = try XCTUnwrap(ActivityText.parseEvent(#"{"action": "attack", "card": "Dark Sprite", "target": "Haunted Minion", "pips": 1, "health": 702, "reason": "most expected damage over 3 rounds", "kind": "combat_plan", "t": "2026-11-24T19:38:57.665Z"}"#))
+        let plan = try XCTUnwrap(ActivityText.parseEvent(#"{"action": "attack", "card": "Dark Sprite", "target": "Haunted Minion", "pips": 1, "health": 702, "reason": "best plan, looking 3 rounds ahead", "kind": "combat_plan", "t": "2026-11-24T19:38:57.665Z"}"#))
         let cast = try XCTUnwrap(ActivityText.describeEvent(plan.object, memory: &memory))
         XCTAssertEqual(cast.category, .combat)
         XCTAssertEqual(cast.title, "Cast Dark Sprite → Haunted Minion")
-        XCTAssertEqual(cast.detail, "attack · 1 pip · health 702 · most expected damage over 3 rounds")
+        XCTAssertEqual(cast.detail, "attack · 1 pip · health 702 · best plan, looking 3 rounds ahead")
 
         let pass = try XCTUnwrap(ActivityText.describeEvent(["kind": "combat_plan", "action": "pass", "card": NSNull(), "target": NSNull()], memory: &memory))
         XCTAssertEqual(pass.title, "Pass this round")

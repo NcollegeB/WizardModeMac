@@ -567,7 +567,7 @@ class Planning(unittest.TestCase):
         self.assertEqual(self.plan([worn, hair_more]).swaps, [], "inside the margin nothing changes")
 
     def test_the_users_own_example(self):
-        # 2026-11-24: Wizard (Death, level 10, 702 health). The helm with damage is the one to wear.
+        # 2026-11-24: the test wizard (Death, level 10, 702 health). The helm with damage is the one to wear.
         worn = Owned(1, gear("Martyr's Hat", stats={"Death.ReduceDamage": 2}), True)
         health = Owned(2, gear("Sapphyra's Studded Helm", level=5, stats={"MaxHealth": 35}))
         nightmares = Owned(3, gear("Helm of Nightmares", level=10, school="Death", stats={"Death.ReduceDamage": 3, "Death.FlatDamage": 3}))

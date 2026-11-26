@@ -1,20 +1,33 @@
 """Mac adapter for the pinned wizwalker hooks.
 
 The official Wizard101 Mac app runs the Windows client on a bundled Wine-based
-runtime. Three upstream assumptions do not hold there, so they are replaced at
-import time. Everything else in wizwalker/Deimos runs unmodified.
+runtime. Some upstream assumptions do not hold there, and some client builds are
+newer than the pinned wizwalker, so the parts concerned are replaced at import
+time. Everything else in wizwalker/Deimos runs unmodified. The numbered sections
+below are, in order of the file:
 
+4. Writes. A cross-process write that spans two memory pages can be refused by the
+   runtime although each page is writable, so writes are split at page borders;
+   writes into the game's own code are made by a short routine run inside the game.
 1. PlayerStatHook read RCX *after* a call to a CRT rounding helper. RCX is
    volatile; real Windows happens to preserve it, this runtime does not. The
    hook now captures RCX at the function's first use of it.
-2. MouselessCursorMoveHook used 1200 bytes of user32!GetClassInfoExA as a code
-   cave and jumped there from GetCursorPos. The runtime's user32 is different
-   code, so that would corrupt neighbouring functions. GetCursorPos here is
-   long enough to hold the whole replacement in place, so no cave is used.
-3. One of the two "mouse left the window" flags moved registers in the current
-   client build; the pattern is widened to match both encodings.
-4. A cross-process write that spans two memory pages can be refused by the
-   runtime although each page is writable. Writes are split at page borders.
+2. and 3. MouselessCursorMoveHook. Upstream used 1200 bytes of
+   user32!GetClassInfoExA as a code cave; the runtime's user32 is different code.
+   GetCursorPos is patched in place to jump to a small routine of its own, which
+   lets the player's real pointer through while the engine's is parked. One of the
+   two "mouse left the window" flags moved registers; that pattern is widened.
+5. CombatParticipant gained eight bytes on newer client builds; offsets are shifted
+   when the layout is detected.
+6. Modifier keys stuck down in the runtime are released.
+7. Teleports: in hops along the zone's navigation points, spaced in time, never into
+   a loading screen, a duel or a playing scene, and a refused target is left alone.
+8. A real ground height when the client's ground query fails, and teleports applied
+   by a walk-key tap instead of rewriting running code.
+9. Keys and clicks to a client that died time out instead of hanging the engine.
+10. Flight recorder: the last actions are kept in a ring and the run's actions.log.
+11. Short window texts (up to seven characters) are read where the client keeps them.
+12. The hand and the duel members on newer client builds.
 """
 import ctypes
 import os
@@ -77,6 +90,26 @@ def _is_module_code(handle, address) -> bool:
     return info.Type == _MEM_IMAGE
 
 
+def _copy_stub(process) -> int:
+    """Address of the copy routine in this game process, written there on first use.
+
+    Checked before every use: the address is remembered per process id, and a client that
+    died and was started again can come back under the same id, where that address is free
+    or holds something else. Running a thread there would crash the new client. The page
+    is never freed, on purpose: a write may still be finishing on a thread of the game."""
+    stub = _INSIDE["stub"].get(process.process_id)
+    if stub is not None:
+        try:
+            if process.read_bytes(stub, len(_COPY_STUB)) == _COPY_STUB:
+                return stub
+        except Exception:
+            pass  # not readable in this process: it is not ours
+    stub = process.allocate(4096)
+    process.write_bytes(stub, _COPY_STUB, len(_COPY_STUB))
+    _INSIDE["stub"][process.process_id] = stub
+    return stub
+
+
 def _write_from_inside(reader, address: int, value: bytes) -> bool:
     process = reader.process
     handle = process.process_handle
@@ -86,11 +119,7 @@ def _write_from_inside(reader, address: int, value: bytes) -> bool:
                                        wintypes.DWORD, ctypes.c_void_p]
     k32.CreateRemoteThread.restype = wintypes.HANDLE
     k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-    stub = _INSIDE["stub"].get(process.process_id)
-    if stub is None:
-        stub = process.allocate(4096)
-        process.write_bytes(stub, _COPY_STUB, len(_COPY_STUB))
-        _INSIDE["stub"][process.process_id] = stub
+    stub = _copy_stub(process)
     staged = stub + 64  # [dst, src, len] then the bytes themselves; one page is plenty for any hook
     if len(value) > 4096 - 64 - 24:
         return False
@@ -180,6 +209,7 @@ async def _mouse_hook(self):
     # substituted, the backpack and quest book could not be clicked while the engine was on.)
     await self.write_bytes(self.mouse_pos_addr, struct.pack("<ii", PARKED, PARKED))
     inner = address + 22 + struct.unpack("<i", original[18:22])[0]
+    # Never freed, on purpose: after the unhook a thread of the game can still be inside it.
     cave = await self.allocate(64)
     await self.write_bytes(cave, (
         b"\x48\xA1" + struct.pack("<Q", self.mouse_pos_addr) +  # mov rax, [mouse_pos]
@@ -359,10 +389,12 @@ import json
 
 from wizwalker.client import Client
 
-MAX_TELEPORT_HOP = 10000.0   # the longest single jump; the engine sets it from the travel mode (travel.py)
-FARTHEST_JUMP = 10000.0      # the server undoes jumps much longer than this
+import travel
+
+MAX_TELEPORT_HOP = travel.FARTHEST_JUMP   # the longest single jump; the engine sets it from the travel mode
+FARTHEST_JUMP = travel.FARTHEST_JUMP      # the server undoes jumps much longer than this
 # 3 s between hops, not 1. The 2026-11-25 trial in the Commons: hops 1 s apart lost the client
-# three times in 31 hops; hops 3 s apart, 131 hops without a loss (probe_travel.py).
+# three times in 31 hops; hops 3 s apart, 131 hops without a loss (Tools/Probes/probe_travel.py).
 _HOP_SETTLE_SECONDS = 3.0
 # A chain of hops (a trip longer than one jump) uses hops of at most this length, in every
 # travel mode. Two ~9,900-unit hops 3 s apart lost the client twice (2026-11-26 01:30Z in
@@ -518,9 +550,17 @@ async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
         if here_now.distance(xyz) > 600 and near_refusal(zone_now, xyz):
             import travel
             trail("teleport_avoided", reason="the game refused a jump near here before", to=_short(xyz))
-            outcome = await asyncio.wait_for(travel.walk(self, xyz, trail), 180)
+            doors = []
+            with contextlib.suppress(Exception):
+                import zone_volumes
+                for name, (cx, cy, _cz) in zone_volumes.volumes(zone_now).items():
+                    if zone_volumes.is_door_name(name) and ((cx - xyz.x) ** 2 + (cy - xyz.y) ** 2) ** 0.5 > 500:
+                        doors.append((cx, cy, 260.0))
+            outcome = await asyncio.wait_for(travel.walk(self, xyz, trail, doors), 180)
             trail("walked", outcome=outcome, at=_short(await self.body.position()), to=_short(xyz))
-            return None
+            if outcome != "door in the way":
+                return None
+            # Walking would change zones on the way: teleport after all.
     try:
         current = await self.body.position()
         if current.distance(xyz) > MAX_TELEPORT_HOP:
@@ -535,7 +575,6 @@ async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
                     hop = min(closer, key=lambda v: v.distance(xyz))
                 else:
                     # A winding street: follow the walking route instead of the straight line.
-                    import travel
                     hop = travel.route_hop(await travel.graph_for(self), current, xyz, limit)
                     if hop is None or current.distance(hop) < 300:
                         break
@@ -600,10 +639,7 @@ Client.teleport = _teleport_in_hops
 # on purpose what Windows does by accident: remember the height of every successful
 # query, and use the remembered one when a query fails.
 
-import contextlib
-
 from wizwalker import XYZ
-from wizwalker.errors import ExceptionalTimeout
 from wizwalker.memory.hooks import MovementTeleportHook
 from wizwalker.utils import maybe_wait_for_value_with_timeout
 
@@ -767,7 +803,7 @@ async def _teleport_object_by_stepping(self, object_address, xyz, wait_on_inuse=
 
 
 # 2026-11-24: the walk-tap teleport above still kills the client. A test that did nothing
-# but teleport (Engine/probe_teleports.py) lost the client within a minute in the Commons,
+# but teleport (Tools/Probes/probe_teleports.py) lost the client within a minute in the Commons,
 # and every loss with known last actions came a few teleports into a run of them. The
 # hook forces the movement step past its collision and ground checks, and whatever those
 # checks would have set up is then used uninitialised (the ground height was one such
@@ -909,6 +945,10 @@ _trail_file = {"handle": None}
 
 
 def set_trail_file(path):
+    old, _trail_file["handle"] = _trail_file["handle"], None
+    if old is not None:
+        with contextlib.suppress(Exception):
+            old.close()
     with contextlib.suppress(OSError):
         _trail_file["handle"] = open(path, "a", encoding="utf-8")
     _refusals["path"] = os.path.join(os.path.dirname(os.path.abspath(path)), "teleport-refusals.json")
@@ -918,7 +958,8 @@ def set_trail_file(path):
 # has been followed by a lost client again and again, and in the same places: Triton
 # Avenue's far west lost the client twice on 2026-11-24/25 and again on 2026-11-26 08:03Z,
 # the jump refused 4 s before. Near a spot like that the wizard walks instead.
-REFUSED_NEAR = 2500.0
+REFUSED_NEAR = 1500.0
+REFUSALS_BEFORE_WALKING = 2
 _refusals = {"path": None, "spots": None}
 
 
@@ -944,8 +985,12 @@ def remember_refusal(zone, xyz):
 
 
 def near_refusal(zone, xyz) -> bool:
-    return any(z == zone and ((x - xyz.x) ** 2 + (y - xyz.y) ** 2) ** 0.5 < REFUSED_NEAR
-               for z, x, y in _refusal_spots())
+    """Two or more refusals near here (one undone jump in a busy hub is not a pattern: a
+    single snap-back in The Commons made every trip there walk, straight back through the
+    Nightside portal, 2026-11-26 09:10Z)."""
+    near = [1 for z, x, y in _refusal_spots()
+            if z == zone and ((x - xyz.x) ** 2 + (y - xyz.y) ** 2) ** 0.5 < REFUSED_NEAR]
+    return len(near) >= REFUSALS_BEFORE_WALKING
 
 
 def trail(kind, **data):
@@ -1034,7 +1079,6 @@ _walking = {"on": False}
 async def _walk_instead(self, xyz):
     """Travel mode "walk" (travel.py): walk there along the zone's paths. True when nothing
     is left for a teleport to do (he arrived, or a duel, a loading screen or a door took over)."""
-    import travel
     if travel.mode() != "walk" or walk_last_stretch or _walking["on"]:
         return False
     try:

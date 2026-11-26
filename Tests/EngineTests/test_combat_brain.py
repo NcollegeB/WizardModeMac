@@ -1,6 +1,6 @@
 """Offline tests for Engine/combat_brain.py (the round planner).
 
-Card numbers are Wizard's real spells, read from the installed game's spell files.
+Card numbers are a Death wizard's real spells, read from the installed game's spell files.
 Run: python3 -m unittest discover -s Tests/EngineTests
 """
 import os
@@ -71,10 +71,11 @@ class NoWastedBuffs(unittest.TestCase):
         hand = [trap(), trap(), trap(), sprite(), sprite(), ghoul()]
         p = plan(me(0), [foe("Minion", 135), foe("Other", 300)], hand)
         self.assertEqual(p.action, "trap")
-        # with a pip, two Dark Sprites kill the minion in two rounds, so hit now
-        # (live feedback 2026-11-25: waiting cost a round and health)
+        # with a pip, Ghoul one-shots the minion next round, as soon as two Sprites would: the
+        # one-shot wins the tie (user, 2026-11-26: "I would rather it goes for one shots"),
+        # and the free trap goes on the other enemy meanwhile
         p = plan(me(1), [foe("Minion", 135), foe("Other", 300)], hand)
-        self.assertEqual(said(p), ("attack", "Dark Sprite", "Minion"))
+        self.assertEqual(said(p), ("trap", "Death Trap", "Other"))
         p = plan(me(0), [foe("Minion", 135, mods=[DEATH_TRAP]), foe("Other", 300)], hand)
         self.assertEqual(said(p), ("trap", "Death Trap", "Other"))
 
@@ -92,21 +93,9 @@ class NoWastedBuffs(unittest.TestCase):
         self.assertNotEqual(p.action, "blade")
 
 
-class DeadCards(unittest.TestCase):
-    """Live fight vs Foulgaze: seven traps and blades already in play, so it passed for six rounds."""
-
-    def test_traps_on_every_enemy_and_blades_already_up_are_discarded(self):
-        boss = foe("Foulgaze", 507, 550, boss=True, mods=[DEATH_TRAP])
-        h = me(5, mods=[DEATHBLADE])
-        hand = [trap(), trap(), trap(), blade(), blade(), feint(), trap()]
-        dead = b.dead_cards(h, [boss], hand)
-        self.assertEqual(sorted(c.name for c in dead), ["Death Trap"] * 4 + ["Deathblade"] * 2)
-        self.assertNotIn("Feint", [c.name for c in dead])
-
-    def test_extra_copies_go_only_when_no_attack_in_hand(self):
-        hand = [trap(), trap(), feint(), feint()]
-        self.assertEqual(sorted(c.name for c in b.dead_cards(me(), [foe("A", 400)], hand)), ["Death Trap", "Feint"])
-        self.assertEqual(b.dead_cards(me(), [foe("A", 400)], hand + [sprite()]), [])
+class OutOfAttacks(unittest.TestCase):
+    """Live fight, 2026-11-24: the deck at 0 of 15 with only traps and blades in hand. Cards are
+    never discarded (the user's rule); with no attack left to draw the wizard leaves the duel."""
 
     def test_flee_only_with_no_attack_and_an_empty_deck(self):
         self.assertTrue(b.out_of_attacks([trap(), blade()], 0))
@@ -114,10 +103,6 @@ class DeadCards(unittest.TestCase):
         self.assertFalse(b.out_of_attacks([trap(), blade()], 3))
         self.assertFalse(b.out_of_attacks([trap(), blade()], None))   # unreadable: don't flee
         self.assertFalse(b.out_of_attacks([], 0))                     # empty read: don't flee
-
-    def test_attacks_and_heals_are_never_discarded(self):
-        hand = [sprite(), sprite(), pixie(), pixie(), ghoul()]
-        self.assertEqual(b.dead_cards(me(), [foe("A", 400)], hand), [])
 
 
 class PipsAndSetUp(unittest.TestCase):
@@ -212,7 +197,7 @@ class HealingAndModes(unittest.TestCase):
         self.assertEqual(plan(me(2, hp=190), [foe("A", 500)], hand, "fast").action, "attack")  # fast waits to 30%
 
     def test_heal_early_when_hits_are_big(self):
-        """Live fight: Bastilla hit for about 190 a round; waiting for 40% left Wizard dead."""
+        """Live fight: Bastilla hit for about 190 a round; waiting for 40% left the wizard dead."""
         hand = [pixie(), sprite()]
         hurt = me(2, hp=318, max_hp=621)
         hurt.incoming = 190                    # 51% health, but two such hits would kill
@@ -221,7 +206,7 @@ class HealingAndModes(unittest.TestCase):
         self.assertEqual(plan(hurt, [foe("Bastilla", 327, 440, boss=True)], hand).action, "attack")
 
     def test_potion_only_when_the_next_round_could_kill(self):
-        """The user's rule: drink only if Wizard would be one-shot."""
+        """The user's rule: drink only if the wizard would be one-shot."""
         boss = [foe("Bastilla", 400, 440, boss=True)]
         h = me(1, hp=180, max_hp=621)
         h.potions, h.incoming = 2, 190
@@ -270,7 +255,6 @@ class SavesForAOneShot(unittest.TestCase):
         m.incoming = 120
         p = plan(m, [foe("Buried Fear", 200, 300)], [trap(), grey, trap(), grey, trap(), sprite()])
         self.assertEqual(said(p), ("trap", "Death Trap", "Buried Fear"), p.options)
-        self.assertIn("3 rounds", p.reason)
 
     def test_any_school_and_cost(self):
         """Generic: a 4-pip spell two pips away is reached too."""
@@ -290,14 +274,26 @@ class SavesForAOneShot(unittest.TestCase):
         m.incoming = 80
         grey = lambda c: __import__("dataclasses").replace(c, ready=False)
         p = plan(m, [foe("Skeleton", 150, 300)], [trap(), grey(ghoul()), grey(banshee()), trap()])
-        self.assertIn("3 rounds", p.reason)   # Ghoul castable in round 3; Banshee would need 4
+        self.assertNotEqual(p.card.name if p.card else None, "Dark Sprite", p.options)
         p = plan(me(2, hp=600, max_hp=800), [foe("Skeleton", 150, 300)], [trap(), ghoul(), grey(banshee())])
         self.assertEqual(said(p), ("attack", "Ghoul", "Skeleton"))
 
-    def test_no_one_shot_keeps_the_usual_look_ahead(self):
+    def test_looks_five_rounds_ahead(self):
+        """User, 2026-11-26: "expand the thinking to like 5 rounds"."""
         m = me(1, hp=600, max_hp=800)
         p = plan(m, [foe("Golem", 2000, 2000)], [trap(), sprite(), __import__("dataclasses").replace(banshee(), ready=False)])
-        self.assertIn("2 rounds", p.reason)
+        self.assertIn("5 rounds", p.reason)
+
+
+class OneShots(unittest.TestCase):
+    def test_trap_then_ghoul_over_two_sprites(self):
+        """Live, 2026-11-26: 1 pip vs a Lumbering Troll; two Dark Sprites killed it in two rounds,
+        but a Death Trap then Ghoul one-shots it in the same two. The user wants the one-shot."""
+        from dataclasses import replace
+        m = me(1, hp=700, max_hp=800)
+        m.incoming = 80
+        p = plan(m, [foe("Lumbering Troll", 200, 200)], [trap(), replace(ghoul(), ready=False), sprite(), sprite()])
+        self.assertEqual(said(p), ("trap", "Death Trap", "Lumbering Troll"), p.options)
 
 
 class Limits(unittest.TestCase):

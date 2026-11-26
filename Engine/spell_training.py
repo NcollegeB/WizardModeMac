@@ -30,7 +30,7 @@ would buy, and closes the window without pressing Train.
 
 The window, its rows and its buttons are named as in the game's own GUI/NPCTraining.gui and
 MessageBoxWindow.gui. `Game` is the only part that touches the client; the rest runs against
-a stand-in in Tests/Engine.
+a stand-in in Tests/EngineTests/test_spell_training.py.
 """
 import asyncio
 import contextlib
@@ -147,13 +147,21 @@ def _tell_deck(reason):
 # --- the step the questing loop calls -------------------------------------------------------
 
 async def step(client) -> bool:
-    """True when this turn went to the trainer (questing skips its own turn)."""
+    """True when this turn went to the trainer (questing skips its own turn). Never raises: it
+    runs inside the questing loop, and an error repeating every CHECK_EVERY seconds (a read
+    that a new client build broke) would end that loop until the engine gave up and stopped."""
     if not _engine["flags"].get("spellTraining"):
         return False
     if _now() - _run["checked"] < CHECK_EVERY:
         return False
     _run["checked"] = _now()
-    return await _step(Game(client))
+    try:
+        return await _step(Game(client))
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        _say_once(("error", repr(exc)[:80]), "spell_training_error", error=repr(exc)[:300])
+        return False
 
 
 # --- what the game's files say, read once per run ----------------------------------------------

@@ -8,7 +8,7 @@ takes `--no-smart-combat` and `--combat-mode`. A mode change applies from the
 next fight.
 
 The reasoning, with the spell numbers read from the installed game, is in the
-"Solo combat strategy for Wizard" doc linked from PR #4.
+solo combat strategy doc linked from PR #4.
 
 ## What stock Deimos v3.14.1 does with the default config
 
@@ -81,10 +81,10 @@ failed to load and stock combat ran.
   runs stand-in duels through the real pinned `SprintyCombat` and config parser
   (Windows-only modules stubbed), comparing stock and smart choices.
 
-## Live check, 2026-11-23 (Firecat Alley, Wizard level 7, Balanced mode)
+## Live check, 2026-11-23 (Firecat Alley, a level 7 Death wizard, Balanced mode)
 
 Three fights ran from this branch with no errors, and the engine detached cleanly afterwards.
-Confirmed reading correctly: enemy health, Wizard's pips, traps hanging on enemies
+Confirmed reading correctly: enemy health, the wizard's pips, traps hanging on enemies
 (the count went from 0 to 1 after Death Trap), and card damage through the ranged
 wrapper (one Dark Sprite took a Fodder from 150 to 43).
 
@@ -99,7 +99,7 @@ The loss showed two gaps:
 - A trapped Ghoul did only 113 to Bastilla (about 224 expected), so she likely resists Death. Enemy resistances are not read yet.
 - She hit for about 190 a round while the threat guess was 40. Fixed after the test: the planner now
   records the biggest health drop between rounds in the fight, uses it as the threat when that is worse
-  than the mode's guess, and heals as soon as health is under two such hits. Wizard also had no heal
+  than the mode's guess, and heals as soon as health is under two such hits. The wizard also had no heal
   in hand at 20%; the deck needs heals (see the deck update work).
 
 ## Learning what enemies really take
@@ -109,13 +109,13 @@ order and their offsets for monsters are unverified). Instead the planner learns
 them: after each planned hit it compares the health the enemy actually lost with
 the estimate (blades and traps included), and keeps a per-enemy-name, per-school
 factor, blended 50/50 with what was known and clamped to 0.2 to 2.5. Misses and
-kills teach nothing. The factor also absorbs Wizard's own gear boost. It lasts
+kills teach nothing. The factor also absorbs the wizard's own gear boost. It lasts
 for the life of the engine, so the second fight against the same kind of enemy
 starts informed. Each update is logged as `combat_learned`.
 
 ## Potions in a duel (last resort)
 
-The user's rule: drink only if Wizard would otherwise be one-shot. The planner
+The user's rule: drink only if the wizard would otherwise be one-shot. The planner
 chooses "potion" when health is at or under the worst round of damage seen so far
 in this fight, no heal card can be cast, the flask holds at least one full potion,
 and the fight can't be won right now by killing the last enemy. The adapter clicks

@@ -28,7 +28,8 @@ BLADE_EFFECTS = {"modify_outgoing_damage", "modify_outgoing_damage_flat"}
 # A kill only counts when the lowest roll clears the enemy's health by this factor.
 # Enemy resistance, gear damage and criticals are not read, so leave a little room.
 KILL_MARGIN = 1.05
-MAX_LOOKAHEAD = 4   # rounds; enough to save from 0 pips for a 3-pip spell, or 1 pip for a 4-pip one
+ONE_SHOT_BONUS = 60.0   # extra worth of killing an enemy in one hit from full health
+MAX_LOOKAHEAD = 5   # rounds (user, 2026-11-26: "expand the thinking to like 5 rounds"); enough to save from 0 pips for a 4-pip spell
 
 
 @dataclass(frozen=True)
@@ -51,8 +52,8 @@ MODES: Dict[str, Mode] = {
     # Hit hard and early; short fights for farming and quest mobs.
     "fast": Mode("fast", depth=2, boss_depth=2, gamma=0.75, kill_bonus=80, act_margin=1.15,
                  heal_below=0.30, heal_critical=0.20, shield_below=0.0, drain_value=0.3, self_harm=0.0, threat=30),
-    # The default: two rounds ahead, three when a boss is present.
-    "auto": Mode("auto", depth=2, boss_depth=3, gamma=0.85, kill_bonus=80, act_margin=1.0,
+    # The default: five rounds ahead (user, 2026-11-26: "expand the thinking to like 5 rounds").
+    "auto": Mode("auto", depth=5, boss_depth=5, gamma=0.85, kill_bonus=80, act_margin=1.0,
                  heal_below=0.40, heal_critical=0.25, shield_below=0.0, drain_value=0.6, self_harm=0.0, threat=40),
     # Survive first: kill attackers quickly, heal and shield early, no self-harming traps.
     "safe": Mode("safe", depth=2, boss_depth=3, gamma=0.85, kill_bonus=150, act_margin=1.0,
@@ -163,7 +164,7 @@ def heal_gain(card: Card, me: "Member") -> Optional[float]:
 
 @dataclass
 class Plan:
-    action: str                     # attack, aoe, trap, blade, ward, heal, pass, defer
+    action: str                     # attack, aoe, trap, blade, ward, heal, potion, pass, defer
     card: Optional[Card] = None
     target: Optional[Member] = None
     reason: str = ""
@@ -263,6 +264,7 @@ class _Foe:
     mods: Tuple[Modifier, ...]
     boss: bool = False
     taken: Tuple[Tuple[str, float], ...] = ()
+    full: float = 0.0              # its health when the plan starts: a kill from there is a one-shot
 
 
 @dataclass(frozen=True)
@@ -326,6 +328,11 @@ def _apply(state: _State, action, cards: Sequence[Card], mode: Mode):
             if low >= f.hp * KILL_MARGIN:
                 gain = f.hp * card.accuracy
                 value += gain + mode.kill_bonus * card.accuracy
+                if f.full > 0 and f.hp >= f.full - 0.5:
+                    # A one-shot: the enemy goes down in one hit from its full health. Preferred
+                    # over chipping it down in the same number of rounds (user, 2026-11-26: "I
+                    # would rather it goes for one shots"; a trap then Ghoul over two Sprites).
+                    value += ONE_SHOT_BONUS * card.accuracy
                 new_hp = 0.0 if card.accuracy >= 0.5 else f.hp * (1 - card.accuracy)
             else:
                 gain = min(f.hp, card.accuracy * avg)
@@ -333,7 +340,7 @@ def _apply(state: _State, action, cards: Sequence[Card], mode: Mode):
                 value += gain
             healed += gain * card.drain
             used_mine.extend(um)
-            foes[i] = _Foe(f.idx, new_hp, tuple(m for m in f.mods if m not in ut), f.boss, f.taken)
+            foes[i] = _Foe(f.idx, new_hp, tuple(m for m in f.mods if m not in ut), f.boss, f.taken, f.full)
         mine = tuple(m for m in mine if m not in used_mine)
         value += healed * mode.drain_value * (1 - state.my_share)
         # health an attack costs him counts against it the way health it drains counts for it
@@ -341,7 +348,7 @@ def _apply(state: _State, action, cards: Sequence[Card], mode: Mode):
     elif kind == "trap":
         for i, f in enumerate(foes):
             if f.idx == target:
-                foes[i] = _Foe(f.idx, f.hp, f.mods + (card.places,), f.boss, f.taken)
+                foes[i] = _Foe(f.idx, f.hp, f.mods + (card.places,), f.boss, f.taken, f.full)
         if card.self_mod is not None:
             mine = mine + (card.self_mod,)
             if card.self_mod.effect in TRAP_EFFECTS and card.self_mod.param > 0:
@@ -376,31 +383,6 @@ def _best(state: _State, cards, mode: Mode, allowed, depth: int, memo) -> float:
 ALL_ACTIONS = frozenset({"attack", "aoe", "trap", "blade", "heal", "ward"})
 
 
-def dead_cards(me: Member, foes: Sequence[Member], cards: Sequence[Card]) -> List[Card]:
-    """Cards to throw away now so better ones can be drawn (discarding is free).
-
-    Live fight, 2026-11-24: a hand of seven traps and blades already in play left
-    Wizard passing round after round, and a full hand draws nothing new. Dead now:
-    a trap every standing enemy already has, a blade or shield already on Wizard.
-    With no attack in hand at all, extra copies of any set-up card go too (one of
-    each is kept). Attacks and heals are never discarded."""
-    alive = living(foes)
-    out, kept = [], set()
-    no_attack = not any(c.kind == "damage" for c in cards)
-    for c in cards:
-        if c.kind in ("damage", "heal", "enchant", "other"):
-            continue
-        if c.kind == "trap" and c.places is not None and alive and all(has_same(f.modifiers, c.places) for f in alive):
-            out.append(c)
-        elif c.kind in ("blade", "ward") and c.places is not None and has_same(me.modifiers, c.places):
-            out.append(c)
-        elif no_attack and (c.name, c.enchanted) in kept:
-            out.append(c)
-        else:
-            kept.add((c.name, c.enchanted))
-    return out
-
-
 def out_of_attacks(cards: Sequence[Card], deck_left: Optional[int]) -> bool:
     """No attack in hand and none left to draw: the fight can't be won, so leave it.
     Live fight, 2026-11-24: the deck was at 0 of 15 with only traps and blades in hand."""
@@ -432,7 +414,7 @@ def _hold_traps_for(action, cards: Sequence[Card], me: Member, foes: Sequence[Me
     hand kills it through those same traps (or gains more from them than the cheap hit is
     worth), hold the traps for the bigger one, for any
     school and any pip cost (a 6-pip spell too). How long it may wait is set by how long
-    Wizard can last: the rounds until the bigger spell is affordable (a pip a round) must
+    the wizard can last: the rounds until the bigger spell is affordable (a pip a round) must
     be fewer than the rounds of incoming damage his health can take, and at most
     MAX_ROUNDS_TO_SAVE. Returns (bigger card, target) when the planned hit should wait."""
     kind, pos, tgt = action
@@ -556,7 +538,7 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
                                                  f"(health {me.health}, its own damage {best.self_damage:.0f}, "
                                                  f"worst hit {me.incoming:.0f})")
     # A potion is the last resort (the user's rule): only when the worst round so far would
-    # kill Wizard outright, no heal card can be cast, and the fight can't simply be won now.
+    # kill the wizard outright, no heal card can be cast, and the fight can't simply be won now.
     one_shot = me.incoming > 0 and me.health <= me.incoming
     if one_shot and me.potions >= 1 and not (heals and "heal" in allowed):
         last_one_dies = len(alive) == 1 and can_kill_now(cards, me, alive, pips)
@@ -577,7 +559,7 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
         return Plan("defer", reason="nothing to plan with")
     state = _State(
         foes=tuple(_Foe(i, float(f.health) if f.alive else 0.0, tuple(f.modifiers), f.is_boss,
-                   tuple(sorted(f.taken.items()))) for i, f in enumerate(foes)),
+                   tuple(sorted(f.taken.items())), float(f.health) if f.alive else 0.0) for i, f in enumerate(foes)),
         mine=tuple(me.modifiers), hand=tuple(range(len(plannable))), pips=pips, my_share=share,
         # each enemy's hit back: the mode's guess, or what this fight has shown if that is worse
         threat=max(mode.threat, me.incoming / max(1, len(alive))))
@@ -637,8 +619,9 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
         if drains:
             best_total, best = drains[0]
             kind, pos, tgt = best
-    if kind not in ("attack", "aoe", "heal"):
-        # Waiting is only worth it when it kills sooner. If a hit cast now and the same hit
+    if kind == "pass":
+        # Waiting is only worth it when it kills sooner. (A trap or blade that sets up a
+        # one-shot is not waiting: the look-ahead already weighed it.) If a hit cast now and the same hit
         # next round kill the target anyway, hit now: the wait costs a round of damage taken
         # (live, 2026-11-25: Rotting Fodder 150 took three rounds after a pass where two
         # Dark Sprites win in two).
@@ -665,7 +648,7 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
     if kind == "pass" and not any(c.kind == "damage" for c in plannable):
         # Passing keeps a clogged hand clogged: no card leaves it, so none is drawn. Live
         # fight vs Lord Nightshade, 2026-11-24: a hand of Death Traps already in play passed
-        # ten rounds while three Banshees sat in the deck, and Wizard lost. A free (0-pip)
+        # ten rounds while three Banshees sat in the deck, and the wizard lost. A free (0-pip)
         # trap or blade cast again does no harm, keeps every pip, and makes room for a draw.
         cycle = _free_cycle(plannable, foes, alive)
         if cycle is not None:
@@ -674,7 +657,7 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
                         score=round(best_total, 1), options=[(label(a), round(t, 1)) for t, a in scored[:5]])
     card = plannable[pos] if pos is not None else None
     target = foes[tgt] if tgt is not None else (me if kind == "blade" else None)
-    reason = f"most expected damage over {depth} rounds"
+    reason = f"best plan, looking {depth} rounds ahead"
     if kind == "attack" and card is not None and kills(card, me, target):
         reason = "finishes this enemy"
     return Plan(kind, card, target, reason=reason, score=round(best_total, 1),

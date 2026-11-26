@@ -112,9 +112,34 @@ final class EngineSession: ObservableObject {
         message = status?.battle == true ? "Finishing the current duel, then detaching…" : "Detaching from the game…"
     }
 
+    /// Every new macOS crash report of this app, Wine or the game goes into run/incidents.jsonl
+    /// with what crashed and where (user, 2026-11-26: "whenever you see the quit unexpectedly
+    /// thing can you log it and find out why"). The app's own crash is found on its next launch.
+    private var lastCrashScan = Date.distantPast
+    private static let crashScanKey = "lastCrashScan"
+
+    private func scanCrashReports() {
+        guard let engine, Date().timeIntervalSince(lastCrashScan) >= 15 else { return }
+        lastCrashScan = Date()
+        let since = (UserDefaults.standard.object(forKey: Self.crashScanKey) as? Date) ?? Date().addingTimeInterval(-3600)
+        let reports = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Logs/DiagnosticReports")
+        var newest = since
+        for url in IncidentLog.newCrashReports(in: reports, since: since) {
+            let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
+            newest = max(newest, date)
+            guard let text = try? String(contentsOf: url, encoding: .utf8), var incident = IncidentLog.crash(fromReport: text) else { continue }
+            incident.details["report"] = url.lastPathComponent
+            IncidentLog.record(incident, runDirectory: engine.runDirectory)
+            Self.notify("Logged: \(incident.summary.prefix(120))")
+        }
+        UserDefaults.standard.set(newest, forKey: Self.crashScanKey)
+    }
+
     func poll() async {
         while !Task.isCancelled {
             refresh()
+            scanCrashReports()
             if let at = restartAt, Date() >= at {
                 restartAt = nil
                 if !running { start() }
@@ -229,6 +254,9 @@ final class EngineSession: ObservableObject {
             running = false; stopping = false; missingSince = nil
             message = latest?.stopReason.map { "Stopped: \($0)" } ?? "Stopped"
             let said = latest?.stopReason.map { "The engine stopped: \($0)" } ?? "The engine stopped unexpectedly."
+            if !asked && latest?.stopReason == nil {
+                IncidentLog.record(IncidentLog.engineStop(status: latest, runDirectory: engine.runDirectory), runDirectory: engine.runDirectory)
+            }
             if !asked, restarts.shouldRestart(reason: latest?.stopReason, enabled: flags.restartFrozenGame && autoLogin) {
                 // Nothing drives the wizard while the engine is stopped, so it is started again.
                 restartAt = Date().addingTimeInterval(EngineRestartPolicy.delay)
@@ -342,6 +370,11 @@ struct EnginePanel: View {
                                         systemImage: "person.3.fill", school: .balance)
                         }
                         .help("Off by default. After a lost duel, the next sigil on that quest is entered through Team Up. If no team forms in 5 minutes, he goes in alone.")
+                        Toggle(isOn: $session.flags.teamUpAlways) {
+                            OptionLabel(title: "Always use Team Up first", detail: "Every boss or dungeon that offers it, no loss needed",
+                                        systemImage: "person.3.sequence.fill", school: .balance)
+                        }
+                        .help("On by default. Tries Team Up once at every boss fight or dungeon entrance where the game shows the Team Up button, without waiting to lose first. If no team forms in 5 minutes, he goes in alone.")
                     }
                     Card(title: "Spell training", systemImage: nil) {
                         Toggle(isOn: $session.flags.spellTraining) {

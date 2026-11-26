@@ -2,7 +2,7 @@
 
 Pure functions over what trainer_data.py reads from the game's own files (every placed trainer,
 the spells each teaches, the level and the requirement tree of each). Nothing here is a list
-of spells or trainers, and nothing here touches the game, so `Tests/Engine` runs it anywhere.
+of spells or trainers, and nothing here touches the game, so `Tests/EngineTests` runs it anywhere.
 
 A wizard only ever learns spells of his own school here: a trainer's entry counts when the
 spell's own school, from its template, is the wizard's. The game's tutorial says those are

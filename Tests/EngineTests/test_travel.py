@@ -146,6 +146,12 @@ class Walking(unittest.IsolatedAsyncioTestCase):
         finally:
             travel.current["mode"] = travel.DEFAULT
 
+    async def test_a_door_on_the_way_stops_the_walk(self):
+        wizard = Wizard(P(0, 0))
+        self.graph(wizard.zone, line_graph())
+        self.assertEqual(await travel.walk(wizard, P(4000, 0), doors=[(2250, 0, 260)]), "door in the way")
+        self.assertLess(wizard.at.x, 2250 - 260)
+
     async def test_no_graph(self):
         wizard = Wizard(P(0, 0))
         self.graph(wizard.zone, travel.Graph([], []))
