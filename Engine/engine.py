@@ -2820,6 +2820,9 @@ async def _switch_after_stall(client, objective):
     try:
         await asyncio.sleep(3)   # the loops restart first
         emit("side_quest_given_up", objective=(objective or "")[:100], stalls=stuck["count"])
+        target = arrowless_target(objective or "")
+        if target:   # if the Quest Finder sent him here, it is a dead end too
+            _save_json(FINDER_DEAD_ENDS, sorted(set(finder_dead_ends() + [target])))
         if await _side_quest_instead(client, after_wall=True):
             stuck.update(count=0, failed=False, loop_count=0)
     finally:
@@ -3252,7 +3255,7 @@ FINDER_DEAD_ENDS = os.path.join(os.path.dirname(args.stop), "finder-dead-ends.js
 
 def finder_dead_ends() -> list:
     """Who a "Talk To" step named but showed no talk prompt next to (2026-11-26: the Quest
-    Finder sent Harvey to Abner K. Doodle in The Commons, who has nothing to say to him)."""
+    Finder sent the wizard to Abner K. Doodle in The Commons, who had nothing to say)."""
     return _load_json(FINDER_DEAD_ENDS, [])
 
 
@@ -3377,20 +3380,33 @@ async def hunt_side_quests(client) -> bool:
 
 async def run_side_quest_hunt(client):
     """Questing waits while the hunt runs; it resumes on a new quest, or stops when no NPC
-    of the world's free zones has one left at this level."""
+    of the world's free zones has one left at this level.
+
+    Questing comes back on whatever ends the hunt, except a hunt that finished and found
+    nothing: a hunt that failed, was cancelled or lost its client used to leave questing off
+    for good (the audit, 2026-11-26), and the wizard stood still."""
     flags["questing"] = client.questing_status = False
-    found = False
+    finished, found = False, False
     try:
         found = await hunt_side_quests(client)
+        finished = True
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:  # noqa: BLE001
         emit("hunt_failed", error=type(exc).__name__)
     finally:
         state["hunt_task"] = None
-    if found or await client.in_battle():
-        flags["questing"] = client.questing_status = True
-        return
-    notify("No quests are left in this world's free areas at this level. Questing stopped.")
-    request_stop("no quests left in this world at this level")
+        if not finished or found:
+            flags["questing"] = True
+            with contextlib.suppress(Exception):
+                client.questing_status = True
+    if finished and not found:
+        with contextlib.suppress(Exception):
+            if await client.in_battle():
+                flags["questing"] = client.questing_status = True
+                return
+        notify("No quests are left in this world's free areas at this level. Questing stopped.")
+        request_stop("no quests left in this world at this level")
 
 
 async def refuse_other_world(*_args, **_kwargs):
