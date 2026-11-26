@@ -13,6 +13,8 @@ final class EngineSession: ObservableObject {
     /// The user's own switches, kept apart from the engine's (SwitchMemory). Saved, and used by Start.
     private var switches: SwitchMemory
     @Published private(set) var status: EngineStatus?
+    /// How the engine is doing beyond its phase: starting, running, busy, stopping (EngineLiveness).
+    @Published private(set) var liveState: EngineLiveness.State = .idle
     @Published private(set) var running = false { didSet { if oldValue, !running { showUserSwitches() } } }
     @Published private(set) var message = ""
     @Published var autoLogin: Bool { didSet { UserDefaults.standard.set(autoLogin, forKey: Self.autoLoginKey) } }
@@ -45,11 +47,10 @@ final class EngineSession: ObservableObject {
     private static let autoLoginKey = "autoLogin"
     private let engine: DeimosEngine?
     private var stopping = false
-    /// When the engine was first seen not running. The status file is rewritten every couple
-    /// of seconds, and a read can land on the moment it is being replaced (under Wine the
-    /// replace is not atomic), so one miss is not a stop (user, 2026-11-26: "The engine stopped
-    /// unexpectedly" every 5 seconds while it ran fine).
-    private var missingSince: Date?
+    /// Follows the engine by its run id, heartbeat, event-loop lag and Mac process, so a busy
+    /// engine is not taken for a stopped one (user, 2026-11-26: "The engine stopped unexpectedly"
+    /// every 5 seconds while it ran fine; stability plan, cause C).
+    private var liveness = EngineLiveness()
     private var adopting = false
     private var lastLocalEdit = Date.distantPast
     private var lastNoticeID = 0.0
@@ -92,7 +93,9 @@ final class EngineSession: ObservableObject {
         // The user's own switches, not ones an earlier engine had switched off by itself.
         showUserSwitches()
         do {
-            try engine.start(flags: switches.saved, login: login)
+            let runId = try engine.start(flags: switches.saved, login: login)
+            liveness.started(runId: runId)
+            liveState = liveness.state
             stopping = false; running = true; message = "Starting the engine…"
         } catch { message = error.localizedDescription }
     }
@@ -119,6 +122,9 @@ final class EngineSession: ObservableObject {
         guard let engine, running else { return }
         engine.requestStop()
         stopping = true
+        // The deadline after which the window says what is still running. A duel is played out first.
+        liveness.stopRequested(inDuel: status?.battle == true)
+        liveState = liveness.state
         message = status?.battle == true ? "Finishing the current duel, then detaching…" : "Detaching from the game…"
     }
 
@@ -237,9 +243,6 @@ final class EngineSession: ObservableObject {
                            : "Wizard101 has died but left a window this app could not close. Force Quit it.")
     }
 
-    /// How long the engine must look gone before it counts as stopped (unless it said so).
-    static let stopGrace: TimeInterval = 10
-
     private func refresh() {
         guard let engine else { return }
         if Date().timeIntervalSince(worldListRead) > 10 {
@@ -248,57 +251,112 @@ final class EngineSession: ObservableObject {
             if found != worldChoices { worldChoices = found }
         }
         let latest = engine.status()
-        let alive = engine.isRunning
-        if alive { status = latest; missingSince = nil }
-        if !alive, running, latest?.phase != "stopped", !stopping {
-            let since = missingSince ?? Date()
-            missingSince = since
-            if Date().timeIntervalSince(since) < Self.stopGrace { return }
+        let wasActive = liveness.state.isActive
+        let state = liveness.observe(status: latest, ownProcess: engine.ownRun, processExists: DeimosEngine.processExists)
+        if state != liveState { liveState = state }
+        guard state.isActive else {
+            if wasActive || running { engineEnded(state, latest: latest) }
+            return
         }
-        if alive, !running {
+        // Only the followed run's status: while a new engine waits for an old one, the file is the old one's.
+        let current = latest.flatMap { $0.runId == nil || $0.runId == liveness.runId ? $0 : nil }
+        if let current { status = current }
+        if !running {
             // An engine started earlier (or from a terminal) is still attached: show its toggles, not ours.
             running = true
-            if let latest, latest.phase == "running" { showEngineSwitches(latest.flags(over: flags)) }
+            if let current, current.phase == "running" { showEngineSwitches(current.flags(over: flags)) }
         }
-        if !alive, running {
-            let asked = stopping || latest?.stopReason == "stop file"
-            running = false; stopping = false; missingSince = nil
-            message = latest?.stopReason.map { "Stopped: \($0)" } ?? "Stopped"
-            let said = latest?.stopReason.map { "The engine stopped: \($0)" } ?? "The engine stopped unexpectedly."
-            if !asked && latest?.stopReason == nil {
-                IncidentLog.record(IncidentLog.engineStop(status: latest, runDirectory: engine.runDirectory), runDirectory: engine.runDirectory)
-            }
-            if !asked, restarts.shouldRestart(reason: latest?.stopReason, enabled: flags.restartFrozenGame && autoLogin) {
-                // Nothing drives the wizard while the engine is stopped, so it is started again.
-                restartAt = Date().addingTimeInterval(EngineRestartPolicy.delay)
-                message += ". Starting it again in a minute."
-                Self.notify(said + ". Starting it again in a minute.")
-            } else if !asked { Self.notify(said) }
-            if latest?.stopReason?.contains("closed") == true { ghostWatchUntil = Date().addingTimeInterval(180) }
-        }
-        if alive, let notice = latest?.notice, notice.id != lastNoticeID {
+        if let notice = current?.notice, notice.id != lastNoticeID {
             // A notice from before this window opened is old news.
             if Date().timeIntervalSince1970 - notice.id < 60 { Self.notify(notice.text) }
             lastNoticeID = notice.id
         }
-        if alive, let latest, latest.phase == "running", Date().timeIntervalSince(lastLocalEdit) > 2 {
+        if let current, current.phase == "running", Date().timeIntervalSince(lastLocalEdit) > 2 {
             // Toggles changed somewhere else (a terminal, another window): show what the engine has.
-            showEngineSwitches(latest.flags(over: flags))
+            showEngineSwitches(current.flags(over: flags))
         }
-        guard alive, !stopping, let latest else { return }
-        switch latest.phase {
-        case "waiting for the game": message = "Waiting for Wizard101. Open the game and enter the world."
-        case "starting the game and logging in": message = "Starting Wizard101 and logging in…"
-        case "attaching": message = "Attaching to the game…"
-        case "waiting for a wizard to enter the world": message = "Waiting for you to pick a wizard and enter the world."
-        case "running":
-            message = latest.stuck != nil ? latest.stuck!
-                : latest.battle == true ? "In a duel"
-                : latest.teamUp != nil ? latest.teamUp!
-                : latest.recovering == true ? "Recovering health before the next fight" : "Running in the background"
-        case "stopping": message = "Detaching from the game…"
-        default: break
+        message = Self.describe(state, status: current)
+    }
+
+    /// The status card's line for an engine that is there.
+    static func describe(_ state: EngineLiveness.State, status: EngineStatus?, now: Date = Date()) -> String {
+        switch state {
+        case .starting:
+            return "Starting the engine…"
+        case .busy(let seconds):
+            if let status, now.timeIntervalSince1970 - status.updated < EngineLiveness.heartbeatTolerance {
+                return "Busy with a long step (\(seconds) s behind)"
+            }
+            return "Not reporting for \(seconds) s, but its process is still running"
+        case .stopping(let seconds, let overdue):
+            guard overdue else {
+                return (status?.battle == true ? "Finishing the current duel, then detaching…" : "Detaching from the game…") + " \(seconds) s"
+            }
+            // Past the deadline: say what is still there. The game itself is never ended.
+            var still = "Not stopped after \(seconds) s. "
+            if let status, now.timeIntervalSince1970 - status.updated < EngineLiveness.heartbeatTolerance {
+                still += "The engine still reports \u{201C}\(status.phase)\u{201D}"
+                if let leftovers = status.leftovers, leftovers > 0 { still += " with \(leftovers) task\(leftovers == 1 ? "" : "s") that would not stop" }
+                still += "."
+            } else if let pid = status?.hostPid {
+                still += "The engine has gone quiet, but its process (\(pid)) is still running."
+            } else {
+                still += "The engine has gone quiet but has not exited."
+            }
+            return still + " The game is left as it is. Press Stop to ask again."
+        case .running:
+            guard let status else { return "Running" }
+            switch status.phase {
+            case "waiting for the game": return "Waiting for Wizard101. Open the game and enter the world."
+            case "starting the game and logging in": return "Starting Wizard101 and logging in…"
+            case "attaching": return "Attaching to the game…"
+            case "waiting for the last engine to exit": return "Waiting for the last engine to let go of the game…"
+            case "waiting for a wizard to enter the world": return "Waiting for you to pick a wizard and enter the world."
+            case "running":
+                return status.stuck ?? (status.battle == true ? "In a duel" : nil) ?? status.pauseText ?? status.teamUp
+                    ?? (status.recovering == true ? "Recovering health before the next fight" : "Running in the background")
+            case "stopping": return "Detaching from the game…"
+            default: return status.phase.prefix(1).uppercased() + status.phase.dropFirst()
+            }
+        case .idle, .stopped, .gone, .anotherEngine:
+            return ""
         }
+    }
+
+    /// Once for every engine that ends: the window shows it, says it once, and starts it again
+    /// only for a stop a new start can fix (EngineRestartPolicy).
+    private func engineEnded(_ state: EngineLiveness.State, latest: EngineStatus?) {
+        guard let engine else { return }
+        let askedHere = stopping
+        liveness.reset()
+        liveState = .idle
+        running = false; stopping = false
+        let code: String?, reason: String?, asked: Bool
+        switch state {
+        case .stopped(let stop):
+            code = stop.code; reason = stop.reason; asked = askedHere || stop.requested
+        case .anotherEngine:
+            // This start gave way to an engine that was already attached. If that one still
+            // reports, the next look follows it; otherwise it holds the game without reporting.
+            message = "Another engine is already attached to the game, so this one gave way. If that engine reports, the window follows it; if not, wait a minute and press Start again."
+            Self.notify("Another engine is already attached to the game, so this one did not start.")
+            return
+        default:
+            code = nil; reason = nil; asked = askedHere
+        }
+        message = asked ? "Stopped" : reason.map { "Stopped: \($0)" } ?? "The engine ended without saying why"
+        let said = reason.map { "The engine stopped: \($0)" } ?? "The engine ended without saying why"
+        if !asked, reason == nil {
+            IncidentLog.record(IncidentLog.engineStop(status: latest, runDirectory: engine.runDirectory), runDirectory: engine.runDirectory)
+        }
+        if !asked, restarts.shouldRestart(code: code, reason: reason, enabled: flags.restartFrozenGame && autoLogin) {
+            // Nothing drives the wizard while the engine is stopped, so it is started again.
+            restartAt = Date().addingTimeInterval(EngineRestartPolicy.delay)
+            message += ". Starting it again in a minute."
+            Self.notify(said + ". Starting it again in a minute.")
+        } else if !asked { Self.notify(said + ".") }
+        let closed = ["game_closed", "game_closed_during_login", "closed_too_often"].contains(code ?? "") || reason?.contains("closed") == true
+        if closed { ghostWatchUntil = Date().addingTimeInterval(180) }
     }
 
     /// Posted through the system's script runner, which needs no permission prompt of its own.
@@ -523,7 +581,7 @@ struct EnginePanel: View {
                 Text("Deimos for the Mac game").font(Theme.body(11.5, .medium)).foregroundStyle(Theme.onSky.opacity(0.9)).lift()
             }
             Spacer(minLength: 4)
-            StatusPill(state: RunState(running: session.running, status: session.status))
+            StatusPill(state: RunState(running: session.running, status: session.status, liveness: session.liveState))
         }
     }
 
