@@ -7,9 +7,13 @@ import WizardModeCore
 /// Front end for the Deimos engine: live On/Off toggles, a status readout and the live activity log.
 @MainActor
 final class EngineSession: ObservableObject {
-    @Published var flags: EngineFlags { didSet { if flags != oldValue { flagsChanged() } } }
+    /// What the window shows. While an engine runs this is what it reports; only the user's own
+    /// edits are saved (`switches`).
+    @Published var flags: EngineFlags { didSet { if flags != oldValue { flagsChanged(from: oldValue) } } }
+    /// The user's own switches, kept apart from the engine's (SwitchMemory). Saved, and used by Start.
+    private var switches: SwitchMemory
     @Published private(set) var status: EngineStatus?
-    @Published private(set) var running = false
+    @Published private(set) var running = false { didSet { if oldValue, !running { showUserSwitches() } } }
     @Published private(set) var message = ""
     @Published var autoLogin: Bool { didSet { UserDefaults.standard.set(autoLogin, forKey: Self.autoLoginKey) } }
     /// The screen watchdog runs in this app while the engine runs. On unless turned off.
@@ -52,9 +56,10 @@ final class EngineSession: ObservableObject {
     private static let defaultsKey = "engineFlags"
 
     init() {
-        if let data = UserDefaults.standard.data(forKey: Self.defaultsKey),
-           let saved = try? JSONDecoder().decode(EngineFlags.self, from: data) { flags = saved }
-        else { flags = EngineFlags() }
+        let savedFlags = UserDefaults.standard.data(forKey: Self.defaultsKey)
+            .flatMap { try? JSONDecoder().decode(EngineFlags.self, from: $0) } ?? EngineFlags()
+        switches = SwitchMemory(saved: savedFlags)
+        flags = savedFlags
         autoLogin = UserDefaults.standard.bool(forKey: Self.autoLoginKey)
         screenWatch = UserDefaults.standard.object(forKey: Self.screenWatchKey) as? Bool ?? true
         let saved = LoginKeychain().savedUsername()
@@ -81,8 +86,10 @@ final class EngineSession: ObservableObject {
                 return
             }
         }
+        // The user's own switches, not ones an earlier engine had switched off by itself.
+        showUserSwitches()
         do {
-            try engine.start(flags: flags, login: login)
+            try engine.start(flags: switches.saved, login: login)
             stopping = false; running = true; message = "Starting the engine…"
         } catch { message = error.localizedDescription }
     }
@@ -243,11 +250,7 @@ final class EngineSession: ObservableObject {
         if alive, !running {
             // An engine started earlier (or from a terminal) is still attached: show its toggles, not ours.
             running = true
-            if let latest, latest.phase == "running" {
-                adopting = true
-                flags = latest.flags(over: flags)
-                adopting = false
-            }
+            if let latest, latest.phase == "running" { showEngineSwitches(latest.flags(over: flags)) }
         }
         if !alive, running {
             let asked = stopping || latest?.stopReason == "stop file"
@@ -272,8 +275,7 @@ final class EngineSession: ObservableObject {
         }
         if alive, let latest, latest.phase == "running", Date().timeIntervalSince(lastLocalEdit) > 2 {
             // Toggles changed somewhere else (a terminal, another window): show what the engine has.
-            let current = latest.flags(over: flags)
-            if current != flags { adopting = true; flags = current; adopting = false }
+            showEngineSwitches(latest.flags(over: flags))
         }
         guard alive, !stopping, let latest else { return }
         switch latest.phase {
@@ -300,11 +302,31 @@ final class EngineSession: ObservableObject {
         try? run.run()
     }
 
-    private func flagsChanged() {
-        if let data = try? JSONEncoder().encode(flags) { UserDefaults.standard.set(data, forKey: Self.defaultsKey) }
-        guard running, !adopting, let engine else { return }
+    /// Only an edit made in this window is the user's. Switches taken over from a running engine
+    /// are shown, never saved: the engine pauses questing by itself, and saving that left questing
+    /// off for the next Start (stability plan 2026-11-26, cause E).
+    private func flagsChanged(from old: EngineFlags) {
+        guard !adopting else { return }
+        if switches.userEdited(from: old, to: flags), let data = try? JSONEncoder().encode(switches.saved) {
+            UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+        }
+        guard running, let engine else { return }
         lastLocalEdit = Date()
         do { try engine.setFlags(flags) } catch { message = error.localizedDescription }
+    }
+
+    /// Shows what a running engine reports, without saving it.
+    private func showEngineSwitches(_ reported: EngineFlags) {
+        switches.engineReported(reported)
+        guard reported != flags else { return }
+        adopting = true; flags = reported; adopting = false
+    }
+
+    /// Back to the user's own switches once no engine is running.
+    private func showUserSwitches() {
+        switches.engineGone()
+        guard switches.shown != flags else { return }
+        adopting = true; flags = switches.shown; adopting = false
     }
 }
 
