@@ -372,13 +372,21 @@ public enum ActivityText {
         guard let raw else { return "?" }
         let numbers = raw.split(whereSeparator: { !"-0123456789.".contains($0) }).compactMap { Double($0) }
         guard numbers.count >= 2 else { return raw }
-        return "(" + numbers.prefix(3).map { String(Int($0.rounded())) }.joined(separator: ", ") + ")"
+        // A position read mid-load can be garbage (-1.2e38 on 2026-11-25); Int() of that traps
+        // and took the whole app down at launch while it read the action log.
+        return "(" + numbers.prefix(3).map { wholeNumber($0) ?? "?" }.joined(separator: ", ") + ")"
     }
 
     /// `8.0` → `8`, `0.1` → `0.1`.
     static func number(_ raw: String) -> String {
         guard let value = Double(raw) else { return raw }
-        return value == value.rounded() ? String(Int(value)) : String(format: "%g", value)
+        return value == value.rounded() ? (wholeNumber(value) ?? String(format: "%g", value)) : String(format: "%g", value)
+    }
+
+    /// `1391.4` → `"1391"`; nil for values no Int can hold (NaN, infinities, garbage reads).
+    static func wholeNumber(_ value: Double) -> String? {
+        guard value.isFinite, abs(value) < 1e15 else { return nil }
+        return String(Int(value.rounded()))
     }
 
     static func ratio(_ value: Int?, _ maximum: Int?) -> String {
