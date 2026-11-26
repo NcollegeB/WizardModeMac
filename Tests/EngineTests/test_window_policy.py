@@ -195,6 +195,23 @@ class Kinds(unittest.TestCase):
                          wp.BOX)
         self.assertEqual(self.kind("SomethingNew", ["Hello"], [("btnClose", "")]), wp.UNKNOWN)
 
+    def test_a_window_with_nothing_shown_is_part_of_the_screen(self):
+        # 2026-11-26: two layers the client builds itself were recorded as unknown on every run.
+        self.assertEqual(wp.classify(wp.read_tree({"name": "SomeLayer"})), wp.SCREEN)
+        self.assertEqual(wp.classify(wp.read_tree({"name": "SomeLayer", "children": [{"name": "a", "visible": False}]})),
+                         wp.SCREEN)
+        # Something to read or to press, and it is a window again.
+        self.assertEqual(wp.classify(wp.read_tree({"name": "SomeLayer", "children": [{"name": "art"}]})), wp.UNKNOWN)
+        self.assertEqual(wp.classify(wp.read_tree({"name": "SomeLayer", "text": "Hello"})), wp.UNKNOWN)
+        # A message box keeps its own rule while its inside is hidden.
+        self.assertEqual(wp.classify(wp.read_tree({"name": "MessageBoxModalWindow"})), wp.BOX)
+
+    def test_a_window_known_only_by_name_is_not_taken_for_a_layer(self):
+        # The sweep skips the screen's windows by name before reading them (window_sweep._quick_skip):
+        # a name alone says nothing about what is inside.
+        self.assertEqual(self.kind("SomethingNew"), wp.UNKNOWN)
+        self.assertFalse(wp.Window(name="SomethingNew").empty)
+
 
 class Decisions(unittest.TestCase):
     def test_a_quest_box_asking_for_crowns_is_left(self):

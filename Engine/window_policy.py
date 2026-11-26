@@ -234,6 +234,7 @@ class Window:
     buttons: tuple = ()              # ((name, label), ...)
     names: frozenset = frozenset()   # every window name inside it
     handles: tuple = field(default=(), compare=False)  # the live button windows, parallel to buttons
+    empty: bool = False              # read from its tree, and nothing visible inside it and no text
 
 
 def is_button(name) -> bool:
@@ -264,7 +265,8 @@ def read_tree(tree, key="") -> Window:
             texts.append(text)
         stack.extend(reversed(node.get("children") or []))
     return Window(name=tree.get("name") or "", key=key or tree.get("name") or "", texts=tuple(texts),
-                  buttons=tuple(buttons), names=frozenset(names), handles=tuple(handles))
+                  buttons=tuple(buttons), names=frozenset(names), handles=tuple(handles),
+                  empty=not names and not plain(tree.get("text")))
 
 
 def _wall_kind(window):
@@ -321,6 +323,14 @@ def classify(window) -> str:
         return SHOP
     if "messagebox" in name or any("messagebox" in squash(inner) for inner in window.names):
         return BOX
+    if window.empty:
+        # A top window with nothing visible inside it and nothing to read: a layer the client keeps
+        # over the world, with nothing to answer. The live check (2026-11-26) recorded two on every
+        # run, the speech balloon layer and the patcher's window. None of the game's 975 layouts
+        # (GUI/*.gui, Tools/Probes/probe_gui_layers.py) defines either: the client builds them
+        # itself, and their trees held only their names. Only a window read from its tree counts
+        # (read_tree), so one built from a name alone is never taken for a layer.
+        return SCREEN
     return UNKNOWN
 
 
