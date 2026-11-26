@@ -28,7 +28,9 @@ python3 "$HERE/build.py" "$work/Deimos.exe"
 src="$ROOT/.build/deimos-src"
 rm -rf "$src.new"
 mkdir -p "$src.new"
-git -C "$UPSTREAM" archive "$PIN" libs/wizwalker/wizwalker libs/wizsprinter/wizwalker src locale LICENSE | tar -x -C "$src.new"
+# Each licence file comes along, so the app built from these keeps every upstream notice.
+git -C "$UPSTREAM" archive "$PIN" libs/wizwalker/wizwalker libs/wizwalker/LICENSE libs/wizsprinter/wizwalker libs/wizsprinter/LICENSE \
+    src locale LICENSE | tar -x -C "$src.new"
 # Swapped in whole, so an engine started from this checkout never reads a half-written tree;
 # then the old tree is removed.
 if [ -d "$src" ]; then mv "$src" "$src.old.$$"; fi

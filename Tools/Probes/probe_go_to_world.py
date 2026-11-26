@@ -4,10 +4,11 @@ by hand on 2026-11-25 (Spiral door, Go To World). The engine itself never uses t
 From anywhere: the game's dorm button, out of the dorm into Ravenwood, on foot to Bartleby's
 door, on foot to the World Gate in the Spiral Chamber, X, then Go To World (Deimos's
 spiral_door_with_quest: the map has the quest's world picked). Prints one RESULT line.
-usage: probe_go_to_world.py
+usage: Tools/DeimosRuntime/run-engine.sh Tools/Probes/probe_go_to_world.py
 """
 import asyncio, ctypes, os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import probe_setup  # noqa  (puts Engine/ on the import path)
 import bootstrap  # noqa
 import mac_adapter
 import travel
@@ -46,7 +47,7 @@ async def main():
         print("RESULT outcome=no_client", flush=True)
         return
     c = Client(handles[0])
-    mac_adapter.set_trail_file(r"Z:\Users\me\Documents\wm-live-shots\probe-actions.log")
+    mac_adapter.set_trail_file(probe_setup.evidence_file("probe-actions.log"))
     outcome = "error"
     try:
         await c.activate_hooks(wait_for_ready=False)

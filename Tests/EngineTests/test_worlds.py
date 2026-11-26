@@ -247,7 +247,7 @@ class WallWords(unittest.TestCase):
         self.assertTrue(worlds.is_wall_text("<center><string;GUI_AccessPassZonesCenter></center>"), "a tag not filled in yet")
 
     def test_ordinary_boxes_are_not_walls(self):
-        for text in ("Wizard wants to be your friend.", "Unable to find your zone on server (connect too long?)",
+        for text in ("Someone wants to be your friend.", "Unable to find your zone on server (connect too long?)",
                      "Collect Cog in Triton Avenue (0 of 3)", "Are you sure you want to flee?",
                      "Become a member for unlimited access to all Wizard101 areas!"):
             self.assertFalse(worlds.is_wall_text(text), text)

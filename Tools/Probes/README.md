@@ -33,6 +33,7 @@ and never in a duel.
 | `probe_tp.py` | One teleport to x y z, with the position before and after. | Moves the wizard | |
 | `probe_teleports.py` | How often each teleport method loses the client. | Moves the wizard | `Tools/Evidence/teleport_trial.sh` |
 | `probe_travel.py` | Walking against hops against single jumps over the same routes. | Moves the wizard | `Tools/Evidence/travel_trial.sh` |
+| `probe_go_to_world.py` | Takes the wizard through the Spiral door to the world his quest is in (the engine never does this itself). | Moves the wizard to another world | |
 | `probe_deck.py` | Looks at the deck page; `--apply` rebuilds the deck once. | Only with `--apply` | `Docs/Deck-Update.md` |
 | `probe_gear.py` | Looks at the gear in memory and the backpack window. | Opens and closes the backpack | `Docs/Auto-Equip.md` |
 | `console.py` | Keeps the hooks on and runs snippets dropped into a folder (`Tools/DeimosRuntime/eng` sends them). | Whatever the snippet does | |
