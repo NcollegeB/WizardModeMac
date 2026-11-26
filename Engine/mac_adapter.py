@@ -363,6 +363,11 @@ FARTHEST_JUMP = 10000.0      # the server undoes jumps much longer than this
 # 3 s between hops, not 1. The 2026-11-25 trial in the Commons: hops 1 s apart lost the client
 # three times in 31 hops; hops 3 s apart, 131 hops without a loss (probe_travel.py).
 _HOP_SETTLE_SECONDS = 3.0
+# A chain of hops (a trip longer than one jump) uses hops of at most this length, in every
+# travel mode. Two ~9,900-unit hops 3 s apart lost the client twice (2026-11-26 01:30Z in
+# Triton Avenue, and 07:42:57Z leaving Firecat Alley in Teleport mode). A single jump up to
+# the mode's limit is unchanged.
+CHAIN_HOP_UNITS = 5000.0
 _nav_vertices = {}
 _direct_teleport = Client.teleport
 
@@ -513,14 +518,14 @@ async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
                 remaining = current.distance(xyz)
                 if remaining <= MAX_TELEPORT_HOP or not vertices:
                     break
-                closer = [v for v in vertices if current.distance(v) <= MAX_TELEPORT_HOP and v.distance(xyz) < remaining - 500]
+                closer = [v for v in vertices if current.distance(v) <= min(MAX_TELEPORT_HOP, CHAIN_HOP_UNITS) and v.distance(xyz) < remaining - 500]
                 if not closer:
                     break
                 hop = min(closer, key=lambda v: v.distance(xyz))
                 trail("hop", to=_short(hop), length=round(current.distance(hop)), left=round(hop.distance(xyz)))
                 await _direct_teleport(self, hop, **kwargs)
                 _settle["last"] = time.time()
-                await asyncio.sleep(_HOP_SETTLE_SECONDS)
+                await asyncio.sleep(_HOP_SETTLE_SECONDS + (1.0 if current.distance(hop) > 3000 else 0.0))
                 if await self.in_battle() or await self.is_loading() or await self.zone_name() != zone:
                     return  # a duel or a door took over; the caller looks again afterwards
                 landed = await self.body.position()
