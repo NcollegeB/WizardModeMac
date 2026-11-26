@@ -32,6 +32,11 @@ final class EngineSession: ObservableObject {
     private static let autoLoginKey = "autoLogin"
     private let engine: DeimosEngine?
     private var stopping = false
+    /// When the engine was first seen not running. The status file is rewritten every couple
+    /// of seconds, and a read can land on the moment it is being replaced (under Wine the
+    /// replace is not atomic), so one miss is not a stop (user, 2026-11-26: "The engine stopped
+    /// unexpectedly" every 5 seconds while it ran fine).
+    private var missingSince: Date?
     private var adopting = false
     private var lastLocalEdit = Date.distantPast
     private var lastNoticeID = 0.0
@@ -150,11 +155,19 @@ final class EngineSession: ObservableObject {
                            : "Wizard101 has died but left a window this app could not close. Force Quit it.")
     }
 
+    /// How long the engine must look gone before it counts as stopped (unless it said so).
+    static let stopGrace: TimeInterval = 10
+
     private func refresh() {
         guard let engine else { return }
         let latest = engine.status()
         let alive = engine.isRunning
-        if alive { status = latest }
+        if alive { status = latest; missingSince = nil }
+        if !alive, running, latest?.phase != "stopped", !stopping {
+            let since = missingSince ?? Date()
+            missingSince = since
+            if Date().timeIntervalSince(since) < Self.stopGrace { return }
+        }
         if alive, !running {
             // An engine started earlier (or from a terminal) is still attached: show its toggles, not ours.
             running = true
@@ -166,7 +179,7 @@ final class EngineSession: ObservableObject {
         }
         if !alive, running {
             let asked = stopping || latest?.stopReason == "stop file"
-            running = false; stopping = false
+            running = false; stopping = false; missingSince = nil
             message = latest?.stopReason.map { "Stopped: \($0)" } ?? "Stopped"
             let said = latest?.stopReason.map { "The engine stopped: \($0)" } ?? "The engine stopped unexpectedly."
             if !asked, restarts.shouldRestart(reason: latest?.stopReason, enabled: flags.restartFrozenGame && autoLogin) {
