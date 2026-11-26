@@ -3050,8 +3050,34 @@ def walled_quests() -> list:
     return []
 
 
+async def tracked_goal_worlds(client) -> set:
+    """The worlds of the tracked quest's open goals, from the game's own quest data (each goal
+    carries its destination zone, e.g. "Krokotopia/KT_Pyramid/KT_AltarOfKings"); empty when
+    unreadable. The quest text alone said "Altar of Kings", which no zone list spells that
+    way, so the main quest was not recognised as another world's (2026-11-26 08:23Z)."""
+    worlds_found = set()
+    with contextlib.suppress(Exception):
+        registry = await client.character_registry()
+        active = await registry.active_quest_id()
+        quests = await (await client.quest_manager()).quest_data()
+        quest = quests.get(active)
+        if quest is not None:
+            for goal in (await quest.goal_data()).values():
+                with contextlib.suppress(Exception):
+                    if await goal.goal_status():
+                        continue   # done
+                    zone = await goal.goal_destination_zone()
+                    if zone:
+                        worlds_found.add(worlds.world_of(zone))
+    return worlds_found
+
+
 async def objective_outside_world(client) -> bool:
     """True when the tracked objective names a place that is not a zone of the world he is in."""
+    here_world = worlds.world_of(await client.zone_name() or "")
+    goal_worlds = await tracked_goal_worlds(client)
+    if goal_worlds and here_world:
+        return here_world not in goal_worlds
     objective = await read_objective(client) or ""
     if " in " not in objective:
         return False
