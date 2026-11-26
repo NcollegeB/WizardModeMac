@@ -550,9 +550,17 @@ async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
         if here_now.distance(xyz) > 600 and near_refusal(zone_now, xyz):
             import travel
             trail("teleport_avoided", reason="the game refused a jump near here before", to=_short(xyz))
-            outcome = await asyncio.wait_for(travel.walk(self, xyz, trail), 180)
+            doors = []
+            with contextlib.suppress(Exception):
+                import zone_volumes
+                for name, (cx, cy, _cz) in zone_volumes.volumes(zone_now).items():
+                    if zone_volumes.is_door_name(name) and ((cx - xyz.x) ** 2 + (cy - xyz.y) ** 2) ** 0.5 > 500:
+                        doors.append((cx, cy, 260.0))
+            outcome = await asyncio.wait_for(travel.walk(self, xyz, trail, doors), 180)
             trail("walked", outcome=outcome, at=_short(await self.body.position()), to=_short(xyz))
-            return None
+            if outcome != "door in the way":
+                return None
+            # Walking would change zones on the way: teleport after all.
     try:
         current = await self.body.position()
         if current.distance(xyz) > MAX_TELEPORT_HOP:

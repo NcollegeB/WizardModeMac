@@ -18,6 +18,18 @@ class Matching(unittest.TestCase):
         self.assertIsNone(zone_volumes.best_match("olde town smith", names))
 
 
+class Doors(unittest.TestCase):
+    def test_door_names(self):
+        for name in ("TeleportVol_Teleport location (Nightside)", "TheCommonsZoneEntry", "Teleport to Fire Cave"):
+            self.assertTrue(zone_volumes.is_door_name(name), name)
+        for name in ("Golem Court Smith", "Activator Volume", "WC-MYTH-C10-003Vol"):
+            self.assertFalse(zone_volumes.is_door_name(name), name)
+
+    def test_segment_distance(self):
+        self.assertAlmostEqual(zone_volumes.segment_distance(0, 0, 100, 0, 50, 30), 30)
+        self.assertAlmostEqual(zone_volumes.segment_distance(0, 0, 100, 0, 150, 0), 50)
+
+
 @unittest.skipUnless(gear_data.find_game_data(), "the game is not installed here")
 class GameFiles(unittest.TestCase):
     def test_zone_display_names(self):

@@ -144,12 +144,21 @@ async def graph_for(client):
     return _graphs[zone]
 
 
-async def walk(client, xyz, trail=None) -> str:
+def _segment_distance(ax, ay, bx, by, px, py) -> float:
+    dx, dy = bx - ax, by - ay
+    length2 = dx * dx + dy * dy
+    t = 0.0 if length2 == 0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / length2))
+    return ((px - (ax + t * dx)) ** 2 + (py - (ay + t * dy)) ** 2) ** 0.5
+
+
+async def walk(client, xyz, trail=None, doors=()) -> str:
     """Walk to xyz along the zone's graph.
 
     Returns "arrived", "interrupted" (a duel, a loading screen or another zone), or why
-    walking could not get there ("off the graph", "no way there", "blocked", "mode changed"):
-    the caller then does the rest by teleport."""
+    walking could not get there ("off the graph", "no way there", "blocked", "mode changed",
+    "door in the way"): the caller then does the rest by teleport. `doors` are (x, y, clearance)
+    of door volumes the walk must not pass through (a walk to the Myth school area went in
+    through Bartleby's door, again and again: 2026-11-26 09:28Z)."""
     note = trail or (lambda *_a, **_k: None)
     mode_at_start = current["mode"]
     zone = await client.zone_name()
@@ -177,6 +186,9 @@ async def walk(client, xyz, trail=None) -> str:
         before = flat(here, point)
         if before < 60:
             continue
+        if any(_segment_distance(here.x, here.y, point.x, point.y, dx, dy) < clearance for dx, dy, clearance in doors):
+            note("walk_stopped", reason="a door is in the way")
+            return "door in the way"
         note("walk", start=f"({here.x:.0f},{here.y:.0f})", to=f"({point.x:.0f},{point.y:.0f})")
         await client.goto(point.x, point.y)
         if await client.in_battle() or await client.is_loading() or await client.zone_name() != zone:
