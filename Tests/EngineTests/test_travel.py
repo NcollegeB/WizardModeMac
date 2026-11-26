@@ -66,7 +66,7 @@ class Modes(unittest.TestCase):
         travel.set_mode("hops")
         self.assertEqual(travel.hop_limit(), travel.HOP_UNITS)
         travel.set_mode("walk")
-        self.assertEqual(travel.hop_limit(), travel.FARTHEST_JUMP, "what walking cannot reach is one jump, not a run of hops")
+        self.assertEqual(travel.hop_limit(), travel.HOP_UNITS, "what walking cannot reach is hopped short, never jumped far")
 
 
 class Routes(unittest.TestCase):
