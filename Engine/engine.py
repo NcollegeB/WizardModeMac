@@ -4285,7 +4285,53 @@ async def _through_a_tutorial(client) -> int:
             await asyncio.sleep(2)
     if presses:
         emit("tutorial_stepped_through", presses=presses, zone=await client.zone_name())
+    with contextlib.suppress(Exception):
+        await _do_what_the_tutorial_asks(client)
     return presses
+
+
+async def _tutorial_text(client) -> str:
+    for window in await client.root_window.get_windows_with_name("TutorialWindow"):
+        if await window.is_visible():
+            for text in await window.get_windows_with_name("MessageText"):
+                return (await text.maybe_text() or "").strip()
+    return ""
+
+
+async def _do_what_the_tutorial_asks(client):
+    """"Approach the puppet, and we shall begin your lesson.": walk up to what the tutorial names
+    (found among the zone's objects by that word) and let the lesson duel run. Up to 3 lessons."""
+    for _ in range(3):
+        text = await _tutorial_text(client)
+        match = re.search(r"approach the ([a-z]+)", text.lower())
+        if not match:
+            return
+        word = match.group(1)
+        target = None
+        for entity in await client.get_base_entity_list():
+            with contextlib.suppress(Exception):
+                names = " ".join(filter(None, [await entity.object_name() or "", await entity.display_name() or ""])).lower()
+                if word in names:
+                    target = await entity.location()
+                    break
+        emit("tutorial_approach", word=word, found=target is not None)
+        if target is None:
+            return
+        await client.goto(target.x, target.y)
+        for _ in range(30):   # the lesson duel starts on contact
+            if await client.in_battle():
+                break
+            await asyncio.sleep(1)
+        while await client.in_battle():
+            await asyncio.sleep(2)
+        await asyncio.sleep(3)
+        for _ in range(20):   # its closing words
+            if not await _tutorial_text(client):
+                break
+            for window in await client.root_window.get_windows_with_name("NextButton"):
+                if await window.is_visible():
+                    await client.mouse_handler.click_window(window)
+            await asyncio.sleep(1.5)
 
 
 async def _back_onto_the_map(client):
