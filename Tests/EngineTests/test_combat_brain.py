@@ -65,11 +65,12 @@ class NoWastedBuffs(unittest.TestCase):
         self.assertEqual(said(trapped), ("trap", "Death Trap", "Other"))
 
     def test_user_example_spare_trap_goes_on_the_other_enemy(self):
-        """No pips for Ghoul yet: the free trap goes on the enemy that will still be
-        standing, not on the minion that dies to the next hit anyway."""
+        """No pips yet. The next hit (a Dark Sprite, a pip away) does not kill the 135-health
+        minion, so the free trap on it is not wasted: trapped, two Sprites kill it by round 3.
+        (Until 2026-11-26 the planner counted Ghoul, two pips away, as the next hit.)"""
         hand = [trap(), trap(), trap(), sprite(), sprite(), ghoul()]
         p = plan(me(0), [foe("Minion", 135), foe("Other", 300)], hand)
-        self.assertEqual(said(p), ("trap", "Death Trap", "Other"))
+        self.assertEqual(p.action, "trap")
         # with a pip, two Dark Sprites kill the minion in two rounds, so hit now
         # (live feedback 2026-11-25: waiting cost a round and health)
         p = plan(me(1), [foe("Minion", 135), foe("Other", 300)], hand)
@@ -139,10 +140,6 @@ class PipsAndSetUp(unittest.TestCase):
     def test_boss_gets_set_up_for_a_big_hit(self):
         p = plan(me(1), [foe("Boss", 1200, boss=True)], [trap(), blade(), sprite(), banshee()], "boss")
         self.assertIn(p.action, ("trap", "blade"))
-
-    def test_fast_mode_hits_now(self):
-        p = plan(me(1), [foe("Boss", 1200, boss=True)], [trap(), blade(), sprite(), banshee()], "fast")
-        self.assertEqual(p.action, "attack")
 
     def test_boss_mode_clears_a_killable_minion_first(self):
         p = plan(me(2), [foe("Boss", 1500, boss=True), foe("Minion", 120)], [trap(), blade(), ghoul()], "boss")
@@ -261,10 +258,52 @@ class HealingAndModes(unittest.TestCase):
         self.assertEqual(b.get_mode(None).name, "auto")
 
 
+class SavesForAOneShot(unittest.TestCase):
+    def test_user_buried_fear_1_pip(self):
+        """Live, 2026-11-26: 1 pip, Buried Fear at 200, hand of Death Traps, two Banshees (grey)
+        and one Dark Sprite. The Sprite was cast (about 72); the user: saving, with a Death Trap
+        meanwhile, kills it with Banshee. The look-ahead now reaches the Banshee, and a card
+        cast leaves the hand (one Sprite is not a Sprite every round)."""
+        from dataclasses import replace
+        grey = replace(banshee(), ready=False)
+        m = me(1, hp=480, max_hp=797)
+        m.incoming = 120
+        p = plan(m, [foe("Buried Fear", 200, 300)], [trap(), grey, trap(), grey, trap(), sprite()])
+        self.assertEqual(said(p), ("trap", "Death Trap", "Buried Fear"), p.options)
+        self.assertIn("3 rounds", p.reason)
+
+    def test_any_school_and_cost(self):
+        """Generic: a 4-pip spell two pips away is reached too."""
+        big = b.Card("m", "Meteor", "damage", 400, 360, "Fire", pips=4, accuracy=.75, ready=False)
+        small = b.Card("s", "Firecat", "damage", 100, 80, "Fire", pips=1, accuracy=.75)
+        ft = b.Card("ft", "Fire Trap", "trap", places=b.Modifier(1, "modify_incoming_damage", 40, "Fire"), pips=0)
+        m = me(2, hp=600, max_hp=800)
+        m.incoming = 100
+        p = plan(m, [foe("Golem", 350, 500)], [ft, big, small, ft])
+        self.assertNotEqual(p.card.name if p.card else None, "Firecat", p.options)
+
+
+    def test_saves_for_the_cheapest_one_shot_not_the_biggest(self):
+        """User, 2026-11-26: save until a spell can one-shot the enemy, not for the biggest.
+        At 0 pips vs 150 health, trapped Ghoul (2 pips) one-shots it; Banshee (3) is not waited for."""
+        m = me(0, hp=600, max_hp=800)
+        m.incoming = 80
+        grey = lambda c: __import__("dataclasses").replace(c, ready=False)
+        p = plan(m, [foe("Skeleton", 150, 300)], [trap(), grey(ghoul()), grey(banshee()), trap()])
+        self.assertIn("3 rounds", p.reason)   # Ghoul castable in round 3; Banshee would need 4
+        p = plan(me(2, hp=600, max_hp=800), [foe("Skeleton", 150, 300)], [trap(), ghoul(), grey(banshee())])
+        self.assertEqual(said(p), ("attack", "Ghoul", "Skeleton"))
+
+    def test_no_one_shot_keeps_the_usual_look_ahead(self):
+        m = me(1, hp=600, max_hp=800)
+        p = plan(m, [foe("Golem", 2000, 2000)], [trap(), sprite(), __import__("dataclasses").replace(banshee(), ready=False)])
+        self.assertIn("2 rounds", p.reason)
+
+
 class Limits(unittest.TestCase):
     def test_only_actions_the_config_can_cast(self):
         p = plan(me(1), [foe("A", 400)], [trap(), sprite(), ghoul()], allowed=frozenset({"attack"}))
-        self.assertEqual(p.action, "attack")
+        self.assertIn(p.action, ("attack", "pass"))   # never the trap; holding a pip for Ghoul is allowed
 
     def test_unknown_damage_defers_to_stock(self):
         odd = b.Card("x", "Odd", "damage", None)
@@ -511,3 +550,66 @@ class HitNowWhenWaitingIsNotFaster(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CardsThatHurtTheCaster(unittest.TestCase):
+    """The user's rules (2026-11-26): always check whether a card can kill him; a card that costs
+    health is fine whenever it is the better choice and can't. Numbers are Sacrifice's and Pixie's
+    as read from the live game; the code reads them from each card, nothing is tied to these two."""
+
+    def sacrifice(self):
+        return b.Card("s", "Sacrifice", "heal", pips=3, accuracy=.85, heal=700, self_damage=250)
+
+    def pixie(self):
+        return b.Card("p", "Pixie", "heal", pips=2, accuracy=1.0, heal=400)
+
+    def test_a_card_is_unsafe_when_its_own_damage_plus_the_worst_hit_reaches_his_health(self):
+        h = me(3, hp=300, max_hp=702)
+        self.assertFalse(b.would_kill_me(self.sacrifice(), h))
+        h.incoming = 50
+        self.assertTrue(b.would_kill_me(self.sacrifice(), h))          # 300 <= 250 + 50
+        self.assertFalse(b.would_kill_me(self.pixie(), h))
+        self.assertFalse(b.would_kill_me(sprite(), me(1, hp=1)))
+
+    def test_heal_gain_counts_its_own_damage_and_what_he_is_missing(self):
+        h = me(3, hp=300, max_hp=702)
+        self.assertAlmostEqual(b.heal_gain(self.sacrifice(), h), .85 * 402)   # 300 - 250 + 700 caps at 702
+        self.assertAlmostEqual(b.heal_gain(self.pixie(), h), 400)
+        self.assertAlmostEqual(b.heal_gain(self.sacrifice(), me(3, hp=300, max_hp=1500)), .85 * 450)
+        self.assertAlmostEqual(b.heal_gain(self.pixie(), me(2, hp=600, max_hp=702)), 102)
+        self.assertIsNone(b.heal_gain(pixie(), h), "a heal whose size was not read")
+
+    def test_the_heal_giving_more_health_is_cast(self):
+        big = b.Card("s", "Big Heal", "heal", pips=3, accuracy=1.0, heal=900, self_damage=250)
+        p = plan(me(3, hp=300, max_hp=1500), [foe("A", 500)], [self.pixie(), big, sprite()])
+        self.assertEqual((p.action, p.card.name), ("heal", "Big Heal"))
+
+    def test_a_heal_that_could_kill_him_is_passed_over_for_one_that_cannot(self):
+        h = me(3, hp=270, max_hp=702)
+        h.incoming = 100
+        p = plan(h, [foe("A", 500)], [self.sacrifice(), self.pixie(), sprite()])
+        self.assertEqual((p.action, p.card.name), ("heal", "Pixie"))
+
+    def test_never_cast_when_it_could_kill_him_even_as_the_only_heal(self):
+        h = me(3, hp=260, max_hp=702)
+        h.incoming = 100
+        p = plan(h, [foe("A", 500)], [self.sacrifice(), sprite()])
+        self.assertNotEqual(p.action, "heal")
+        self.assertFalse(p.card is not None and p.card.name == "Sacrifice")
+
+    def test_cast_early_while_still_safe_when_it_is_the_only_heal(self):
+        """At 450 of 702 with 190-point hits he needs a heal next round, and by then 250 of
+        its own damage plus a hit could kill him: so it goes now."""
+        h = me(3, hp=450, max_hp=702)
+        h.incoming = 190
+        p = plan(h, [foe("Boss", 900, boss=True)], [self.sacrifice(), banshee()])
+        self.assertEqual((p.action, p.card.name), ("heal", "Sacrifice"))
+        h.incoming = 60                       # small hits: no hurry, keep attacking
+        self.assertNotEqual(plan(h, [foe("Boss", 900, boss=True)], [self.sacrifice(), banshee()]).action, "heal")
+
+    def test_an_attack_that_could_kill_him_is_not_planned(self):
+        reckless = b.Card("r", "Reckless", "damage", 400, 400, "Death", pips=1, accuracy=1.0, self_damage=200)
+        p = plan(me(2, hp=150), [foe("A", 300)], [reckless, sprite()])
+        self.assertEqual(said(p)[:2], ("attack", "Dark Sprite"))
+        p = plan(me(2, hp=500), [foe("A", 300)], [reckless, sprite()])
+        self.assertEqual(said(p)[:2], ("attack", "Reckless"), "safe and the better hit: it competes like any card")

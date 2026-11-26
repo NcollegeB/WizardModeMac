@@ -16,7 +16,7 @@ public struct DeckSettings: Codable, Equatable, Sendable {
     /// Changing this number asks a running engine for one rebuild now.
     public var updateNow: Double
 
-    public init(auto: Bool = false, dryRun: Bool = true, keep: [String] = [], school: String = "",
+    public init(auto: Bool = false, dryRun: Bool = false, keep: [String] = [], school: String = "",
                 deckSize: Int = 0, updateNow: Double = 0) {
         self.auto = auto; self.dryRun = dryRun; self.keep = keep; self.school = school
         self.deckSize = deckSize; self.updateNow = updateNow
@@ -25,7 +25,7 @@ public struct DeckSettings: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         auto = try values.decodeIfPresent(Bool.self, forKey: .auto) ?? false
-        dryRun = try values.decodeIfPresent(Bool.self, forKey: .dryRun) ?? true
+        dryRun = try values.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false   // no dry-run switch in the app since 2026-11-26
         keep = try values.decodeIfPresent([String].self, forKey: .keep) ?? []
         school = try values.decodeIfPresent(String.self, forKey: .school) ?? ""
         deckSize = try values.decodeIfPresent(Int.self, forKey: .deckSize) ?? 0

@@ -34,7 +34,7 @@ The engine fights with the default combat config, which each round plays the fir
 | Attack | 60% | as many as the deck allows | see the ranking rule |
 | Blade | 15% | 3 | blades that boost the wizard's school, each different one before a second copy |
 | Trap | 15% | 3 | traps that boost the wizard's school, same rule |
-| Heal | 10% | 2 | the biggest heal the wizard can cast on himself |
+| Heal | 10% | 2 | heals ranked by the health they give after any damage they do to the caster, each different one before a second copy |
 
 Whatever a slot cannot use goes to attacks, and a slot that attacks cannot fill stays empty: a deck is never padded with blades, traps or heals, so with few spells known it is smaller than the deck allows. Shields, minions, auras and polymorphs are left out. Treasure cards and item cards are never touched.
 
@@ -53,6 +53,8 @@ Attacks weigh this much because a duel is only won with them. On November 24, 20
 Why they are not dropped: for an hour on November 24, 2026 they were. The deck went from 13 cards to 10 (Banshee × 3, Ghoul × 3, Death Trap × 2, Pixie × 2), and in the next boss fight, 15 rounds long, the wizard passed 5 rounds holding cards he had no pips for and cast one Banshee. A one-pip attack is exactly what fills such a round.
 
 Example for a Death wizard who knows Dark Sprite, Ghoul, Banshee, Death Trap and Pixie, three copies each allowed: Banshee × 3, Ghoul × 3, Dark Sprite × 3, Death Trap × 3, Pixie × 2. Fourteen cards. Once he learns Deathblade, three of those join.
+
+**Cards that hurt the caster.** Some spells damage the wizard as part of the cast, such as a heal that takes 250 from him before it heals 700. Their own damage is read from the card and counted against them: an attack's strength is its damage less what it costs him, and a heal's value is the health it gives less what it costs him. They are kept when they still come out ahead. In a duel, combat never casts a card whose own damage, plus the worst hit he has taken in that fight, could defeat him; otherwise it competes with the other cards on what it gives. With two different heals the deck takes one of each, so one can be cast at any health.
 
 A card counts as an attack, blade, trap or heal by the same tests the combat code applies to it in a duel, so the deck never carries a "blade" that combat would not play as one.
 

@@ -28,6 +28,7 @@ BLADE_EFFECTS = {"modify_outgoing_damage", "modify_outgoing_damage_flat"}
 # A kill only counts when the lowest roll clears the enemy's health by this factor.
 # Enemy resistance, gear damage and criticals are not read, so leave a little room.
 KILL_MARGIN = 1.05
+MAX_LOOKAHEAD = 4   # rounds; enough to save from 0 pips for a 3-pip spell, or 1 pip for a 4-pip one
 
 
 @dataclass(frozen=True)
@@ -134,6 +135,30 @@ class Card:
     self_mod: Optional[Modifier] = None    # what it also hangs on the caster (Feint's +30%)
     enchanted: bool = False
     ready: bool = True                     # castable this round (not greyed out)
+    heal: Optional[float] = None           # health a heal gives its target, None when unknown
+    self_damage: float = 0.0               # damage the card does to the caster himself
+
+
+def margin_for_own_damage(me: "Member") -> float:
+    """What else may hit him in the round he casts. Enemies can act before his spell
+    resolves, so the worst drop in his health between two rounds this fight counts too."""
+    return max(0.0, me.incoming)
+
+
+def would_kill_me(card: Card, me: "Member") -> bool:
+    """The user's rule (2026-11-26): before casting any card, check that it can't kill him.
+    A card that hurts its caster is only cast while his health covers that damage plus the
+    worst hit he has taken this fight. Every number comes from the card and his live health."""
+    return card.self_damage > 0 and me.health <= card.self_damage + margin_for_own_damage(me)
+
+
+def heal_gain(card: Card, me: "Member") -> Optional[float]:
+    """Expected health a heal cast on himself gives back, after its own damage to him, and
+    no more than he is missing. None when the heal's size is unknown."""
+    if card.heal is None:
+        return None
+    after = min(float(me.max_health), me.health - card.self_damage + card.heal)
+    return card.accuracy * (after - me.health)
 
 
 @dataclass
@@ -278,8 +303,12 @@ def _actions(state: _State, cards: Sequence[Card], allowed: FrozenSet[str], root
 
 def _apply(state: _State, action, cards: Sequence[Card], mode: Mode):
     kind, pos, target = action
-    hand = state.hand        # not shrunk: decks hold copies and a new card is drawn every round
-    card = cards[hand[pos]] if pos is not None else None
+    card = cards[state.hand[pos]] if pos is not None else None
+    # A card cast leaves the hand. The planner used to keep it, as if every copy were still
+    # there: one Dark Sprite counted as a Dark Sprite every round, and three Sprites beat
+    # saving for Banshee (user, 2026-11-26). The card drawn in its place is unknown, so
+    # nothing is added.
+    hand = state.hand if pos is None else state.hand[:pos] + state.hand[pos + 1:]
     pips = state.pips - (_cost(card) if card else 0) + 1      # a new pip each round
     foes, mine, value = list(state.foes), state.mine, 0.0
 
@@ -307,6 +336,8 @@ def _apply(state: _State, action, cards: Sequence[Card], mode: Mode):
             foes[i] = _Foe(f.idx, new_hp, tuple(m for m in f.mods if m not in ut), f.boss, f.taken)
         mine = tuple(m for m in mine if m not in used_mine)
         value += healed * mode.drain_value * (1 - state.my_share)
+        # health an attack costs him counts against it the way health it drains counts for it
+        value -= card.self_damage * card.accuracy * mode.drain_value * (1 - state.my_share)
     elif kind == "trap":
         for i, f in enumerate(foes):
             if f.idx == target:
@@ -433,6 +464,30 @@ def _hold_traps_for(action, cards: Sequence[Card], me: Member, foes: Sequence[Me
     return None
 
 
+def _rounds_to_one_shot(cards: Sequence[Card], me: Member, foes: Sequence[Member], pips: int) -> Optional[int]:
+    """Rounds of look-ahead needed to cast the cheapest single-target attack whose lowest
+    roll kills an enemy outright, counting the traps in hand (one of each kind) on it and
+    the caster's blades; None when no attack can, or when one already can this round."""
+    traps = []
+    for c in cards:
+        if c.kind == "trap" and c.places is not None and not c.aoe and all(not has_same([t], c.places) for t in traps):
+            traps.append(c.places)
+    best = None
+    for c in cards:
+        if not (c.kind == "damage" and not c.aoe and (c.damage_low or c.damage)):
+            continue
+        for f in foes:
+            mods = list(f.modifiers) + [t for t in traps if not has_same(f.modifiers, t)]
+            low = _scale(c.damage_low or c.damage, c.school, me.modifiers, mods)[0] * f.taken_from(c.school)
+            if low >= f.health * KILL_MARGIN:
+                cost = _cost(c)
+                if best is None or cost < best:
+                    best = cost
+    if best is None:
+        return None
+    return max(best - pips, 0) + 1   # traps (usually free) go on while the pips come in
+
+
 def _quick_kill(cards: Sequence[Card], me: Member, foes: Sequence[Member], pips: int):
     """(card index, enemy index) of a ready single-target attack whose two casts in a row
     (this round and next, at average damage and accuracy) kill an enemy, preferring the
@@ -472,12 +527,15 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
         pips = max([_cost(c) for c in cards if c.ready] + [0])
     # a greyed card whose pip cost could not be read costs at least one more than we have
     cards = [c if c.ready or c.pips is not None else replace(c, pips=pips + 1) for c in cards]
-    hand = cards
+    # A card that could kill him with its own damage is never cast, and is not planned with.
+    hand = [c for c in cards if not would_kill_me(c, me)]
     cards = [c for c in hand if c.ready]   # what can be cast this round
 
     # 1. Survival first
     share = me.health_share
     heals = [c for c in cards if c.kind == "heal" and _affordable(c, pips)]
+    # The heal that gives back the most health (after any damage it does to him) goes first.
+    heals.sort(key=lambda c: (-(heal_gain(c, me) if heal_gain(c, me) is not None else float("-inf")), _cost(c)))
     # One more round like the worst so far would leave too little: heal now, whatever the share.
     in_danger = me.incoming > 0 and me.health <= 2 * me.incoming
     if heals and "heal" in allowed and (share <= mode.heal_below or in_danger):
@@ -485,6 +543,18 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
             why = (f"health {me.health} is under two of the hits taken ({me.incoming:.0f})" if in_danger
                    else f"health {share:.0%}, heal line {mode.heal_below:.0%}")
             return Plan("heal", heals[0], me, reason=why)
+    # A heal that hurts him first can only be cast while he can take that damage. If that is
+    # all he holds, and after one more round like the worst so far he would need a heal but
+    # could no longer cast this one, cast it now.
+    if heals and "heal" in allowed and me.incoming > 0 and all(c.self_damage > 0 for c in heals):
+        later = replace(me, health=int(me.health - me.incoming))
+        needs_heal_then = later.health_share <= mode.heal_below or later.health <= 2 * me.incoming
+        best = heals[0]
+        gain = heal_gain(best, me)
+        if needs_heal_then and would_kill_me(best, later) and (gain is None or gain > 0):
+            return Plan("heal", best, me, reason=f"last round {best.name} can be cast safely "
+                                                 f"(health {me.health}, its own damage {best.self_damage:.0f}, "
+                                                 f"worst hit {me.incoming:.0f})")
     # A potion is the last resort (the user's rule): only when the worst round so far would
     # kill Wizard outright, no heal card can be cast, and the fight can't simply be won now.
     one_shot = me.incoming > 0 and me.health <= me.incoming
@@ -512,6 +582,15 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
         # each enemy's hit back: the mode's guess, or what this fight has shown if that is worse
         threat=max(mode.threat, me.incoming / max(1, len(alive))))
     depth = mode.boss_depth if any(f.is_boss for f in alive) else mode.depth
+    # Look far enough ahead to reach the cheapest attack that one-shots an enemy (with the
+    # traps in hand set on it while the pips come in, a pip a round), so saving for it is
+    # weighed against spending the pips now. User, 2026-11-26: with 1 pip vs a 200-health
+    # Buried Fear, a Dark Sprite now was picked over Death Trap then Banshee, which kills
+    # it; "save until a spell is one-shottable", not for the biggest one. With no such
+    # spell, the usual look-ahead picks what kills soonest.
+    reach = _rounds_to_one_shot(plannable, me, alive, pips)
+    if reach is not None:
+        depth = max(depth, min(reach, MAX_LOOKAHEAD))
     memo: dict = {}
     per_pip = [c.accuracy * c.damage * dict(state.foes[0].taken).get(norm_school(c.school), 1.0) / _cost(c)
                for c in plannable if c.kind == "damage" and c.damage and _cost(c) > 0 and not c.aoe]
@@ -522,9 +601,9 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
         total = value + mode.gamma * _best(nxt, plannable, mode, allowed, depth - 1, memo)
         scored.append((total, action))
     def finisher(f: _Foe) -> float:
-        """The lowest roll of the hardest-hitting attack in hand, on this enemy."""
+        """The lowest roll of the hardest-hitting attack in hand castable by next round, on this enemy."""
         return max([(c.damage_low or c.damage or 0) * dict(f.taken).get(norm_school(c.school), 1.0)
-                    for c in plannable if c.kind == "damage" and not c.aoe] + [0.0])
+                    for c in plannable if c.kind == "damage" and not c.aoe and _cost(c) <= pips + 1] + [0.0])
 
     def order(item):
         total, (kind, _pos, tgt) = item

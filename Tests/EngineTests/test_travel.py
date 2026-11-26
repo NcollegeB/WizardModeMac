@@ -68,6 +68,11 @@ class Modes(unittest.TestCase):
         travel.set_mode("walk")
         self.assertEqual(travel.hop_limit(), travel.HOP_UNITS, "what walking cannot reach is hopped short, never jumped far")
 
+    def test_final_jump_limit(self):
+        self.assertEqual(travel.final_jump_limit(travel.FARTHEST_JUMP), travel.FARTHEST_JUMP * 1.2)
+        self.assertEqual(travel.final_jump_limit(travel.HOP_UNITS), travel.HOP_UNITS * 2)
+        self.assertLess(travel.final_jump_limit(travel.HOP_UNITS), 9900, "never the size that crashed in Triton")
+
 
 class Routes(unittest.TestCase):
     def test_route_follows_the_links(self):
@@ -78,6 +83,21 @@ class Routes(unittest.TestCase):
     def test_unconnected_points_have_no_route(self):
         graph = travel.Graph([P(0, 0), P(500, 0), P(5000, 0)], [(0, 1)])
         self.assertIsNone(graph.route(0, 2))
+
+
+class RouteHops(unittest.TestCase):
+    def test_follows_a_winding_street(self):
+        # an L-shaped street: east 6,000 then north 6,000; the straight line to the end is not walkable
+        pts = [P(x, 0) for x in range(0, 6001, 1000)] + [P(6000, y) for y in range(1000, 6001, 1000)]
+        graph = travel.Graph(pts, [(i, i + 1) for i in range(len(pts) - 1)])
+        hop = travel.route_hop(graph, P(0, 0), P(6000, 6000), 5000)
+        self.assertEqual((hop.x, hop.y), (5000, 0), "the furthest point along the route within 5,000")
+        hop = travel.route_hop(graph, P(5000, 0), P(6000, 6000), 5000)
+        self.assertEqual((hop.x, hop.y), (6000, 4000))
+
+    def test_nothing_in_reach(self):
+        graph = travel.Graph([P(0, 0), P(9000, 0)], [(0, 1)])
+        self.assertIsNone(travel.route_hop(graph, P(0, 0), P(9000, 0), 5000))
 
 
 class Walking(unittest.IsolatedAsyncioTestCase):
@@ -109,6 +129,22 @@ class Walking(unittest.IsolatedAsyncioTestCase):
         wizard = Wizard(P(0, 0), duel_after=3)
         self.graph(wizard.zone, line_graph())
         self.assertEqual(await travel.walk(wizard, P(4000, 0)), "interrupted")
+
+    async def test_switching_mode_mid_walk_stops_the_walk(self):
+        wizard = Wizard(P(0, 0))
+        self.graph(wizard.zone, line_graph())
+        goto = wizard.goto
+
+        async def switch_after_two(x, y):
+            await goto(x, y)
+            if wizard.walks == 2:
+                travel.set_mode("jump" if travel.mode() != "jump" else "walk")
+        wizard.goto = switch_after_two
+        try:
+            self.assertEqual(await travel.walk(wizard, P(4000, 0)), "mode changed")
+            self.assertEqual(wizard.walks, 2)
+        finally:
+            travel.current["mode"] = travel.DEFAULT
 
     async def test_no_graph(self):
         wizard = Wizard(P(0, 0))
