@@ -360,11 +360,11 @@ struct EnginePanel: View {
                         }
                         .disabled(!session.flags.dialogue).padding(.leading, 38)
                         Toggle(isOn: $session.flags.stayInWorld) {
-                            HStack(spacing: 6) {
-                                Text("Side quests in").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Side quests in one world only").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
                                 // The world list (user, 2026-11-26: "a drop down list, not change the UI too much").
                                 Picker("World", selection: $session.flags.stayWorld) {
-                                    Text("this world").tag("")
+                                    Text("The world he is in").tag("")
                                     ForEach(session.worldChoices) { world in Text(world.name).tag(world.key) }
                                     if !session.flags.stayWorld.isEmpty,
                                        !session.worldChoices.contains(where: { $0.key == session.flags.stayWorld }) {
@@ -373,11 +373,10 @@ struct EnginePanel: View {
                                 }
                                 .labelsHidden().pickerStyle(.menu).fixedSize()
                                 .disabled(!session.flags.stayInWorld)
-                                Text("only").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
                             }
                         }
                         .disabled(!session.flags.dialogue || !session.flags.sideQuests).padding(.leading, 38)
-                        .help("Does the quests the quest book lists under one world, and switches off a main quest that leads to another. \"this world\" is the world he is in; a world picked from the list is where he is taken (the dorm, then the Spiral door) and kept. When none is left, the game's Quest Finder points him to a new one.")
+                        .help("Does the quests the quest book lists under one world, and switches off a main quest that leads to another. A world picked from the list is where he is taken (the dorm, then the Spiral door) and kept. When none is left, the game's Quest Finder points him to a new one.")
                     }
                     Card(title: "Health", systemImage: nil) {
                         Toggle(isOn: $session.flags.potions) {
