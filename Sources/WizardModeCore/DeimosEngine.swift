@@ -15,7 +15,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     public var restartFrozenGame: Bool
     /// Not in Deimos, off by default: after a lost duel, enter the next sigil on that objective through Team Up.
     public var teamUpAfterLoss: Bool
-    /// Not in Deimos, off by default: try Team Up first at every boss or dungeon entrance that offers it,
+    /// Not in Deimos, on by default: try Team Up first at every boss or dungeon entrance that offers it,
     /// once per objective, without waiting for a loss. The game's own Team Up button decides where it applies.
     public var teamUpAlways: Bool
     /// Not in Deimos, off by default: side quests of the world he is in (the quest book's own
@@ -223,23 +223,13 @@ public struct EngineStatus: Codable, Equatable, Sendable {
         return text
     }
 
-    /// "WizardCity/WC_Streets/WC_Unicorn" reads better as "Wizard City · Unicorn".
+    /// "WizardCity/WC_Streets/WC_Unicorn" reads better as "Wizard City · Unicorn", and
+    /// "Krokotopia/KT_Hub" as "Krokotopia · Hub" (ZoneName).
     public var displayZone: String? {
         guard let zone, !zone.isEmpty else { return nil }
         let parts = zone.split(separator: "/").map(String.init)
-        func words(_ raw: String) -> String {
-            var name = raw
-            for prefix in ["WC_", "WC-"] where name.hasPrefix(prefix) { name.removeFirst(prefix.count) }
-            name = name.replacingOccurrences(of: "_", with: " ")
-            var out = ""
-            for character in name {
-                if character.isUppercase, let last = out.last, last.isLowercase { out.append(" ") }
-                out.append(character)
-            }
-            return out
-        }
         guard let first = parts.first, let last = parts.last else { return nil }
-        return parts.count == 1 ? words(first) : "\(words(first)) · \(words(last))"
+        return parts.count == 1 ? ZoneName.words(first) : "\(ZoneName.words(first)) · \(ZoneName.words(last))"
     }
 
     /// The tracker text carries layout tags such as `<Yoffset;-8><image;...>`.

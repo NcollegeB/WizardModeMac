@@ -43,7 +43,7 @@ struct WizardModeMain {
 }
 
 /// The same engine control as the window, for a terminal:
-/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off restartFrozenGame=on teamUpAfterLoss=on teamUpAlways=off stayInWorld=on spellTraining=on spellTrainingDryRun=off autoEquip=on autoEquipDryRun=off smartCombat=off travelMode=jump|hops|walk autoLogin=on]`,
+/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off restartFrozenGame=on teamUpAfterLoss=on teamUpAlways=off stayInWorld=on spellTraining=on autoEquip=on smartCombat=off travelMode=jump|hops|walk autoLogin=on]`,
 /// `--engine-set <name>=on|off ...`,
 /// `--engine-status`, `--engine-stop`.
 enum EngineCommand {
@@ -71,9 +71,7 @@ enum EngineCommand {
             case "teamUpAlways": flags.teamUpAlways = value
             case "stayInWorld": flags.stayInWorld = value
             case "spellTraining": flags.spellTraining = value
-            case "spellTrainingDryRun": flags.spellTrainingDryRun = value
             case "autoEquip": flags.autoEquip = value
-            case "autoEquipDryRun": flags.autoEquipDryRun = value
             case "smartCombat": flags.smartCombat = value
             default: break
             }
@@ -88,15 +86,16 @@ enum EngineCommand {
         lines.append("Questing \(mark(status.questing)) · Combat \(mark(status.combat)) · Dialogue \(mark(status.dialogue)) · Side quests \(mark(status.sideQuests)) · Potions \(mark(status.potions))"
                      + (status.teamUpAlways == true ? " · Team Up first" : status.teamUpAfterLoss == true ? " · Team Up after a loss" : ""))
         if let teamUp = status.teamUp { lines.append(teamUp) }
+        // The dry runs left the app (user, 2026-11-26), so they are neither offered nor shown here.
         if status.autoEquip == true {
-            lines.append("Auto equip on" + (status.autoEquipDryRun == false ? "" : " (dry run)")
-                         + (status.autoEquipNote.flatMap { $0.isEmpty ? nil : " · \($0)" } ?? ""))
+            lines.append("Auto equip on" + (status.autoEquipNote.flatMap { $0.isEmpty ? nil : " · \($0)" } ?? ""))
         }
         if status.spellTraining == true {
-            lines.append("Spell training on" + (status.spellTrainingDryRun == false ? "" : " (dry run)")
-                         + (status.spellTrainingNote.flatMap { $0.isEmpty ? nil : " · \($0)" } ?? ""))
+            lines.append("Spell training on" + (status.spellTrainingNote.flatMap { $0.isEmpty ? nil : " · \($0)" } ?? ""))
         }
         if let zone = status.displayZone { lines.append("Zone: \(zone)") }
+        if let pause = status.pauseText { lines.append(pause) }
+        if let build = status.build, !build.isEmpty { lines.append("Engine build \(build.prefix(7)); this app: \(BuildInfo.current.label())") }
         if let objective = status.displayObjective { lines.append("Objective: \(objective)") }
         if let health = status.health, let maximum = status.maxHealth { lines.append("Health \(health)/\(maximum)" + (status.battle == true ? " · in a duel" : "")) }
         return lines.joined(separator: "\n")

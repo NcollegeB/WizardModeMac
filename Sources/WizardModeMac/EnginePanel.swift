@@ -509,10 +509,11 @@ struct EnginePanel: View {
                     }
                     DeckSection(engineRunning: session.running)
                     loginCard
-                    Text("Runs in the background on the official game. Changes apply at once. Stays in Wizard City, one wizard, no speed changes. It hooks the game client, which can get an account banned.")
+                    Text("Runs in the background on the official game. Changes apply at once. One wizard, no speed changes. It hooks the game client, which can get an account banned.")
                         .font(Theme.body(11, .medium)).foregroundStyle(Theme.onSky.opacity(0.85)).lift()
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 6)
+                    buildFooter
                 }
                 .padding(18)
             }
@@ -531,6 +532,22 @@ struct EnginePanel: View {
         .task { await session.poll() }
         .task { await activity.run() }
         .task { await session.watchScreen() }
+    }
+
+    /// Which build this is, and whether the running engine is the same one. The updater installs
+    /// main by itself, so the window says which code it runs.
+    private var buildFooter: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(BuildInfo.current.label())
+                .font(Theme.body(10.5, .medium).monospacedDigit()).foregroundStyle(Theme.onSky.opacity(0.7)).lift()
+                .textSelection(.enabled)
+            if session.running, let mismatch = BuildInfo.current.mismatch(engineBuild: session.status?.build) {
+                Label(mismatch, systemImage: "exclamationmark.triangle.fill")
+                    .font(Theme.body(11, .semibold)).foregroundStyle(Theme.School.myth.bright).lift()
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 6)
     }
 
     private var header: some View {

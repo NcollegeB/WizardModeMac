@@ -211,4 +211,9 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(feed.entries.last?.title, "Click at (399, 1)")
         XCTAssertTrue(feed.entries.allSatisfy { $0.title.hasPrefix("Click at (") && $0.title.hasSuffix(", 1)") })
     }
+
+    func testZonesOfOtherWorldsLoseTheirCodeToo() {
+        XCTAssertEqual(ActivityText.prettyZone("Krokotopia/KT_Interiors/KT_PalaceOfFire"), "Palace Of Fire")
+        XCTAssertEqual(ActivityText.prettyZone("WizardCity/WC_Streets/WC_OldeTown"), "Olde Town")
+    }
 }

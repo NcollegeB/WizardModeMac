@@ -339,14 +339,7 @@ public enum ActivityText {
     /// "WizardCity/WC_Streets/WC_OldeTown" reads better as "Olde Town".
     public static func prettyZone(_ zone: String) -> String? {
         guard let last = zone.split(separator: "/").last.map(String.init), !last.isEmpty else { return nil }
-        var name = last
-        for prefix in ["WC_", "WC-"] where name.hasPrefix(prefix) { name.removeFirst(prefix.count) }
-        name = name.replacingOccurrences(of: "_", with: " ")
-        var out = ""
-        for character in name {
-            if character.isUppercase, let previous = out.last, previous.isLowercase { out.append(" ") }
-            out.append(character)
-        }
+        let out = ZoneName.words(last)
         return out.isEmpty ? nil : out
     }
 

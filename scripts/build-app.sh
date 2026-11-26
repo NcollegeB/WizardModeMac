@@ -20,6 +20,20 @@ install -m 755 Tools/DeimosRuntime/run-engine.sh Tools/DeimosRuntime/wine-run.sh
 rsync -a --delete .build/deimos-runtime/ "$engine/runtime/"
 rsync -a --delete --exclude '__pycache__' .build/deimos-src/ "$engine/src/"
 install -m 644 LICENSE NOTICE.md "$app/Contents/Resources/"
+# The commit this app is built from. The window shows it (BuildInfo), and the engine reads
+# build.json next to its Engine folder and reports it in its status, so the window can say when
+# the running engine is another build. Written before signing, which seals Info.plist.
+rm -f "$engine/build.json"
+if commit=$(git -C "$root" rev-parse HEAD 2>/dev/null); then
+    date=$(git -C "$root" log -1 --format=%cI HEAD)
+    dirty=false
+    [ -z "$(git -C "$root" status --porcelain --untracked-files=no 2>/dev/null)" ] || dirty=true
+    plutil -replace WMBuildCommit -string "$commit" "$app/Contents/Info.plist"
+    plutil -replace WMBuildDate -string "$date" "$app/Contents/Info.plist"
+    plutil -replace WMBuildDirty -bool "$dirty" "$app/Contents/Info.plist"
+    printf '{"commit": "%s", "date": "%s", "dirty": %s}\n' "$commit" "$date" "$dirty" >"$engine/build.json"
+    echo "build ${commit:0:7} ($date)$([ "$dirty" = true ] && echo ', with local changes')"
+fi
 # macOS ties Screen Recording and the Keychain item to the app's designated requirement. An
 # ad-hoc signature's default requirement is its code hash, which changes with every build: the
 # switch in System Settings stays on, but it belongs to the old build and this one is refused
