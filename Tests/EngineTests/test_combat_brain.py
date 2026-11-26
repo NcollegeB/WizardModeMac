@@ -68,9 +68,12 @@ class NoWastedBuffs(unittest.TestCase):
         """No pips for Ghoul yet: the free trap goes on the enemy that will still be
         standing, not on the minion that dies to the next hit anyway."""
         hand = [trap(), trap(), trap(), sprite(), sprite(), ghoul()]
-        for pips in (0, 1):
-            p = plan(me(pips), [foe("Minion", 135), foe("Other", 300)], hand)
-            self.assertEqual(said(p), ("trap", "Death Trap", "Other"), pips)
+        p = plan(me(0), [foe("Minion", 135), foe("Other", 300)], hand)
+        self.assertEqual(said(p), ("trap", "Death Trap", "Other"))
+        # with a pip, two Dark Sprites kill the minion in two rounds, so hit now
+        # (live feedback 2026-11-25: waiting cost a round and health)
+        p = plan(me(1), [foe("Minion", 135), foe("Other", 300)], hand)
+        self.assertEqual(said(p), ("attack", "Dark Sprite", "Minion"))
         p = plan(me(0), [foe("Minion", 135, mods=[DEATH_TRAP]), foe("Other", 300)], hand)
         self.assertEqual(said(p), ("trap", "Death Trap", "Other"))
 
@@ -481,6 +484,29 @@ class LowHealthPrefersHealing(unittest.TestCase):
         from dataclasses import replace
         p = plan(me(2, hp=700, max_hp=732), [self.trapped()], [ghoul(), replace(banshee(), ready=False)])
         self.assertNotEqual(said(p)[:2], ("attack", "Ghoul"))
+
+
+class HitNowWhenWaitingIsNotFaster(unittest.TestCase):
+    """Live, 2026-11-25: passing for Ghoul against a 150-health Fodder took three rounds; two Dark Sprites win in two."""
+
+    def test_fodder_gets_two_sprites_not_a_wait(self):
+        from dataclasses import replace
+        fodder = foe("Rotting Fodder", 150, 150)
+        fodder.taken = {"death": 1.32}
+        hand = [trap(), replace(ghoul(), ready=False), replace(ghoul(), ready=False), replace(banshee(), ready=False), sprite()]
+        p = plan(me(1, hp=770, max_hp=770), [fodder], hand)
+        self.assertEqual(said(p), ("attack", "Dark Sprite", "Rotting Fodder"))
+
+    def test_minion_gets_a_sprite_now(self):
+        from dataclasses import replace
+        minion = foe("Haunted Minion", 135, 135)
+        p = plan(me(1, hp=770, max_hp=770), [minion], [replace(ghoul(), ready=False), sprite(), trap()])
+        self.assertEqual(said(p), ("attack", "Dark Sprite", "Haunted Minion"))
+
+    def test_big_enemy_still_waits(self):
+        from dataclasses import replace
+        p = plan(me(1), [foe("Ogre", 600, 600)], [sprite(), trap(), replace(ghoul(), ready=False)])
+        self.assertNotEqual(said(p)[:2], ("attack", "Dark Sprite"))
 
 
 if __name__ == "__main__":

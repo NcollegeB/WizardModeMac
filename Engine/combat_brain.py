@@ -433,6 +433,27 @@ def _hold_traps_for(action, cards: Sequence[Card], me: Member, foes: Sequence[Me
     return None
 
 
+def _quick_kill(cards: Sequence[Card], me: Member, foes: Sequence[Member], pips: int):
+    """(card index, enemy index) of a ready single-target attack whose two casts in a row
+    (this round and next, at average damage and accuracy) kill an enemy, preferring the
+    cheapest card and then the enemy with the least health; None if there is none."""
+    best = None
+    for ci, c in enumerate(cards):
+        if not (c.ready and c.kind == "damage" and not c.aoe and c.damage and _cost(c) <= pips):
+            continue
+        twice_affordable = 2 * _cost(c) <= pips + 1
+        for fi, f in enumerate(foes):
+            if not f.alive:
+                continue
+            first = estimate_damage(c, me, f) or 0.0
+            plain = c.damage * f.taken_from(c.school)           # buffs are used up by the first
+            if twice_affordable and c.accuracy * (first + plain) >= f.health * KILL_MARGIN:
+                key = (_cost(c), f.health)
+                if best is None or key < best[0]:
+                    best = (key, ci, fi)
+    return (best[1], best[2]) if best else None
+
+
 def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: Mode = MODES[DEFAULT_MODE],
                allowed: FrozenSet[str] = ALL_ACTIONS) -> Plan:
     """The one action to take this round.
@@ -536,6 +557,18 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
         drains = [(t, a) for t, a in scored if a[0] == "attack" and plannable[a[1]].drain > 0]
         if drains:
             best_total, best = drains[0]
+            kind, pos, tgt = best
+    if kind not in ("attack", "aoe", "heal"):
+        # Waiting is only worth it when it kills sooner. If a hit cast now and the same hit
+        # next round kill the target anyway, hit now: the wait costs a round of damage taken
+        # (live, 2026-11-25: Rotting Fodder 150 took three rounds after a pass where two
+        # Dark Sprites win in two).
+        quick = _quick_kill(plannable, me, foes, pips)
+        if quick is not None:
+            card_pos, target_idx = quick
+            hit = ("attack", card_pos, target_idx)
+            best_total = next((t for t, a in scored if a == hit), best_total)
+            best = hit
             kind, pos, tgt = best
     held = _hold_traps_for(best, plannable, me, foes, pips, in_danger,
                            threat=state.threat * len(alive), low=share <= mode.heal_below)

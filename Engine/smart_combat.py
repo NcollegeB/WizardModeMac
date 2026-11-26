@@ -473,11 +473,23 @@ class SmartCombat(SprintyCombat):
             return None
         target = move_config.target
         ttype = target.target_type if target is not None else None
-        if ttype in (TargetType.type_spell, TargetType.type_named, TargetType.type_ally, TargetType.type_allies,
-                     TargetType.type_select, TargetType.type_enemies):
-            return None
-        if ttype is TargetType.type_enemy and target.extra_data is not None:
-            return None   # enemy(2): the player chose
+        if ttype in (TargetType.type_spell, TargetType.type_ally, TargetType.type_allies):
+            return None   # enchants and helping allies stay as the config says
+        if ttype in (TargetType.type_named, TargetType.type_select, TargetType.type_enemies) or (
+                ttype is TargetType.type_enemy and target.extra_data is not None):
+            # Lines that pick their own enemy. They used to run untouched, and the default
+            # config's late "any<damage> @ enemies" line cast Dark Sprite in rounds the plan
+            # said to wait (live, 2026-11-25). With a plan in hand they no longer cast attacks,
+            # traps, blades or heals; with no plan (defer) they run as written.
+            plan = await self._current_plan()
+            if plan.action == "defer":
+                return None
+            matches = await super().try_get_spell(spell, only_enchantable=move.enchant is not None, multi=True)
+            if not matches or isinstance(matches, str):
+                return None
+            matches = matches if isinstance(matches, list) else [matches]
+            kinds = {(await self._card(c)).kind for c in matches}
+            return "skip" if kinds & {"damage", "trap", "blade", "heal", "ward"} else None
 
         matches = await super().try_get_spell(spell, only_enchantable=move.enchant is not None, multi=True)
         if not matches or isinstance(matches, str):
