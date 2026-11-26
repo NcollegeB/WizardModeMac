@@ -1074,11 +1074,22 @@ async def go_to_named(client, objective) -> bool:
         emit("named_spot", target=target, found=name, at=str(where))
         d = max(me.distance(where), 1.0)
         short = XYZ(where.x + (me.x - where.x) * 200 / d, where.y + (me.y - where.y) * 200 / d, where.z)
+        before = await read_objective(client) or ""
         await client.teleport(short)
         await asyncio.sleep(1.5)
         with contextlib.suppress(Exception):
             await client.goto(where.x, where.y)   # walked in, so the volume's Enter event fires
-        await asyncio.sleep(2)
+        await asyncio.sleep(3)
+        if (await read_objective(client) or "") == before:
+            # Not reached on foot (a fence or a step between, 2026-11-26 at The Commons'
+            # smith): stand on the spot itself, then step off it and back on.
+            emit("named_spot_retry", target=target, at=str(await client.body.position()))
+            await client.teleport(where)
+            await asyncio.sleep(1.5)
+            with contextlib.suppress(Exception):
+                await client.goto(where.x + 60, where.y)
+                await client.goto(where.x, where.y)
+            await asyncio.sleep(2)
         return True
     _, shown, where = best
     emit("named_target", target=target, found=shown, at=str(where))
