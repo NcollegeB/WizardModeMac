@@ -948,6 +948,7 @@ async def _send_key_recorded(self, key, seconds: float = 0):
     if before_key is not None:
         with contextlib.suppress(Exception):
             await before_key(self, name)
+    _refuse_when_halted(f"key {name}")
     trail("key", key=name, seconds=seconds)
     _last_keys[name] = time.time()
     return await _plain_send_key(self, key, seconds)
@@ -999,7 +1000,21 @@ async def _walk_instead(self, xyz):
         return False
 
 
+# Set while the engine detaches. A trip the navigator was on kept teleporting after the
+# engine had stopped and closed (2026-11-26 07:25Z: teleports 2 and 8 s after "closed", then
+# a re-attach): Deimos's navigator catches everything, the cancellation included. Every move
+# and key press now refuses once this is on.
+halted = {"on": False}
+
+
+def _refuse_when_halted(what):
+    if halted["on"]:
+        trail("refused_after_stop", what=what)
+        raise asyncio.CancelledError()
+
+
 async def _teleport_recorded(self, xyz, *args, **kwargs):
+    _refuse_when_halted("teleport")
     with contextlib.suppress(Exception):
         here = await self.body.position()
         trail("teleport", zone=await self.zone_name(), start=_short(here), to=_short(xyz), distance=round(here.distance(xyz)))
