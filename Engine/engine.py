@@ -1171,6 +1171,10 @@ async def go_to_named(client, objective) -> bool:
         emit("named_talk", target=target, prompt=prompt)
         if not prompt:
             _save_json(FINDER_DEAD_ENDS, sorted(set(finder_dead_ends() + [target])))
+            if flags.get("stayInWorld") and not state.get("side_quest_lock"):
+                # Nothing to do here: look for another quest now rather than after a stall.
+                state["side_quest_tried"] = 0
+                asyncio.create_task(_side_quest_instead(client))
         await client.send_key(Keycode.X, 0.1)   # harmless without the prompt
         await asyncio.sleep(3)
     else:
