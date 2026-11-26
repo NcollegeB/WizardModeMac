@@ -1190,13 +1190,27 @@ async def go_to_named(client, objective) -> bool:
     await client.teleport(stand)
     await asyncio.sleep(2)
     if objective.lower().startswith("talk "):
-        if not await is_visible_by_path(client, ["WorldView", "NPCRangeWin"]):
+        # Stand in front of the NPC, never on top: standing inside Abner K. Doodle the talk
+        # prompt never showed and the step stood still for 15 minutes (2026-11-26 08:28Z).
+        for gap in (90, 60):
+            if await is_visible_by_path(client, ["WorldView", "NPCRangeWin"]):
+                break
+            here = await client.body.position()
+            d = max(here.distance(where), 1.0)
+            near = XYZ(where.x + (here.x - where.x) * gap / d, where.y + (here.y - where.y) * gap / d, where.z)
             with contextlib.suppress(Exception):
-                await client.goto(where.x, where.y)
+                await client.goto(near.x, near.y)
             await asyncio.sleep(1)
-        if await is_visible_by_path(client, ["WorldView", "NPCRangeWin"]):
-            await client.send_key(Keycode.X, 0.1)
-            await asyncio.sleep(3)
+        prompt = await is_visible_by_path(client, ["WorldView", "NPCRangeWin"])
+        emit("named_talk", target=target, prompt=prompt)
+        if not prompt:
+            _save_json(FINDER_DEAD_ENDS, sorted(set(finder_dead_ends() + [target])))
+            if flags.get("stayInWorld") and not state.get("side_quest_lock"):
+                # Nothing to do here: look for another quest now rather than after a stall.
+                state["side_quest_tried"] = 0
+                asyncio.create_task(_side_quest_instead(client))
+        await client.send_key(Keycode.X, 0.1)   # harmless without the prompt
+        await asyncio.sleep(3)
     else:
         with contextlib.suppress(Exception):
             await client.goto(where.x, where.y)   # a Go To step completes by arriving
@@ -2686,6 +2700,11 @@ async def popup_loop(client):
                     # time (user, 2026-11-26: "switch off the main quest"). Switch at once.
                     emit("objective_outside_world", objective=(await read_objective(client) or "")[:80])
                     await _side_quest_instead(client)
+                elif (activity := await tracked_quest_activity(client)) in UNDOABLE_ACTIVITIES:
+                    # A fishing, gardening, crafting or pet quest: not something the engine
+                    # plays, so it is set aside like a walled one and another is tracked.
+                    emit("activity_quest_skipped", activity=activity, objective=(await read_objective(client) or "")[:80])
+                    await _side_quest_instead(client, after_wall=True)
         if time.time() - state.get("wall_checked", 0) >= 2:
             state["wall_checked"] = time.time()
             with contextlib.suppress(Exception):
@@ -2884,6 +2903,9 @@ async def _switch_after_stall(client, objective):
     try:
         await asyncio.sleep(3)   # the loops restart first
         emit("side_quest_given_up", objective=(objective or "")[:100], stalls=stuck["count"])
+        target = arrowless_target(objective or "")
+        if target:   # if the Quest Finder sent him here, it is a dead end too
+            _save_json(FINDER_DEAD_ENDS, sorted(set(finder_dead_ends() + [target])))
         if await _side_quest_instead(client, after_wall=True):
             stuck.update(count=0, failed=False, loop_count=0)
     finally:
@@ -3204,6 +3226,23 @@ async def tracked_goal_worlds(client) -> set:
     return worlds_found
 
 
+UNDOABLE_ACTIVITIES = ("fishing", "gardening", "crafting", "pet")
+
+
+async def tracked_quest_activity(client) -> str:
+    """The tracked quest's activity type from the game's quest data ("fishing", "gardening",
+    "crafting", "pet", "spell"), or "" for an ordinary quest or when unreadable. The engine
+    plays none of those activities: the Quest Finder's Lucky Hookline gave "Catch Frost Dekoi",
+    a fishing quest, and questing could only stand there (2026-11-26 08:51Z)."""
+    with contextlib.suppress(Exception):
+        registry = await client.character_registry()
+        quest = (await (await client.quest_manager()).quest_data()).get(await registry.active_quest_id())
+        if quest is not None:
+            kind = (await quest.activity_type()).name
+            return "" if kind == "not_activity" else kind
+    return ""
+
+
 async def objective_outside_world(client) -> bool:
     """True when the tracked objective names a place that is not a zone of the world he is in."""
     here_world = worlds.world_of(await client.zone_name() or "")
@@ -3264,6 +3303,12 @@ async def _side_quest_instead(client=None, after_wall=False):
                     now = await read_objective(client) or ""
                     if now != before:
                         break
+                if picked.get("finder") and arrowless_target(now) in finder_dead_ends():
+                    # The Quest Finder points at someone who cannot be talked to (no talk
+                    # prompt next to him): Wizard City's book is used up for now.
+                    emit("quest_finder_dead_end", objective=now[:80])
+                    picked = None
+            if picked:
                 if now and now == before:
                     # The click did not change the tracked quest: no switch, so no pretending.
                     emit("side_quest_not_tracked", quest=picked["name"], objective=now[:80])
@@ -3286,6 +3331,15 @@ async def _side_quest_instead(client=None, after_wall=False):
     finally:
         state["side_quest_lock"] = False
     return False
+
+
+FINDER_DEAD_ENDS = os.path.join(os.path.dirname(args.stop), "finder-dead-ends.json")
+
+
+def finder_dead_ends() -> list:
+    """Who a "Talk To" step named but showed no talk prompt next to (2026-11-26: the Quest
+    Finder sent the wizard to Abner K. Doodle in The Commons, who had nothing to say)."""
+    return _load_json(FINDER_DEAD_ENDS, [])
 
 
 NPC_VISITS = os.path.join(os.path.dirname(args.stop), "npc-visits.json")
@@ -3407,22 +3461,59 @@ async def hunt_side_quests(client) -> bool:
     return False
 
 
+async def _book_or_finder(client) -> bool:
+    """One more look at the quest book and the Quest Finder; True when a new quest is tracked."""
+    before = await read_objective(client) or ""
+    picked = await asyncio.wait_for(quest_book.track_side_quest(client, skip=walled_quests(), skip_tracked=True), 90)
+    if not picked:
+        return False
+    await asyncio.sleep(3)
+    now = await read_objective(client) or ""
+    if picked.get("finder") and arrowless_target(now) in finder_dead_ends():
+        return False
+    return bool(now) and now != before
+
+
+HUNT_RETRY_SECONDS = 600
+
+
 async def run_side_quest_hunt(client):
-    """Questing waits while the hunt runs; it resumes on a new quest, or stops when no NPC
-    of the world's free zones has one left at this level."""
+    """Questing waits while the hunt runs and resumes on a new quest. When no NPC of the
+    world's free zones has one at this level, the engine does not stop (user, 2026-11-26: "it
+    shouldnt stop", "diagnose whats wrong and fix the issue or switch to a new side quest"):
+    it looks at the book, the Quest Finder and the NPCs again every 10 minutes, and a new
+    level opens new quests. Questing comes back on whatever ends the hunt."""
     flags["questing"] = client.questing_status = False
-    found = False
+    told = False
     try:
-        found = await hunt_side_quests(client)
-    except Exception as exc:  # noqa: BLE001
-        emit("hunt_failed", error=type(exc).__name__)
+        while state["stop"] is None:
+            found = False
+            try:
+                found = await hunt_side_quests(client)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                emit("hunt_failed", error=type(exc).__name__)
+            if found:
+                return
+            with contextlib.suppress(Exception):
+                if await client.in_battle():
+                    return
+            if not told:
+                told = True
+                emit("world_side_quests_done")
+                notify("Every side quest this world's free areas offer at this level is done or out of reach. "
+                       "Checking again every 10 minutes; a new level opens new quests.")
+            await asyncio.sleep(HUNT_RETRY_SECONDS)
+            with contextlib.suppress(Exception):
+                if await _book_or_finder(client):
+                    emit("side_quest_found_on_retry", objective=(await read_objective(client) or "")[:80])
+                    return
     finally:
         state["hunt_task"] = None
-    if found or await client.in_battle():
-        flags["questing"] = client.questing_status = True
-        return
-    notify("No quests are left in this world's free areas at this level. Questing stopped.")
-    request_stop("no quests left in this world at this level")
+        flags["questing"] = True
+        with contextlib.suppress(Exception):
+            client.questing_status = True
 
 
 async def refuse_other_world(*_args, **_kwargs):
