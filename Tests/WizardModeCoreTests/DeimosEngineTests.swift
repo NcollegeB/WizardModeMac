@@ -26,12 +26,12 @@ final class DeimosEngineTests: XCTestCase {
         XCTAssertEqual(EngineFlags(teamUpAfterLoss: true).launchArguments, ["--questing", "--combat", "--dialogue", "--team-up-after-loss"])
         XCTAssertEqual(EngineFlags(teamUpAlways: true).launchArguments, ["--questing", "--combat", "--dialogue", "--team-up-always"])
         XCTAssertFalse(EngineFlags().teamUpAlways, "Always use Team Up first is off by default")
-        XCTAssertEqual(EngineFlags(spellTraining: true).launchArguments, ["--questing", "--combat", "--dialogue", "--spell-training"],
-                       "spell training starts as a dry run")
+        XCTAssertEqual(EngineFlags(spellTraining: true).launchArguments, ["--questing", "--combat", "--dialogue", "--spell-training", "--spell-training-live"],
+                       "no dry run: the app has no dry-run switch")
         XCTAssertEqual(EngineFlags(spellTraining: true, spellTrainingDryRun: false).launchArguments,
                        ["--questing", "--combat", "--dialogue", "--spell-training", "--spell-training-live"])
-        XCTAssertEqual(EngineFlags(autoEquip: true).launchArguments, ["--questing", "--combat", "--dialogue", "--auto-equip"],
-                       "auto equip starts as a dry run")
+        XCTAssertEqual(EngineFlags(autoEquip: true).launchArguments, ["--questing", "--combat", "--dialogue", "--auto-equip", "--auto-equip-live"],
+                       "no dry run: the app has no dry-run switch")
         XCTAssertEqual(EngineFlags(autoEquip: true, autoEquipDryRun: false).launchArguments,
                        ["--questing", "--combat", "--dialogue", "--auto-equip", "--auto-equip-live"])
         XCTAssertEqual(EngineFlags(smartCombat: false).launchArguments, ["--questing", "--combat", "--dialogue", "--no-smart-combat"])
@@ -45,7 +45,7 @@ final class DeimosEngineTests: XCTestCase {
 
     func testAutoEquipIsOffAndDryByDefault() throws {
         XCTAssertFalse(EngineFlags().autoEquip)
-        XCTAssertTrue(EngineFlags().autoEquipDryRun)
+        XCTAssertFalse(EngineFlags().autoEquipDryRun)
         let older = try JSONDecoder().decode(EngineFlags.self, from: Data(#"{"questing": true, "healthGuard": false}"#.utf8))
         XCTAssertEqual(older, EngineFlags(healthGuard: false), "settings saved before auto equip existed still load, with it off")
         let text = #"{"phase": "running", "updated": 1795400000.5, "questing": true, "combat": false, "autoEquip": true, "autoEquipDryRun": true, "autoEquipNote": "Dry run: would equip Hat: Helm of Nightmares"}"#
@@ -67,7 +67,7 @@ final class DeimosEngineTests: XCTestCase {
 
     func testSpellTrainingIsOffAndDryByDefault() throws {
         XCTAssertFalse(EngineFlags().spellTraining)
-        XCTAssertTrue(EngineFlags().spellTrainingDryRun)
+        XCTAssertFalse(EngineFlags().spellTrainingDryRun)
         let older = try JSONDecoder().decode(EngineFlags.self, from: Data(#"{"questing": true, "healthGuard": false}"#.utf8))
         XCTAssertEqual(older, EngineFlags(healthGuard: false), "settings saved before spell training existed still load, with it off")
         let text = #"{"phase": "running", "updated": 1795400000.5, "questing": true, "combat": false, "spellTraining": true, "spellTrainingDryRun": true, "spellTrainingNote": "Dry run: would learn Ghoul from Malorn Ashthorn (free)"}"#
@@ -84,8 +84,8 @@ final class DeimosEngineTests: XCTestCase {
         let object = try JSONSerialization.jsonObject(with: Data(contentsOf: engine.controlFile)) as? [String: Any]
         XCTAssertEqual(object?.filter { $0.key != "combatMode" && $0.key != "travelMode" } as? [String: Bool],
                        ["questing": true, "combat": false, "dialogue": true, "sideQuests": false, "potions": true, "healthGuard": true,
-                        "restartFrozenGame": false, "teamUpAfterLoss": false, "teamUpAlways": false, "spellTraining": false, "spellTrainingDryRun": true,
-                        "autoEquip": false, "autoEquipDryRun": true, "smartCombat": true])
+                        "restartFrozenGame": false, "teamUpAfterLoss": false, "teamUpAlways": false, "spellTraining": false, "spellTrainingDryRun": false,
+                        "autoEquip": false, "autoEquipDryRun": false, "smartCombat": true])
         XCTAssertEqual(object?["combatMode"] as? String, "auto")
         XCTAssertEqual(object?["travelMode"] as? String, EngineFlags.defaultTravelMode)
         let older = try JSONDecoder().decode(EngineFlags.self, from: Data(#"{"questing": false, "combat": true, "dialogue": true, "sideQuests": true}"#.utf8))

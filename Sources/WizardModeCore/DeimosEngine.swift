@@ -43,8 +43,8 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     public init(questing: Bool = true, combat: Bool = true, dialogue: Bool = true, sideQuests: Bool = true,
                 potions: Bool = true, healthGuard: Bool = true, restartFrozenGame: Bool = false,
                 teamUpAfterLoss: Bool = false, teamUpAlways: Bool = false,
-                spellTraining: Bool = false, spellTrainingDryRun: Bool = true,
-                autoEquip: Bool = false, autoEquipDryRun: Bool = true, smartCombat: Bool = true, combatMode: String = "auto",
+                spellTraining: Bool = false, spellTrainingDryRun: Bool = false,
+                autoEquip: Bool = false, autoEquipDryRun: Bool = false, smartCombat: Bool = true, combatMode: String = "auto",
                 travelMode: String = EngineFlags.defaultTravelMode) {
         self.questing = questing; self.combat = combat; self.dialogue = dialogue; self.sideQuests = sideQuests
         self.potions = potions; self.healthGuard = healthGuard; self.restartFrozenGame = restartFrozenGame
@@ -68,14 +68,26 @@ public struct EngineFlags: Codable, Equatable, Sendable {
         teamUpAfterLoss = try values.decodeIfPresent(Bool.self, forKey: .teamUpAfterLoss) ?? false
         teamUpAlways = try values.decodeIfPresent(Bool.self, forKey: .teamUpAlways) ?? false
         spellTraining = try values.decodeIfPresent(Bool.self, forKey: .spellTraining) ?? false
-        spellTrainingDryRun = try values.decodeIfPresent(Bool.self, forKey: .spellTrainingDryRun) ?? true
+        // The dry-run switches left the app (user, 2026-11-26: not needed in a final product).
+        spellTrainingDryRun = try values.decodeIfPresent(Bool.self, forKey: .spellTrainingDryRun) ?? false
         autoEquip = try values.decodeIfPresent(Bool.self, forKey: .autoEquip) ?? false
-        autoEquipDryRun = try values.decodeIfPresent(Bool.self, forKey: .autoEquipDryRun) ?? true
+        autoEquipDryRun = try values.decodeIfPresent(Bool.self, forKey: .autoEquipDryRun) ?? false
         smartCombat = try values.decodeIfPresent(Bool.self, forKey: .smartCombat) ?? true
         let mode = try values.decodeIfPresent(String.self, forKey: .combatMode) ?? "auto"
         combatMode = EngineFlags.combatModes.contains(mode) ? mode : "auto"
         let travel = try values.decodeIfPresent(String.self, forKey: .travelMode) ?? EngineFlags.defaultTravelMode
         travelMode = EngineFlags.travelModes.contains(travel) ? travel : EngineFlags.defaultTravelMode
+    }
+
+    /// The live switch is sent only with its feature: there is no dry run in the app any more.
+    private var trainingArguments: [String] {
+        guard spellTraining else { return [] }
+        return spellTrainingDryRun ? ["--spell-training"] : ["--spell-training", "--spell-training-live"]
+    }
+
+    private var equipArguments: [String] {
+        guard autoEquip else { return [] }
+        return autoEquipDryRun ? ["--auto-equip"] : ["--auto-equip", "--auto-equip-live"]
     }
 
     /// Starting values for `Engine/engine.py`. The control file carries later changes.
@@ -84,8 +96,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
             + (sideQuests ? [] : ["--no-side-quests"]) + (potions ? [] : ["--no-potions"])
             + (healthGuard ? [] : ["--no-health-guard"]) + (restartFrozenGame ? ["--restart-frozen-game"] : [])
             + (teamUpAfterLoss ? ["--team-up-after-loss"] : []) + (teamUpAlways ? ["--team-up-always"] : [])
-            + (spellTraining ? ["--spell-training"] : []) + (spellTrainingDryRun ? [] : ["--spell-training-live"])
-            + (autoEquip ? ["--auto-equip"] : []) + (autoEquipDryRun ? [] : ["--auto-equip-live"])
+            + trainingArguments + equipArguments
             + (smartCombat ? [] : ["--no-smart-combat"]) + (combatMode == "auto" ? [] : ["--combat-mode", combatMode])
             + (travelMode == EngineFlags.defaultTravelMode ? [] : ["--travel-mode", travelMode])
     }

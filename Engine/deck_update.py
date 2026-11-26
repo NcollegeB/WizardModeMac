@@ -47,7 +47,7 @@ PAGE_LOAD_SECONDS = 5.0
 # School ids are the game's string hashes of the school names.
 SCHOOL_IDS = {2343174: "Fire", 72777: "Ice", 83375795: "Storm", 2448141: "Myth", 2330892: "Life",
               78318724: "Death", 1027491821: "Balance"}
-WATCH_SECONDS = 10.0
+WATCH_SECONDS = 600.0    # between looks at the learned spells (user, 2026-11-26: about every 10 min); a spell learned by the engine still asks for a rebuild at once
 SETTLE_SECONDS = 4.0     # after a trigger, let reward boxes and dialogue finish first
 POSTPONE_SECONDS = 15.0  # doubles with every postponement in a row, up to POSTPONE_MOST
 POSTPONE_MOST = 300.0
