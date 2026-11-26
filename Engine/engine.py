@@ -864,8 +864,24 @@ def known_travel_zones(zone):
 
 
 def display_zones():
+    """(world, zone, shown name) for the zones quests name. wizsprinter's list lacks some
+    (2026-11-26: "The Commons" and Ravenwood are not in it, so "Go To The Commons Smith in The
+    Commons" had nowhere to go); those come from the game's own files, the zone's
+    gamedata.bin display name (Deimos's entity_collision resolver)."""
     if "display_zones" not in state:
-        state["display_zones"] = worlds.parse_display_zones(navigator_data("displayZones.txt"))
+        entries = worlds.parse_display_zones(navigator_data("displayZones.txt"))
+        known = {zone for _world, zone, _name in entries}
+        zones = set()
+        for line in navigator_data("zoneMap.txt"):
+            for part in re.split(r"[;\s]+", line.strip()):
+                if "/" in part:
+                    zones.add(part)
+        for zone in sorted(zones - known):
+            with contextlib.suppress(Exception):
+                shown = zone_volumes.zone_display_name(zone)
+                if shown:
+                    entries.append((worlds.world_of(zone), zone, shown.lower()))
+        state["display_zones"] = entries
     return state["display_zones"]
 
 

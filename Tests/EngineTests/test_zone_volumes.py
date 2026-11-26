@@ -20,6 +20,10 @@ class Matching(unittest.TestCase):
 
 @unittest.skipUnless(gear_data.find_game_data(), "the game is not installed here")
 class GameFiles(unittest.TestCase):
+    def test_zone_display_names(self):
+        self.assertEqual(zone_volumes.zone_display_name("WizardCity/WC_Hub"), "The Commons")
+        self.assertTrue(zone_volumes.zone_display_name("WizardCity/WC_Ravenwood"))
+
     def test_golem_court_has_its_smith(self):
         spots = zone_volumes.volumes("WizardCity/WC_Golem_Tower")
         self.assertIn("Golem Court Smith", spots)

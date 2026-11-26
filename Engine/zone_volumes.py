@@ -87,3 +87,54 @@ def best_match(target: str, names) -> str | None:
         if all(w in have for w in want) and (best is None or len(have) < len(_words(best))):
             best = name
     return best
+
+
+_lang: dict = {}
+
+
+def lang_table(name: str, game_data: str | None = None) -> dict:
+    """key -> text of Root.wad's Locale/en-US/<name>.lang (UTF-16 lines: key, note, text)."""
+    if name in _lang:
+        return _lang[name]
+    table = {}
+    root = gear_data.find_game_data(game_data)
+    if root:
+        archive = gear_data.Wad(os.path.join(root, "Root.wad"))
+        try:
+            entry = f"Locale/en-US/{name}.lang"
+            if entry in archive.files:
+                lines = archive.read(entry).decode("utf-16", errors="ignore").splitlines()
+                for i in range(1, len(lines) - 2, 3):
+                    if lines[i]:
+                        table[lines[i]] = lines[i + 2]
+        except Exception:
+            table = {}
+        finally:
+            archive.close()
+    _lang[name] = table
+    return table
+
+
+def zone_display_name(zone: str, game_data: str | None = None) -> str | None:
+    """"The Commons" for "WizardCity/WC_Hub": the zone's own display-name token in its
+    gamedata.bin ("WizardZone_TheCommons") looked up in the game's strings. wizsprinter's
+    zone list lacks some zones a quest names (The Commons, Ravenwood)."""
+    root = gear_data.find_game_data(game_data)
+    path = os.path.join(root, wad_name(zone)) if root else None
+    if not path or not os.path.isfile(path):
+        return None
+    archive = gear_data.Wad(path)
+    try:
+        if "gamedata.bin" not in archive.files:
+            return None
+        data = archive.read("gamedata.bin")
+    except Exception:
+        return None
+    finally:
+        archive.close()
+    for token in re.findall(rb"(WizardZone[A-Za-z]*)_([A-Za-z0-9_]+)", data):
+        table, key = token[0].decode("latin-1"), token[1].decode("latin-1")
+        text = lang_table(table, game_data).get(key)
+        if text:
+            return re.sub(r"<[^>]*>", "", text).strip()
+    return None
