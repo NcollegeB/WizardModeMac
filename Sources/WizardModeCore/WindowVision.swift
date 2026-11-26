@@ -55,6 +55,8 @@ public struct WizardCardFocus: Equatable {
     }
 }
 
+public enum WizardTargetMode: String, Hashable, Sendable { case players, team, generic }
+
 public struct WizardFrame {
     public let window: WizardWindow
     public let capturedAt: Date
@@ -65,13 +67,10 @@ public struct WizardFrame {
     /// Upper-left combat HUD labels paired with their visible remaining/maximum health.
     public let enemyNameplates: [WizardTextLine]
     public let targetMode: WizardTargetMode?
-    public let questArrow: QuestArrowObservation?
     public let focusedCard: WizardCardFocus?
-    public let approachSight: VisibleApproachSight?
 
     public init(window: WizardWindow, capturedAt: Date, pixelWidth: Int, pixelHeight: Int,
-                lines: [WizardTextLine], cards: [WizardCardObservation] = [], questArrow: QuestArrowObservation? = nil,
-                focusedCard: WizardCardFocus? = nil, approachSight: VisibleApproachSight? = nil) {
+                lines: [WizardTextLine], cards: [WizardCardObservation] = [], focusedCard: WizardCardFocus? = nil) {
         self.window = window
         self.capturedAt = capturedAt
         self.pixelWidth = pixelWidth
@@ -80,9 +79,7 @@ public struct WizardFrame {
         self.cards = cards
         self.enemyNameplates = WindowVision.enemyNameplates(in: lines)
         self.targetMode = WindowVision.targetMode(in: lines)
-        self.questArrow = questArrow
         self.focusedCard = focusedCard
-        self.approachSight = approachSight
     }
 }
 
@@ -135,14 +132,8 @@ public enum WindowVision {
         let result = try analyze(image)
         guard hasInGameHUD(result.lines, image: image) else { throw WindowVisionError.unreadable }
         guard isCurrent(window) else { throw WindowVisionError.staleWindow }
-        let arrow = result.cards.isEmpty && rail(result.lines) == nil
-            ? QuestArrowVision.observe(image: image, windowID: window.id, capturedAt: capturedAt, lines: result.lines)
-            : nil
-        let sight = arrow.flatMap { VisibleApproach.sight(image: image, window: window, at: capturedAt,
-                                                         lines: result.lines, arrow: $0) }
         return .init(window: window, capturedAt: capturedAt, pixelWidth: image.width, pixelHeight: image.height,
-                     lines: result.lines, cards: result.cards, questArrow: arrow, focusedCard: result.focusedCard,
-                     approachSight: sight)
+                     lines: result.lines, cards: result.cards, focusedCard: result.focusedCard)
     }
 
     /// Reads a panel in an already verified game window, even when that panel covers the HUD.

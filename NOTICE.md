@@ -1,6 +1,6 @@
 # Upstream
 
-WizardModeMac adapts portable gameplay rules from [Deimos v3.14.1](https://github.com/Deimos-Wizard101/Deimos-Wizard101/tree/99194d7d053b011f2db36bcc2d2bf6635acb7d7e). Deimos declares GPL-3.0-only; the wizwalker and wizsprinter libraries it includes declare GPL-3.0-or-later. The accompanying LICENSE (GPL-3.0) applies to this port. Upstream contributors retain credit for their original work.
+WizardModeMac runs and builds on [Deimos v3.14.1](https://github.com/Deimos-Wizard101/Deimos-Wizard101/tree/99194d7d053b011f2db36bcc2d2bf6635acb7d7e). Deimos declares GPL-3.0-only; the wizwalker and wizsprinter libraries it includes declare GPL-3.0-or-later. The accompanying LICENSE (GPL-3.0) applies to this port. Upstream contributors retain credit for their original work.
 
 Wizard101 is a KingsIsle game. Supply your own installation through the official Mac launcher.
 

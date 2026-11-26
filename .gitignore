@@ -10,3 +10,19 @@ __pycache__/
 *.jsonl
 wm-live-shots/
 evidence/
+# What a run writes shows the player's wizard. It goes outside the clone by default; these
+# keep it out of a commit if a run folder ever points inside. Add a picture you have
+# checked with `git add -f`.
+*.png
+status.json
+control.json
+watchdog.json
+deck.json
+deck-state.json
+deck-status.json
+auto-equip.json
+gear-cache.json
+spell-training.json
+collectibles.json
+receipt.json
+trainer-route-check.txt
