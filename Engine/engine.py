@@ -1275,6 +1275,41 @@ async def go_to_named(client, objective) -> bool:
     return True
 
 
+# A search that comes back within ZONE_SEARCH_QUICK_SECONDS found nothing it could use. On
+# 2026-11-26 (10:44Z) "Practice Photomancy in Golem Court", a camera quest, restarted the search
+# every 8 s, each time with a 4,800-unit jump between the same two spots, until the client was
+# lost. A real search walks the zone for minutes, and a collect step's text changes with each
+# item ("(1 of 3)").
+ZONE_SEARCH_QUICK_SECONDS = 30
+ZONE_SEARCH_QUICK_REPEATS = 3
+
+
+async def _search_keeps_restarting(client, objective) -> bool:
+    """True once the search has come straight back ZONE_SEARCH_QUICK_REPEATS times on this step;
+    a side quest step is then dropped for another (stuck_doctor's way out)."""
+    quick = state.setdefault("zone_search_quick", {"key": None, "last": 0.0, "count": 0})
+    key, now_t = step_key(objective), time.time()
+    if quick["key"] == key and now_t - quick["last"] < ZONE_SEARCH_QUICK_SECONDS:
+        quick["count"] += 1
+    else:
+        quick.update(key=key, count=0)
+    quick["last"] = now_t
+    if quick["count"] < ZONE_SEARCH_QUICK_REPEATS:
+        return False
+    if state.get("zone_search_given_up") != key:
+        state["zone_search_given_up"] = key
+        side = bool(flags.get("stayInWorld"))
+        words = "the zone search kept coming straight back on this step" + ("; dropping it for another side quest" if side else "")
+        emit("zone_search_given_up", objective=objective[:100], searches=quick["count"] + 1)
+        record_incident("stuck", "Stuck: " + words, cause="search_loop", action="switch_side_quest" if side else "none",
+                        zone=await client.zone_name() or "", objective=objective[:120], lines=mac_adapter.last_actions())
+        notify(f"Your wizard could not work out \u201c{objective.split('<')[0].strip()[:80]}\u201d: {words}.")
+        if side and not state.get("doctor_task"):
+            state["doctor_task"] = asyncio.create_task(contained(doctor_action(
+                client, {"cause": "search_loop", "action": "switch_side_quest", "words": words}, objective)), name="search given up")
+    return True
+
+
 async def guarded_auto_collect_rewrite(self, client):
     objective = (await read_objective(client) or "").lower()
     plain_defeat = objective.startswith("defeat ") and " collect " not in objective
@@ -1301,6 +1336,9 @@ async def guarded_auto_collect_rewrite(self, client):
             # left him standing in the Commons).
             await travel_to_quest_zone(client, objective)
         await asyncio.sleep(2)
+        return
+    if await _search_keeps_restarting(client, objective):
+        await asyncio.sleep(5)
         return
     emit("zone_search", objective=objective, zone=zone)
     # Experiment and precaution in one: the losses came a second or two after a search
