@@ -258,7 +258,7 @@ class HealingAndModes(unittest.TestCase):
         self.assertEqual(b.get_mode(None).name, "auto")
 
 
-class SavesForTheBigHit(unittest.TestCase):
+class SavesForAOneShot(unittest.TestCase):
     def test_user_buried_fear_1_pip(self):
         """Live, 2026-11-26: 1 pip, Buried Fear at 200, hand of Death Traps, two Banshees (grey)
         and one Dark Sprite. The Sprite was cast (about 72); the user: saving, with a Death Trap
@@ -281,6 +281,23 @@ class SavesForTheBigHit(unittest.TestCase):
         m.incoming = 100
         p = plan(m, [foe("Golem", 350, 500)], [ft, big, small, ft])
         self.assertNotEqual(p.card.name if p.card else None, "Firecat", p.options)
+
+
+    def test_saves_for_the_cheapest_one_shot_not_the_biggest(self):
+        """User, 2026-11-26: save until a spell can one-shot the enemy, not for the biggest.
+        At 0 pips vs 150 health, trapped Ghoul (2 pips) one-shots it; Banshee (3) is not waited for."""
+        m = me(0, hp=600, max_hp=800)
+        m.incoming = 80
+        grey = lambda c: __import__("dataclasses").replace(c, ready=False)
+        p = plan(m, [foe("Skeleton", 150, 300)], [trap(), grey(ghoul()), grey(banshee()), trap()])
+        self.assertIn("3 rounds", p.reason)   # Ghoul castable in round 3; Banshee would need 4
+        p = plan(me(2, hp=600, max_hp=800), [foe("Skeleton", 150, 300)], [trap(), ghoul(), grey(banshee())])
+        self.assertEqual(said(p), ("attack", "Ghoul", "Skeleton"))
+
+    def test_no_one_shot_keeps_the_usual_look_ahead(self):
+        m = me(1, hp=600, max_hp=800)
+        p = plan(m, [foe("Golem", 2000, 2000)], [trap(), sprite(), __import__("dataclasses").replace(banshee(), ready=False)])
+        self.assertIn("2 rounds", p.reason)
 
 
 class Limits(unittest.TestCase):
