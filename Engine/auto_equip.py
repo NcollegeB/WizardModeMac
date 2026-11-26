@@ -37,7 +37,7 @@ import gear_chooser
 import gear_data
 from gear_chooser import Owned
 
-CHECK_EVERY = 15.0       # seconds between looks at the backpack's contents
+CHECK_EVERY = 600.0      # seconds between looks at the backpack's contents (user, 2026-11-26: every 15 s is excessive; about every 10 min)
 RETRY_AFTER = 300.0      # after a visit that went wrong
 MAX_FAILURES = 3         # per backpack state
 VISIT_SECONDS = 120.0    # under the engine's 180 s "nothing changed" limit

@@ -108,6 +108,29 @@ class Graph:
         return path[::-1]
 
 
+def route_hop(graph, here, target, limit):
+    """The point to hop to next along the walking route from `here` to `target`: the one
+    furthest along the route that is within `limit` of `here` (and past where he stands), or
+    None. Straight-line hops get stuck where a street winds (2026-11-26, Triton Avenue: after
+    two hops no point within 5,000 units was nearer the exit, and he walked the rest for
+    8 minutes)."""
+    if not graph.v:
+        return None
+    start, goal = graph.nearest(here), graph.nearest(target)
+    path = graph.route(start, goal)
+    if not path or len(path) < 2:
+        return None
+    best = None
+    for index, vertex in enumerate(path):
+        if index == 0:
+            continue
+        point = graph.v[vertex]
+        dx, dy, dz = point.x - here.x, point.y - here.y, point.z - here.z
+        if (dx * dx + dy * dy + dz * dz) ** 0.5 <= limit:
+            best = point
+    return best
+
+
 async def graph_for(client):
     zone = await client.zone_name()
     if zone not in _graphs:
