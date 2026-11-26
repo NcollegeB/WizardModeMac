@@ -283,10 +283,6 @@ struct EnginePanel: View {
                             OptionLabel(title: "Learn school spells", detail: "Visits the trainer when a new spell opens up",
                                         systemImage: "book.closed.fill", school: .death)
                         }
-                        Toggle(isOn: $session.flags.spellTrainingDryRun) {
-                            Text("Dry run: only report what it would learn").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
-                        }
-                        .disabled(!session.flags.spellTraining).padding(.leading, 38)
                         if session.flags.spellTraining, let note = session.status?.spellTrainingNote, !note.isEmpty {
                             Label(note, systemImage: "sparkles")
                                 .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.inkSoft)
@@ -314,10 +310,6 @@ struct EnginePanel: View {
                             OptionLabel(title: "Wear the best gear", detail: "Damage first, from what is in the backpack",
                                         systemImage: "shield.lefthalf.filled", school: .balance)
                         }
-                        Toggle(isOn: $session.flags.autoEquipDryRun) {
-                            Text("Dry run: only report what it would put on").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
-                        }
-                        .disabled(!session.flags.autoEquip).padding(.leading, 38)
                         if session.flags.autoEquip, let note = session.status?.autoEquipNote, !note.isEmpty {
                             Label(note, systemImage: "sparkles")
                                 .font(Theme.body(11.5, .medium)).foregroundStyle(Theme.inkSoft)

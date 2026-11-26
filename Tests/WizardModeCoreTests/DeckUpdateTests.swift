@@ -10,7 +10,7 @@ final class DeckUpdateTests: XCTestCase {
 
     func testDefaultsAreOffAndDryRun() throws {
         let control = try control()
-        XCTAssertEqual(control.settings(), DeckSettings(auto: false, dryRun: true))
+        XCTAssertEqual(control.settings(), DeckSettings(auto: false, dryRun: false))
         XCTAssertNil(control.status())
     }
 
@@ -28,7 +28,7 @@ final class DeckUpdateTests: XCTestCase {
 
     func testPartialOrOlderSettingsStillLoad() throws {
         let partial = try JSONDecoder().decode(DeckSettings.self, from: Data(#"{"auto": true}"#.utf8))
-        XCTAssertEqual(partial, DeckSettings(auto: true, dryRun: true), "dry run stays on unless it is switched off")
+        XCTAssertEqual(partial, DeckSettings(auto: true, dryRun: false), "no dry run unless asked for (the app has no dry-run switch)")
     }
 
     func testCardListParsing() {
