@@ -54,10 +54,6 @@ struct DeckSection: View {
                 OptionLabel(title: "Update the deck", detail: "Rebuilds it when a new spell is learned",
                             systemImage: "rectangle.stack.fill", school: .balance)
             }
-            Toggle(isOn: $session.settings.dryRun) {
-                Text("Dry run: only report the deck it would build").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
-            }
-            .padding(.leading, 38)
             TextField("Keep these cards (comma separated)", text: $session.keepField)
                 .onSubmit { session.commitKeep() }
             HStack(alignment: .firstTextBaseline) {
