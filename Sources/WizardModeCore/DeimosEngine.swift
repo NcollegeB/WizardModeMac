@@ -244,7 +244,11 @@ public struct EngineLayout: Equatable, Sendable {
                               environment: [String: String] = ProcessInfo.processInfo.environment,
                               pinnedRootFile: URL? = EngineLayout.pinnedRootFile) -> EngineLayout? {
         var environment = environment
-        if (environment["WIZARDMODE_ENGINE_ROOT"] ?? "").isEmpty, let pinnedRootFile,
+        // Only a development build (one inside a checkout's .build folder) follows the pinned
+        // checkout. An installed copy (in Applications) always runs the engine it was built
+        // with, so it keeps working when the checkout changes or is gone (user, 2026-11-26).
+        let developmentBuild = executable?.path.contains("/.build/") ?? false
+        if developmentBuild, (environment["WIZARDMODE_ENGINE_ROOT"] ?? "").isEmpty, let pinnedRootFile,
            let pinned = try? String(contentsOf: pinnedRootFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
            !pinned.isEmpty {
             environment["WIZARDMODE_ENGINE_ROOT"] = pinned
