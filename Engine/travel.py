@@ -125,9 +125,10 @@ async def walk(client, xyz, trail=None) -> str:
     """Walk to xyz along the zone's graph.
 
     Returns "arrived", "interrupted" (a duel, a loading screen or another zone), or why
-    walking could not get there ("off the graph", "no way there", "blocked"): the caller
-    then does the rest by teleport."""
+    walking could not get there ("off the graph", "no way there", "blocked", "mode changed"):
+    the caller then does the rest by teleport."""
     note = trail or (lambda *_a, **_k: None)
+    mode_at_start = current["mode"]
     zone = await client.zone_name()
     graph = await graph_for(client)
     if not graph.v:
@@ -141,6 +142,11 @@ async def walk(client, xyz, trail=None) -> str:
         return "no way there"
     blocked = 0
     for index in path + [None]:
+        if current["mode"] != mode_at_start:
+            # The user switched travel mode in the app mid-walk: a 21,000-unit walk across
+            # Cyclops Lane went on for 40 s after the switch to teleport (2026-11-26).
+            note("walk_stopped", reason="travel mode changed", mode=current["mode"])
+            return "mode changed"
         if await client.in_battle() or await client.is_loading() or await client.zone_name() != zone:
             return "interrupted"
         point = xyz if index is None else graph.v[index]

@@ -115,6 +115,22 @@ class Walking(unittest.IsolatedAsyncioTestCase):
         self.graph(wizard.zone, line_graph())
         self.assertEqual(await travel.walk(wizard, P(4000, 0)), "interrupted")
 
+    async def test_switching_mode_mid_walk_stops_the_walk(self):
+        wizard = Wizard(P(0, 0))
+        self.graph(wizard.zone, line_graph())
+        goto = wizard.goto
+
+        async def switch_after_two(x, y):
+            await goto(x, y)
+            if wizard.walks == 2:
+                travel.set_mode("jump" if travel.mode() != "jump" else "walk")
+        wizard.goto = switch_after_two
+        try:
+            self.assertEqual(await travel.walk(wizard, P(4000, 0)), "mode changed")
+            self.assertEqual(wizard.walks, 2)
+        finally:
+            travel.current["mode"] = travel.DEFAULT
+
     async def test_no_graph(self):
         wizard = Wizard(P(0, 0))
         self.graph(wizard.zone, travel.Graph([], []))
