@@ -228,4 +228,13 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(ActivityText.prettyZone("Krokotopia/KT_Interiors/KT_PalaceOfFire"), "Palace Of Fire")
         XCTAssertEqual(ActivityText.prettyZone("WizardCity/WC_Streets/WC_OldeTown"), "Olde Town")
     }
+
+    func testQuestSwitchSaysWhatAndWhy() {
+        var memory = ActivityText.Memory()
+        let line = ActivityText.describeEvent(["kind": "side_quest_instead", "quest": "Quest Finder", "now": "Talk To Boris Tallstaff in Wizard City Library",
+                                               "how": "the game's Quest Finder picked it", "was": "Talk To Professor Winthrop in Altar of Kings"], memory: &memory)
+        XCTAssertEqual(line?.title, "Switched to Quest Finder: Talk To Boris Tallstaff in Wizard City Library")
+        XCTAssertTrue(line?.detail.contains("the game's Quest Finder picked it") ?? false)
+        XCTAssertTrue(line?.detail.contains("instead of Talk To Professor Winthrop") ?? false)
+    }
 }
