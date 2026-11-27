@@ -52,6 +52,8 @@ python3 -m unittest discover -s Tests/EngineTests
 
 The engine tests run without the game. The combat tests also need the pinned Deimos sources from `prepare.sh` (or `DEIMOS_SRC` pointing at a Deimos checkout) and are skipped without them. A few tests compare against the installed game's data files and are skipped when the game is not installed.
 
+`Engine/engine.py` and `Engine/mac_adapter.py` are tested too (`Tests/EngineTests/test_engine_*.py`). Imported, the engine starts nothing: it reads its default arguments with its run files in a temporary folder, and only running the file starts it. `Tests/EngineTests/fakes/` stands in for wizwalker, Deimos's `src` and the runtime's own packages, so both files load on any machine; it is not a fake game. A test derived from `fakes.EngineTestCase` gets the real engine module and a stand-in client whose actions are recorded. Where the pinned sources are present, `test_engine_standins.py` checks every name the engine takes from wizwalker or Deimos against them, so the stand-ins cannot drift from the real thing.
+
 GitHub runs the same checks by itself (`.github/workflows/`). The engine tests run on Linux for every pull request and every push to `main`, with the pinned Deimos sources fetched so the combat tests run too. `swift build` and `swift test` run on macOS for pull requests that change the app's Swift sources, its tests or `Package.swift`, and can be started by hand from the Actions tab.
 
 ### Settings
