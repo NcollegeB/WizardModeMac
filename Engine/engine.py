@@ -782,6 +782,7 @@ async def leave_dorm(client) -> bool:
         return False
     home = await client.zone_name()
     if not at_home(home):
+        state["home_exit_fails"] = 0
         return False
     dorm_fails = state.get("dorm_fails", 0)
     if time.time() - state.get("dorm_seen", 0) > 120:
@@ -818,11 +819,13 @@ async def leave_dorm(client) -> bool:
     if door is not None:
         arrived = await spell_training.Game(client).through_door(door["spot"], home, start)
     if left_home(arrived):
-        state["dorm_fails"] = 0
+        state["dorm_fails"] = state["home_exit_fails"] = 0
         PLACES.learn_home_exit(home, arrived)
         return True
     state["dorm_fails"] = dorm_fails + 1
-    emit("leaving_dorm_failed", failures=state["dorm_fails"], zone=home,
+    # Not reset by the home teleport above: the stall check counts these (stuck_policy.home_exit_reason).
+    state["home_exit_fails"] = state.get("home_exit_fails", 0) + 1
+    emit("leaving_dorm_failed", failures=state["dorm_fails"], in_a_row=state["home_exit_fails"], zone=home,
          why="no door out of home is known" if door is None else "still at home")
     if door is None and not state.get("home_exit_told"):
         state["home_exit_told"] = True
@@ -3087,7 +3090,8 @@ async def watch_for_stall(client, now):
         state["progress_at"] = state["quest_progress_at"] = state["objective_since"] = clock
         return
     late = quest_holds.overdue(clock)
-    if quest_holds and not late:
+    stuck_home = stuck_policy.home_exit_reason(state.get("home_exit_fails", 0))
+    if quest_holds and not late and not stuck_home:
         # A pause within its limit is expected (the hunt between rounds, a trip to another
         # world): its limit is the watch meanwhile, and the quest clocks start when it ends.
         state["progress_at"] = state["quest_progress_at"] = state["objective_since"] = clock
@@ -3095,10 +3099,12 @@ async def watch_for_stall(client, now):
     idle = clock - state.setdefault("progress_at", clock)
     circling = clock - state.setdefault("quest_progress_at", clock)
     looping = clock - state.setdefault("objective_since", clock)
-    reason = (holds.overdue_reason(late, clock) if late
-              else stuck_policy.stuck_reason(idle, circling, looping, flags["questing"]))
+    reason = stuck_home or (holds.overdue_reason(late, clock) if late
+                            else stuck_policy.stuck_reason(idle, circling, looping, flags["questing"]))
     if reason is None:
         return
+    if stuck_home:
+        state["home_exit_fails"] = 0   # counted afresh for the next stall
     if late:
         # Past its limit: the pause is ended (its task stopped), and the stall is handled below
         # like any other: incident, diagnosis, the way out that fits, restarted loops.

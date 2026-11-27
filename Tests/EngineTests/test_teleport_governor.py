@@ -457,6 +457,27 @@ class Choosing(unittest.TestCase):
         landed = gov.Attempt(zone=STREET, landed="missed")
         self.assertEqual(self.choose(P(5000, 0), purpose="door", attempt=landed).kind, gov.DONE, "ending a move is not a move")
 
+    def test_old_refusals_never_turn_an_indoor_move_into_a_walk(self):
+        # 2026-11-27 08:11-10:22Z: twelve refusals at the dorm's door; every try to leave walked,
+        # the walk could not start ("off the graph"), and he stayed home for two hours.
+        tried = gov.Attempt(zone=ROOM, step=False)   # the straight walk to the door's front did not get there
+        step = self.choose(P(900, 0), zone=ROOM, indoors=True, refusals_near=12, attempt=tried)
+        self.assertEqual(step.kind, gov.JUMP)
+        step = self.choose(P(900, 0), zone=ROOM, indoors=True, refusals_near=12)
+        self.assertEqual(step.kind, gov.STEP, "a short move indoors is still walked straight first")
+        # No walk along a graph indoors, in any mode, cooling or not: "off the graph" there means teleport.
+        for mode in travel.MODES:
+            for cooling in (False, True):
+                ledger = gov.Ledger()
+                ledger.see_zone(ROOM, self.now - 100)
+                if cooling:
+                    ledger.refused(None, self.now - 15)
+                for distance in (900, 2500, 9000):
+                    attempt = gov.Attempt(zone=ROOM, step=False, zone_map=gov.ZoneMap())
+                    step = gov.choose(facts(zone=ROOM, indoors=True, refusals_near=12), P(distance, 0), "move", mode,
+                                      ledger, self.now, attempt)
+                    self.assertNotEqual(step.kind, gov.WALK, (mode, cooling, distance, step))
+
     def test_the_cool_down(self):
         self.ledger.refused(P(9000, 0), self.now - 11)
         step = self.choose(P(5000, 0), mode="jump")

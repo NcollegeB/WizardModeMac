@@ -105,7 +105,9 @@ LIMITS = {
                           "far west lost the client on 2026-11-24, 11-25 and 11-26 08:03Z, the jump refused 4 s before."),
     "refusals_before_walking": Limit(2.0, "refusals", "Near this many remembered refusals the wizard walks there instead. One "
                                      "snap-back in a busy hub is not a pattern: one in The Commons made every trip there walk, "
-                                     "straight back through the Nightside portal (2026-11-26 09:10Z)."),
+                                     "straight back through the Nightside portal (2026-11-26 09:10Z). Never indoors: a "
+                                     "room is smaller than refused_near and has no paths, so twelve refusals at the dorm's "
+                                     "door kept him home for two hours (2026-11-27 08:11Z)."),
     "refused_walk_from": Limit(600.0, "units", "...for moves longer than this; shorter ones are not worth a walk around."),
     "target_cell": Limit(200.0, "units", "Size of the grid a target is filed under for refusal counts."),
     "target_failures": Limit(2.0, "failures", "A target refused, pulled back or out of reach this many times..."),
@@ -561,7 +563,13 @@ def _choose(facts, target, purpose, mode, ledger, now, attempt) -> Step:
             return Step(DONE, "walked")
 
     # Near places where the game refused jumps before: walk around them, never jump there.
-    if facts.refusals_near >= limit("refusals_before_walking") and distance > limit("refused_walk_from"):
+    # Not indoors: a room is smaller than refused_near and has no paths to walk, so remembered
+    # refusals there stopped every move. On 2026-11-27 (08:11-10:22Z) twelve refusals left at the
+    # dorm's door from the night before turned each try to leave into a walk that could not start
+    # ("off the graph"), and he stayed home for two hours. Indoors a move teleports, under the
+    # cool-down and the other rules.
+    if (facts.refusals_near >= limit("refusals_before_walking") and distance > limit("refused_walk_from")
+            and not facts.indoors):
         if attempt.walk is None:
             return Step(WALK, "the game refused a jump near here before", avoid_doors=True)
         if attempt.walk != "door in the way":
