@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import probe_setup  # noqa  (puts Engine/ on the import path)
 import bootstrap  # noqa
 import mac_adapter
+import travel
 from wizwalker import XYZ, Keycode, utils
 from wizwalker.client import Client
 from src.utils import click_window_by_path
@@ -90,7 +91,7 @@ async def main():
             return
         mac_adapter.PLACE_DIRECTLY = mode == "place"
         if mode == "hop":
-            mac_adapter.MAX_TELEPORT_HOP = 1500.0  # the user's idea: many short jumps instead of one long one
+            travel.set_mode("hops")  # the user's idea: many short jumps instead of one long one (teleport_governor's hop_reach)
         zone, vertices = await mac_adapter._zone_vertices(c)
         print("attached", zone, "vertices", len(vertices), "mode", mode, flush=True)
         started = time.time()
