@@ -3,6 +3,7 @@ small made-up logs written the way the engine and the app write them.
 
 Run: python3 -m unittest discover -s Tests/EngineTests
 """
+import ast
 import calendar
 import io
 import json
@@ -628,6 +629,19 @@ class CommandLine(Folder):
         sr.markdown(data)
 
 
+def trail_kinds(source):
+    """Every word the first argument of a trail(...) call can be, including both sides of
+    trail("door_blocked" if door else "teleport_blocked", ...)."""
+    kinds = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Call) and node.args:
+            name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+            if name in ("trail", "_trail"):
+                kinds.update(part.value for part in ast.walk(node.args[0])
+                             if isinstance(part, ast.Constant) and isinstance(part.value, str))
+    return kinds
+
+
 class Contract(unittest.TestCase):
     """The scorecard reads what the engine logs today. A renamed event or flight recorder line
     fails here instead of reading as zero in the next report."""
@@ -656,9 +670,9 @@ class Contract(unittest.TestCase):
         for path in sorted(os.listdir(os.path.join(ROOT, "Engine"))):
             if path.endswith(".py"):
                 with open(os.path.join(ROOT, "Engine", path), encoding="utf-8") as f:
-                    written.update(re.findall(r'trail\(\s*"([a-z_]+)"', f.read()))
+                    written |= trail_kinds(f.read())
         written |= {"world_busy", "world_idle"}   # world_state: "world_" + ("idle" or "busy")
-        missing = sorted(sr.KEPT_KINDS - sr.RULEBOOK_TRAIL - sr.LEGACY_TRAIL - written)
+        missing = sorted(sr.KEPT_KINDS - sr.LEGACY_TRAIL - written)
         self.assertEqual(missing, [], "mac_adapter no longer writes these; update soak_report.py")
 
     def test_no_shutil(self):
