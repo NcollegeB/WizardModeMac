@@ -977,6 +977,7 @@ class _Hands:
             reason = await world_state.sample(client)
             facts.scene = reason if reason in world_state.SCENES else None
             facts.scene_quiet = world_state.scene_quiet_for()
+            facts.duel_quiet = world_state.duel_quiet_for()
             facts.loading_ended = world_state.loading_ended_at()
         with contextlib.suppress(Exception):
             facts.refusals_near = refusals_near(zone, target)

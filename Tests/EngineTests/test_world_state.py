@@ -92,7 +92,7 @@ class Waiting(unittest.IsolatedAsyncioTestCase):
         self.trail = []
         world_state.configure(trail=lambda kind, **data: self.trail.append((kind, data)))
         world_state._seen.update(reason="not sampled", busy_at=time.time(), sampled_at=0.0, since=time.time(), scene_at=None,
-                                 loading_ended=0.0)
+                                 loading_ended=0.0, duel_ended=None)
 
     async def test_settled_needs_a_quiet_stretch(self):
         client = Client()
@@ -151,6 +151,19 @@ class Waiting(unittest.IsolatedAsyncioTestCase):
         client.world._children.remove(door)
         await world_state.sample(client)
         self.assertAlmostEqual(world_state.loading_ended_at(), time.time(), delta=1)
+
+    async def test_the_end_of_a_duel_is_remembered(self):
+        # 2026-11-27 11:23Z: a jump in the same millisecond a duel ended was refused, and the
+        # client was lost 5 s later. The rulebook holds teleports for a moment after one.
+        client = Client()
+        await world_state.sample(client)
+        self.assertEqual(world_state.duel_quiet_for(), float("inf"), "no duel seen yet")
+        client.battle = True
+        await world_state.sample(client)
+        self.assertEqual(world_state.duel_quiet_for(), float("inf"), "still in it")
+        client.battle = False
+        await world_state.sample(client)
+        self.assertLess(world_state.duel_quiet_for(), 1)
 
     async def test_the_default_waits_are_the_rulebooks(self):
         import teleport_governor

@@ -40,7 +40,7 @@ SAMPLE_FRESH_SECONDS = 3.0
 # rulebook (teleport_governor: scene_quiet, scene_wait).
 
 _seen = {"reason": "not sampled", "busy_at": time.time(), "sampled_at": 0.0, "since": time.time(), "scene_at": None,
-         "loading_ended": 0.0}
+         "loading_ended": 0.0, "duel_ended": None}
 _hooks = {"trail": None}
 
 
@@ -126,6 +126,8 @@ async def sample(client):
                lasted=round(now - _seen["since"], 1), **details)
         if _seen["reason"] == "loading":
             _seen["loading_ended"] = now
+        if _seen["reason"] == "duel":
+            _seen["duel_ended"] = now
         _seen.update(reason=reason, since=now)
     return reason
 
@@ -149,6 +151,13 @@ def scene_quiet_for() -> float:
     just before a teleport was asked for still counts (2026-11-26 09:45Z: the jump 2 s after
     a dialogue was asked for when the dialogue was already gone, and it was refused)."""
     return float("inf") if _seen["scene_at"] is None else time.time() - _seen["scene_at"]
+
+
+def duel_quiet_for() -> float:
+    """Seconds since a sample last saw a duel end; infinite when none was seen. The rulebook
+    holds teleports for a few seconds after (teleport_governor: duel_quiet): a jump made in the
+    same millisecond a duel ended was refused and the client was lost (2026-11-27 11:23Z)."""
+    return float("inf") if _seen["duel_ended"] is None else time.time() - _seen["duel_ended"]
 
 
 async def settled(client, quiet=UI_QUIET_SECONDS) -> bool:
