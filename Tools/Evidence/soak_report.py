@@ -139,7 +139,9 @@ INPUT_KINDS = frozenset({"key", "click", "teleport", "hop", "walk", "walk_in", "
 WORLD_BUSY = frozenset({"world_busy", "world_idle"})
 KEPT_KINDS = (WALKED_INSTEAD | HELD_BACK | JUMPED | GATE_REFUSED | INPUT_KINDS | WORLD_BUSY
               | {"teleport", "teleport_snapped_back", "teleport_outcome", "hop_refused"})
-# A line only older builds wrote.
+# Lines only the teleport rulebook writes (merged in #41, taken back out in #59 until it returns),
+# and one only older builds wrote. Logs from either build can be in the run folder.
+RULEBOOK_TRAIL = frozenset({"teleport_outcome", "hop_refused", "hops_walked"})
 LEGACY_TRAIL = frozenset({"refused_after_stop"})
 
 # Fields that hold text read from the game's windows: names of the wizard and of other players

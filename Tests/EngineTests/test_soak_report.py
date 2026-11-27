@@ -672,7 +672,7 @@ class Contract(unittest.TestCase):
                 with open(os.path.join(ROOT, "Engine", path), encoding="utf-8") as f:
                     written |= trail_kinds(f.read())
         written |= {"world_busy", "world_idle"}   # world_state: "world_" + ("idle" or "busy")
-        missing = sorted(sr.KEPT_KINDS - sr.LEGACY_TRAIL - written)
+        missing = sorted(sr.KEPT_KINDS - sr.RULEBOOK_TRAIL - sr.LEGACY_TRAIL - written)
         self.assertEqual(missing, [], "mac_adapter no longer writes these; update soak_report.py")
 
     def test_no_shutil(self):
