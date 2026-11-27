@@ -444,6 +444,13 @@ async def _wait_until_settled(client):
     zone = await client.zone_name()
     if zone != _settle["zone"]:
         _settle.update(zone=zone, since=time.time())
+    with contextlib.suppress(Exception):
+        import world_state
+        # A zone change no teleport saw: a door walked through. On 2026-11-26 (11:00Z) he
+        # walked out of a Unicorn Way house, still "in" Unicorn Way as far as the teleports
+        # knew. A 6,951-unit jump 1.5 s after the loading screen ended was undone, and the
+        # client was lost.
+        _settle["since"] = max(_settle["since"], world_state.loading_ended_at())
     while time.time() - _settle.get("refused", 0.0) < REFUSED_HOLD_SECONDS:
         if await client.in_battle():
             break
@@ -588,7 +595,16 @@ async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
                     return  # a duel or a door took over; the caller looks again afterwards
                 landed = await self.body.position()
                 if landed.distance(hop) > 300:
-                    break  # this hop was refused; do not keep trying from a stale position
+                    # This hop was refused; do not keep trying from a stale position. It is
+                    # remembered like a snap-back, at the hop and at the goal: on 2026-11-26
+                    # (10:56Z, Unicorn Way) the same 4,800-unit hop toward a goal 16,000 units
+                    # off was refused six times in 25 s, each retry aimed a few hundred units
+                    # apart so none counted as the same target, and the client was lost.
+                    trail("hop_refused", to=_short(hop), goal=_short(xyz))
+                    with contextlib.suppress(Exception):
+                        remember_refusal(zone, hop)
+                        remember_refusal(zone, xyz)
+                    break
                 current = landed
     except Exception:
         pass  # any trouble planning hops falls back to the plain teleport
@@ -602,6 +618,8 @@ async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
             # could not be chained end in one jump, as long as that is within the server's reach.)
             trail("teleport_too_far", distance=round(here.distance(xyz)), to=_short(xyz))
             _note_refusal(xyz)
+            with contextlib.suppress(Exception):
+                remember_refusal(await self.zone_name(), xyz)   # the next try near here walks
             return
     with contextlib.suppress(Exception):
         await remember_ground_near(self, xyz)

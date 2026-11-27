@@ -121,8 +121,15 @@ async def sample(client):
     if reason != _seen["reason"]:
         _trail("world_" + ("idle" if reason is None else "busy"), reason=reason, was=_seen["reason"],
                lasted=round(now - _seen["since"], 1), **details)
+        if _seen["reason"] == "loading":
+            _seen["loading_ended"] = now
         _seen.update(reason=reason, since=now)
     return reason
+
+
+def loading_ended_at() -> float:
+    """When the last loading screen ended (0 if none was seen)."""
+    return _seen.get("loading_ended", 0.0)
 
 
 def quiet_for() -> float:
