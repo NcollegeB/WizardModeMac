@@ -20,8 +20,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import probe_setup  # noqa  (puts Engine/ on the import path)
 import bootstrap  # noqa
 import mac_adapter
-import teleport_governor
-import travel
 from wizwalker import XYZ, Keycode, utils
 from wizwalker.client import Client
 from src.utils import click_window_by_path
@@ -155,10 +153,7 @@ async def walk(c, graph, target):
 
 
 async def teleport(c, target, limit):
-    # Through the engine's own rulebook (teleport_governor), with this leg's longest single teleport.
-    longest = "jump_reach" if limit >= JUMP_LIMIT else "hop_reach"
-    travel.set_mode("jump" if longest == "jump_reach" else "hops")
-    teleport_governor.set_limit(longest, limit)
+    mac_adapter.MAX_TELEPORT_HOP = limit
     before = counted["teleports"]
     await c.teleport(target)
     return counted["teleports"] - before, 0
@@ -260,15 +255,14 @@ async def main():
             return
         state["zone"] = zone
         if HOP_PAUSE is not None:
-            teleport_governor.set_limit("gap", HOP_PAUSE)
+            mac_adapter._HOP_SETTLE_SECONDS = HOP_PAUSE
         # He has stood in this zone for a while; the 20 s hold after a zone change is not for here.
-        ledger = teleport_governor.LEDGER
-        ledger.zone, ledger.zone_since = zone, time.time() - teleport_governor.limit("zone_settle")
+        mac_adapter._settle.update(zone=zone, since=time.time() - mac_adapter.ZONE_SETTLE_SECONDS)
         from src.teleport_math import load_wad, parse_nav_data
         wad = await load_wad(zone)
         vertices, edges = parse_nav_data(await wad.get_file("zone.nav"))
         graph = Graph(vertices, edges)
-        print(f"attached zone={zone} vertices={len(vertices)} main_part={len(graph.main)} seed={SEED} hop={HOP} only={ONLY} hop_pause={teleport_governor.limit('gap')}", flush=True)
+        print(f"attached zone={zone} vertices={len(vertices)} main_part={len(graph.main)} seed={SEED} hop={HOP} only={ONLY} hop_pause={mac_adapter._HOP_SETTLE_SECONDS}", flush=True)
         # Start on the graph: the nearest walkable point, walked to.
         here = await c.body.position()
         await walk(c, graph, graph.v[graph.nearest(here, graph.main)])

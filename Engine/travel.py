@@ -4,19 +4,17 @@ The user picks it in the app (2026-11-25: "maybe we can have a toggle for walkin
 teleporting"). Teleporting is what they prefer; walking is there for when teleports
 cost too many clients.
 
-- "jump": one teleport straight onto the target, up to the rulebook's jump_reach; the
-          server undoes longer ones, so they are refused before they are made.
-- "hops": teleports of at most hop_reach along the zone's walking route, never back to a
-          place the same move has been, the last one onto the target; what the hops cannot
-          get closer to is walked.
+- "jump": one teleport straight onto the target. The server undoes jumps much past
+          FARTHEST_JUMP, so longer ones are refused before they are made.
+- "hops": teleports of at most HOP_UNITS along the zone's navigation points, each one
+          closer to the target and never past it, the last one onto the target.
 - "walk": on foot along the zone's navigation graph. Where the graph has no way there, or
-          walls stop him twice, the rest is done in short hops (long jumps lost the client
-          on 2026-11-26).
+          walls stop him twice, the rest is done in short hops 3 s apart (long jumps lost
+          the client on 2026-11-26).
 
-Every limit on teleports (how far, how often, when to walk instead) is in the rulebook,
-teleport_governor.py; this module keeps the mode, the zone's navigation graph and the walk.
-Doors between zones are handled by the rulebook's walk-in, and questing's transit follows
-the same choice (engine.walking_teleport).
+A move shorter than WALK_FROM (a lift out of the ground, a step onto an NPC) is always a
+teleport. Doors between zones are handled by the caller (mac_adapter's walk-in), and
+questing's transit follows the same choice (engine.walking_teleport).
 """
 from __future__ import annotations
 
@@ -28,6 +26,9 @@ MODES = ("jump", "hops", "walk")
 # from the last jump, lost 1 client in about 170 jumps on 2026-11-25; walking lost none and
 # stays one click away in the app.
 DEFAULT = "hops"
+HOP_UNITS = 1500.0
+FARTHEST_JUMP = 10000.0
+WALK_FROM = 300.0      # nearer than this a move is always a teleport
 ARRIVED = 200.0
 OFF_GRAPH = 1500.0     # farther than this from every navigation point, walking is not tried
 BLOCKED_IN_A_ROW = 2
@@ -48,6 +49,25 @@ def mode() -> str:
     return current["mode"]
 
 
+def final_jump_limit(hop_limit: float) -> float:
+    """How far the one plain jump at the end of a teleport may go.
+
+    In jump mode, up to the server's reach (with the old 20% slack). In hops and walk mode,
+    at most two hops: when no chain of hops gets closer, the jump used to go up to 12,000
+    units anyway, the size that lost the client in Triton (2026-11-25, PR #25). Refusing
+    leaves him in place, and the stuck handling takes over."""
+    if hop_limit >= FARTHEST_JUMP:
+        return FARTHEST_JUMP * 1.2
+    return hop_limit * 2
+
+
+def hop_limit() -> float:
+    """The longest single teleport the current mode allows."""
+    # Walk mode's fallback hops short too: on 2026-11-26 (01:30Z) walking found no way across
+    # Triton Avenue and the fallback went in two 9,900-unit jumps; the second lost the client.
+    return FARTHEST_JUMP if current["mode"] == "jump" else HOP_UNITS
+
+
 def flat(a, b) -> float:
     return ((a.x - b.x) ** 2 + (a.y - b.y) ** 2) ** 0.5
 
@@ -63,13 +83,8 @@ class Graph:
                 self.links[a].add(b)
                 self.links[b].add(a)
 
-    def nearest(self, xyz, height=False):
-        """The index of the point nearest xyz, by x and y (or in 3D with height=True)."""
-        if not self.v:
-            return None
-        if height:
-            return min(range(len(self.v)), key=lambda i: flat(self.v[i], xyz) ** 2 + (self.v[i].z - xyz.z) ** 2)
-        return min(range(len(self.v)), key=lambda i: flat(self.v[i], xyz))
+    def nearest(self, xyz):
+        return min(range(len(self.v)), key=lambda i: flat(self.v[i], xyz)) if self.v else None
 
     def route(self, start, goal):
         """Shortest chain of point indexes from start to goal, or None if they do not connect."""
@@ -93,17 +108,15 @@ class Graph:
         return path[::-1]
 
 
-def route_hop(graph, here, target, limit, avoid=None):
+def route_hop(graph, here, target, limit):
     """The point to hop to next along the walking route from `here` to `target`: the one
     furthest along the route that is within `limit` of `here` (and past where he stands), or
     None. Straight-line hops get stuck where a street winds (2026-11-26, Triton Avenue: after
     two hops no point within 5,000 units was nearer the exit, and he walked the rest for
-    8 minutes). Points for which `avoid(point)` is true are passed over. The route starts and
-    ends at the points nearest in height too: Triton Avenue has streets 2,000 units under
-    others, and the nearest point by x and y alone can be on the wrong one."""
+    8 minutes)."""
     if not graph.v:
         return None
-    start, goal = graph.nearest(here, height=True), graph.nearest(target, height=True)
+    start, goal = graph.nearest(here), graph.nearest(target)
     path = graph.route(start, goal)
     if not path or len(path) < 2:
         return None
@@ -113,7 +126,7 @@ def route_hop(graph, here, target, limit, avoid=None):
             continue
         point = graph.v[vertex]
         dx, dy, dz = point.x - here.x, point.y - here.y, point.z - here.z
-        if (dx * dx + dy * dy + dz * dz) ** 0.5 <= limit and not (avoid and avoid(point)):
+        if (dx * dx + dy * dy + dz * dz) ** 0.5 <= limit:
             best = point
     return best
 

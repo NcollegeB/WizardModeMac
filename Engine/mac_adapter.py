@@ -20,9 +20,8 @@ below are, in order of the file:
 5. CombatParticipant gained eight bytes on newer client builds; offsets are shifted
    when the layout is detected.
 6. Modifier keys stuck down in the runtime are released.
-7. Every move of the wizard goes through one rulebook (teleport_governor.py): walked,
-   hopped along the zone's navigation points, jumped, held or refused, spaced in time,
-   never into a loading screen, a duel or a playing scene, and a refused target is left alone.
+7. Teleports: in hops along the zone's navigation points, spaced in time, never into
+   a loading screen, a duel or a playing scene, and a refused target is left alone.
 8. A real ground height when the client's ground query fails, and teleports applied
    by a walk-key tap instead of rewriting running code.
 9. Keys and clicks to a client that died time out instead of hanging the engine.
@@ -375,18 +374,14 @@ def release_stuck_modifiers(game_is_foreground: bool, background_seconds: float 
             _modifier_down_since.pop(key, None)
     return released
 
-# --- 7. every move goes through one rulebook ------------------------------------------
+# --- 7. long teleports go in hops ------------------------------------------------
 #
 # Measured on the live client: one teleport of up to about 12,000 units is accepted,
 # 16,000 and more is silently undone. Upstream reaches far targets with its collision
 # teleport, which needs numpy and shapely and is not available in this runtime; its
-# navmap fallback then tries the same too-far point forever. Here a far move goes in hops
-# over the zone's own navigation vertices (walkable points from zone.nav), each within
-# range and each closer to the target; short moves are walked; and nothing goes into a
-# loading screen, a duel, a playing scene, a place the game refused, or on the heels of
-# another teleport. What may go, when and how far is decided in one place,
-# teleport_governor.py, whose LIMITS table holds every limit with the incident behind it.
-# This section and the wrapper in section 10 bind it to the game.
+# navmap fallback then tries the same too-far point forever. Here a far teleport is
+# split into hops over the zone's own navigation vertices (walkable points from
+# zone.nav), each within range and each strictly closer to the target.
 
 import asyncio
 import contextlib
@@ -394,9 +389,18 @@ import contextlib
 from wizwalker.client import Client
 
 import lifecycle
-import teleport_governor
 import travel
 
+MAX_TELEPORT_HOP = travel.FARTHEST_JUMP   # the longest single jump; the engine sets it from the travel mode
+FARTHEST_JUMP = travel.FARTHEST_JUMP      # the server undoes jumps much longer than this
+# 3 s between hops, not 1. The 2026-11-25 trial in the Commons: hops 1 s apart lost the client
+# three times in 31 hops; hops 3 s apart, 131 hops without a loss (Tools/Probes/probe_travel.py).
+_HOP_SETTLE_SECONDS = 3.0
+# A chain of hops (a trip longer than one jump) uses hops of at most this length, in every
+# travel mode. Two ~9,900-unit hops 3 s apart lost the client twice (2026-11-26 01:30Z in
+# Triton Avenue, and 07:42:57Z leaving Firecat Alley in Teleport mode). A single jump up to
+# the mode's limit is unchanged.
+CHAIN_HOP_UNITS = 5000.0
 _nav_vertices = {}
 _direct_teleport = Client.teleport
 
@@ -412,6 +416,57 @@ async def _zone_vertices(client):
         except Exception:
             _nav_vertices[zone] = []
     return zone, _nav_vertices[zone]
+
+
+# 20 s, not 3: a teleport often lands on a zone door (the navigator's do by design), and a
+# zone change within seconds of the previous one is refused by the server; the client then
+# hangs or dies (2026-11-24 05:32Z: door of Ravenwood 8 s after arriving).
+ZONE_SETTLE_SECONDS = 20.0
+REFUSED_HOLD_SECONDS = 8.0
+TELEPORT_GAP_SECONDS = 3.0  # rapid teleports in a row are what costs clients (see _HOP_SETTLE_SECONDS)
+_settle = {"zone": None, "since": 0.0, "last": 0.0}
+
+
+async def _wait_until_settled(client):
+    """No teleport while a zone loads, in its first seconds, or right on the heels of another.
+
+    Unproven as a cause, but several client deaths on 2026-11-22 came within seconds of
+    entering a zone with teleports already going.
+    """
+    for _ in range(120):
+        if not await client.is_loading():
+            break
+        await asyncio.sleep(0.25)
+    else:
+        # Still loading after 30 s. Moving him now, by any method, is how a zone change got
+        # stuck on its loading screen for good (2026-11-25, Ravenwood's door).
+        return False
+    zone = await client.zone_name()
+    if zone != _settle["zone"]:
+        _settle.update(zone=zone, since=time.time())
+    while time.time() - _settle.get("refused", 0.0) < REFUSED_HOLD_SECONDS:
+        if await client.in_battle():
+            break
+        await asyncio.sleep(0.25)
+    wait = max(_settle["since"] + ZONE_SETTLE_SECONDS, _settle["last"] + TELEPORT_GAP_SECONDS) - time.time()
+    if wait > 0:
+        await asyncio.sleep(wait)
+    _settle["last"] = time.time()
+    return not await client.is_loading()
+
+
+async def _walkable_near(client, xyz):
+    """The zone's navigation point nearest to LAST_STRETCH away from xyz (250 to 900 away)."""
+    with contextlib.suppress(Exception):
+        _zone, vertices = await _zone_vertices(client)
+        candidates = []
+        for v in vertices:
+            flat = ((v.x - xyz.x) ** 2 + (v.y - xyz.y) ** 2) ** 0.5
+            if 250 <= flat <= 900 and abs(v.z - xyz.z) < 300:
+                candidates.append((abs(flat - LAST_STRETCH), v))
+        if candidates:
+            return min(candidates, key=lambda c: c[0])[1]
+    return None
 
 
 async def _door_prompt(client):
@@ -434,6 +489,134 @@ async def _door_prompt(client):
     except Exception:
         pass
     return None
+
+
+# A jump the server pulled back, or one that could not be made, must not simply be asked
+# for again: the same target is refused for a while after two failures.
+SNAP_BACK_BLOCK_SECONDS = 120.0
+_last_jump = {"start": None, "target": None, "at": 0.0}
+_refused_targets = {}
+_scene_skips = {"at": 0.0}  # when a teleport last stood down for a scene
+
+
+def _target_key(xyz):
+    return (round(xyz.x / 200), round(xyz.y / 200))
+
+
+def _note_refusal(xyz):
+    count, _ = _refused_targets.get(_target_key(xyz), (0, 0.0))
+    _refused_targets[_target_key(xyz)] = (count + 1, time.time())
+
+
+async def _teleport_in_hops(self, xyz, yaw=None, **kwargs):
+    with contextlib.suppress(Exception):
+        # Was the previous jump undone? He is back where it started and not where it went.
+        if _last_jump["target"] is not None and time.time() - _last_jump["at"] < 30:
+            here = await self.body.position()
+            if here.distance(_last_jump["start"]) < 300 and here.distance(_last_jump["target"]) > 600:
+                trail("teleport_snapped_back", to=_short(_last_jump["target"]))
+                _note_refusal(_last_jump["target"])
+                remember_refusal(await self.zone_name(), _last_jump["target"])
+            _last_jump["target"] = None
+        count, when = _refused_targets.get(_target_key(xyz), (0, 0.0))
+        if count >= 2 and time.time() - when < SNAP_BACK_BLOCK_SECONDS:
+            trail("teleport_blocked", to=_short(xyz), failures=count)
+            await asyncio.sleep(2)  # callers loop on this; do not let them spin
+            return
+        if count and time.time() - when >= SNAP_BACK_BLOCK_SECONDS:
+            _refused_targets.pop(_target_key(xyz), None)
+    settled = True
+    with contextlib.suppress(Exception):
+        settled = await _wait_until_settled(self)
+    if not settled:
+        trail("teleport_skipped", reason="still loading")
+        return
+    with contextlib.suppress(Exception):
+        if await self.in_battle():
+            trail("teleport_skipped", reason="in a duel")
+            return
+    # Not while the game plays a conversation or a cinematic: the client was lost to the
+    # first teleport after Bartleby's scene (2026-11-25 11:50:02Z), made while it still ran.
+    scene = None
+    with contextlib.suppress(Exception):
+        import world_state
+        scene = await world_state.wait_out_scene(self)
+    if scene:
+        _scene_skips["at"] = time.time()
+        trail("teleport_skipped", reason=f"{scene} still playing")
+        return
+    with contextlib.suppress(Exception):
+        zone_now = await self.zone_name()
+        here_now = await self.body.position()
+        if here_now.distance(xyz) > 600 and near_refusal(zone_now, xyz):
+            import travel
+            trail("teleport_avoided", reason="the game refused a jump near here before", to=_short(xyz))
+            doors = []
+            with contextlib.suppress(Exception):
+                import zone_volumes
+                for name, (cx, cy, _cz) in zone_volumes.volumes(zone_now).items():
+                    if zone_volumes.is_door_name(name) and ((cx - xyz.x) ** 2 + (cy - xyz.y) ** 2) ** 0.5 > 500:
+                        doors.append((cx, cy, 260.0))
+            outcome = await asyncio.wait_for(travel.walk(self, xyz, trail, doors), 180)
+            trail("walked", outcome=outcome, at=_short(await self.body.position()), to=_short(xyz))
+            if outcome != "door in the way":
+                return None
+            # Walking would change zones on the way: teleport after all.
+    try:
+        current = await self.body.position()
+        if current.distance(xyz) > MAX_TELEPORT_HOP:
+            zone, vertices = await _zone_vertices(self)
+            for _ in range(16):
+                remaining = current.distance(xyz)
+                if remaining <= MAX_TELEPORT_HOP or not vertices:
+                    break
+                limit = min(MAX_TELEPORT_HOP, CHAIN_HOP_UNITS)
+                closer = [v for v in vertices if current.distance(v) <= limit and v.distance(xyz) < remaining - 500]
+                if closer:
+                    hop = min(closer, key=lambda v: v.distance(xyz))
+                else:
+                    # A winding street: follow the walking route instead of the straight line.
+                    hop = travel.route_hop(await travel.graph_for(self), current, xyz, limit)
+                    if hop is None or current.distance(hop) < 300:
+                        break
+                    hop = XYZ(hop.x, hop.y, hop.z)
+                trail("hop", to=_short(hop), length=round(current.distance(hop)), left=round(hop.distance(xyz)))
+                await _direct_teleport(self, hop, **kwargs)
+                _settle["last"] = time.time()
+                await asyncio.sleep(_HOP_SETTLE_SECONDS + (1.0 if current.distance(hop) > 3000 else 0.0))
+                if await self.in_battle() or await self.is_loading() or await self.zone_name() != zone:
+                    return  # a duel or a door took over; the caller looks again afterwards
+                landed = await self.body.position()
+                if landed.distance(hop) > 300:
+                    break  # this hop was refused; do not keep trying from a stale position
+                current = landed
+    except Exception:
+        pass  # any trouble planning hops falls back to the plain teleport
+    with contextlib.suppress(Exception):
+        import travel
+        here = await self.body.position()
+        if here.distance(xyz) > travel.final_jump_limit(MAX_TELEPORT_HOP):
+            # No chain of hops reached within range. The server undoes a jump this long, and
+            # the caller retrying it is how the client froze (2026-11-24, 36,000 units in
+            # Triton Avenue, three times in a row). Better not to move at all. (Hops that
+            # could not be chained end in one jump, as long as that is within the server's reach.)
+            trail("teleport_too_far", distance=round(here.distance(xyz)), to=_short(xyz))
+            _note_refusal(xyz)
+            return
+    with contextlib.suppress(Exception):
+        await remember_ground_near(self, xyz)
+    _last_jump.update(start=await self.body.position(), target=xyz, at=time.time())
+    try:
+        return await _direct_teleport(self, xyz, yaw, **kwargs)
+    finally:
+        # The gap to the next teleport counts from this jump, not from when this call began:
+        # a call that hopped for 10 s was followed by another jump 0.4 s later, then a third,
+        # and the client was lost (2026-11-25 23:19Z, taking wisps in the Commons).
+        _settle["last"] = time.time()
+
+
+Client.teleport = _teleport_in_hops
+
 
 
 # --- 8. a real ground height when the ground query fails ---------------------------
@@ -608,15 +791,12 @@ async def _teleport_object_by_stepping(self, object_address, xyz, wait_on_inuse=
         # The movement step is not running: the game has hold of the wizard (a mob is
         # pulling him into a duel, or a scripted move). On 2026-11-23 two refused teleports
         # in a row during such a pull were followed by a third, and the client died 0.4 s
-        # after it. So a refusal starts the rulebook's cool-down (teleport_governor).
+        # after it. So a refusal now blocks teleports for a while.
         await self._teleport_helper.write_should_update(False)
-        in_duel = False
+        _settle["refused"] = time.time()
+        trail("teleport_refused", hold_seconds=REFUSED_HOLD_SECONDS)
         with contextlib.suppress(Exception):
-            in_duel = await self.in_battle()   # a duel pulling him in refuses a jump anywhere
-        teleport_governor.LEDGER.refused(None if in_duel else xyz, time.time())
-        trail("teleport_refused", cool_down=teleport_governor.limit("cool_down"), in_duel=in_duel)
-        if not in_duel:
-            with contextlib.suppress(Exception):
+            if not await self.in_battle():   # a duel pulling him in refuses a jump anywhere
                 remember_refusal(await self.zone_name(), xyz)
         return
     await asyncio.sleep(0.05)
@@ -782,8 +962,9 @@ def set_trail_file(path):
 # Where the game refused or undid a teleport, kept between runs (zone, x, y). A refused jump
 # has been followed by a lost client again and again, and in the same places: Triton
 # Avenue's far west lost the client twice on 2026-11-24/25 and again on 2026-11-26 08:03Z,
-# the jump refused 4 s before. Near a spot like that the wizard walks instead (how near, and
-# after how many, are the rulebook's refused_near and refusals_before_walking).
+# the jump refused 4 s before. Near a spot like that the wizard walks instead.
+REFUSED_NEAR = 1500.0
+REFUSALS_BEFORE_WALKING = 2
 _refusals = {"path": None, "spots": None}
 
 
@@ -808,16 +989,13 @@ def remember_refusal(zone, xyz):
         _refusal_store().add_spot(zone, round(xyz.x), round(xyz.y))
 
 
-def refusals_near(zone, xyz) -> int:
-    """How many remembered refusals lie near xyz in this zone (teleport_governor.count_near)."""
-    return teleport_governor.count_near(_refusal_spots(), zone, xyz)
-
-
 def near_refusal(zone, xyz) -> bool:
-    """Enough refusals near here to walk instead (one undone jump in a busy hub is not a
-    pattern: a single snap-back in The Commons made every trip there walk, straight back
-    through the Nightside portal, 2026-11-26 09:10Z)."""
-    return refusals_near(zone, xyz) >= teleport_governor.limit("refusals_before_walking")
+    """Two or more refusals near here (one undone jump in a busy hub is not a pattern: a
+    single snap-back in The Commons made every trip there walk, straight back through the
+    Nightside portal, 2026-11-26 09:10Z)."""
+    near = [1 for z, x, y in _refusal_spots()
+            if z == zone and ((x - xyz.x) ** 2 + (y - xyz.y) ** 2) ** 0.5 < REFUSED_NEAR]
+    return len(near) >= REFUSALS_BEFORE_WALKING
 
 
 def trail(kind, **data):
@@ -841,13 +1019,16 @@ def _short(xyz):
 
 
 after_teleport_pause = 0.0  # set by the engine while a zone search runs
-walk_last_stretch = False  # set by the engine while the navigator travels between zones: land short of doors
+walk_last_stretch = False  # set by the engine while the navigator travels between zones
+LAST_STRETCH = 450.0
 
+ZONE_CHANGE_GAP_SECONDS = 20.0
 _ZONE_CHANGE_KEYS = ("HOME", "END", "PAGE_UP")
+_zone_clock = {"zone": None, "since": 0.0}
 
 
 def seconds_in_zone():
-    return time.time() - teleport_governor.LEDGER.zone_since
+    return time.time() - _zone_clock["since"]
 
 
 before_key = None  # the engine may set an async callback(client, key_name) that runs before every key
@@ -866,14 +1047,13 @@ async def _send_key_recorded(self, key, seconds: float = 0):
     # ...and no second zone change on the heels of the first. Going home 8 s after walking
     # out of the dorm got "Unable to find your zone on server (connect too long?)" and a
     # loading screen that never ended (2026-11-24); the earlier loading hangs fit the same.
-    # The zone clock is the rulebook's, shared with teleports (zone_settle).
     name = getattr(key, "name", str(key))
     with contextlib.suppress(Exception):
-        ledger = teleport_governor.LEDGER
-        import world_state
-        ledger.see_zone(await self.zone_name(), time.time(), world_state.loading_ended_at())
+        zone = await self.zone_name()
+        if zone != _zone_clock["zone"]:
+            _zone_clock.update(zone=zone, since=time.time())
         if name in _ZONE_CHANGE_KEYS:
-            wait = ledger.zone_settle_left(time.time())
+            wait = _zone_clock["since"] + ZONE_CHANGE_GAP_SECONDS - time.time()
             if wait > 0:
                 trail("zone_change_held", key=name, seconds=round(wait, 1))
                 await asyncio.sleep(wait)
@@ -896,7 +1076,39 @@ def last_key_at(name) -> float:
 
 Client.send_key = _send_key_recorded
 
+_hop_teleport = Client.teleport
+
+
 _walking = {"on": False}
+
+
+async def _walk_instead(self, xyz):
+    """Travel mode "walk" (travel.py): walk there along the zone's paths. True when nothing
+    is left for a teleport to do (he arrived, or a duel, a loading screen or a door took over)."""
+    if travel.mode() != "walk" or walk_last_stretch or _walking["on"]:
+        return False
+    try:
+        if "/Interiors/" in (await self.zone_name() or ""):
+            # Rooms are small and full of furniture: walking the dorm bumped into the bank
+            # chest and opened it (2026-11-26). Indoors a move stays a teleport.
+            return False
+        here = await self.body.position()
+        if travel.flat(here, xyz) <= travel.WALK_FROM:
+            return False  # a lift out of the ground or a step onto an NPC: a teleport
+        import world_state
+        if await world_state.wait_out_scene(self):
+            trail("walk_skipped", reason="a scene is playing")
+            return True
+        _walking["on"] = True
+        try:
+            outcome = await travel.walk(self, xyz, trail)
+        finally:
+            _walking["on"] = False
+        trail("walked", outcome=outcome, at=_short(await self.body.position()), to=_short(xyz))
+        return outcome in ("arrived", "interrupted")
+    except Exception as exc:  # noqa: BLE001
+        trail("walk_failed", error=type(exc).__name__)
+        return False
 
 
 # Every move, key and click asks lifecycle.gate first. A trip the navigator was on kept
@@ -936,172 +1148,104 @@ if _plain_send_hotkey is not None:
     _wizwalker_utils.send_hotkey = _send_hotkey_gated
 
 
-class _Hands:
-    """What the rulebook's go() may do with one client (teleport_governor.go): read where he
-    is, walk, walk into a door, and teleport. Nothing here decides anything."""
+# A move this short on level ground is walked, in every travel mode. Chasing a mob in a
+# street made a teleport every 3-5 s of 12 to 281 units (seven in 30 s); the next one was
+# refused and the client was lost 4 s later (2026-11-26 07:57Z, Unicorn Way). A lift out of
+# the ground (a height change) and a door's last stretch stay teleports.
+SHORT_STEP_UNITS = 300.0
+SHORT_STEP_HEIGHT = 60.0
 
-    def __init__(self, client):
-        self.client = client
 
-    @staticmethod
-    def now():
-        return time.time()
-
-    @staticmethod
-    async def sleep(seconds):
-        await asyncio.sleep(seconds)
-        await lifecycle.gate.check("teleport")   # the engine stopped while this move waited
-
-    @staticmethod
-    def trail(kind, **data):
-        trail(kind, **data)
-
-    @staticmethod
-    def refused_spot(zone, xyz):
-        remember_refusal(zone, xyz)
-
-    async def read(self, target):
-        client = self.client
-        try:
-            here = await client.body.position()
-            zone = await client.zone_name()
-        except Exception:
-            return None
-        facts = teleport_governor.Facts(here=here, zone=zone, indoors="/Interiors/" in (zone or ""), walking=_walking["on"])
-        with contextlib.suppress(Exception):
-            facts.loading = bool(await client.is_loading())
-        with contextlib.suppress(Exception):
-            facts.duel = bool(await client.in_battle())
-        with contextlib.suppress(Exception):
-            import world_state
-            reason = await world_state.sample(client)
-            facts.scene = reason if reason in world_state.SCENES else None
-            facts.scene_quiet = world_state.scene_quiet_for()
-            facts.loading_ended = world_state.loading_ended_at()
-        with contextlib.suppress(Exception):
-            facts.refusals_near = refusals_near(zone, target)
-        with contextlib.suppress(Exception):
-            import zone_volumes
-            near = teleport_governor.limit("door_clearance")
-            facts.door_at_target = any(zone_volumes.is_door_name(name) and travel.flat(XYZ(cx, cy, cz), target) <= near
-                                       for name, (cx, cy, cz) in zone_volumes.volumes(zone).items())
-        return facts
-
-    async def zone_map(self):
-        found = teleport_governor.ZoneMap()
-        with contextlib.suppress(Exception):
-            _zone, found.vertices = await _zone_vertices(self.client)
-        with contextlib.suppress(Exception):
-            found.graph = await travel.graph_for(self.client)
-        return found
-
-    async def step(self, xyz):
-        """A straight walk: a short level move, or one inside a room. True when he got there."""
-        with contextlib.suppress(Exception):
-            await self.client.goto(xyz.x, xyz.y)
-        with contextlib.suppress(Exception):
-            return travel.flat(await self.client.body.position(), xyz) < teleport_governor.limit("step_arrived")
+async def _walk_short_step(self, here, xyz) -> bool:
+    """True when a short level move was made on foot."""
+    if walk_last_stretch or here is None:
         return False
+    flat_distance = ((here.x - xyz.x) ** 2 + (here.y - xyz.y) ** 2) ** 0.5
+    if flat_distance >= SHORT_STEP_UNITS or abs(here.z - xyz.z) >= SHORT_STEP_HEIGHT:
+        return False
+    with contextlib.suppress(Exception):
+        if await self.in_battle() or await self.is_loading():
+            return False
+    trail("short_step_walked", distance=round(flat_distance))
+    with contextlib.suppress(Exception):
+        await self.goto(xyz.x, xyz.y)
+    with contextlib.suppress(Exception):
+        after = await self.body.position()
+        return ((after.x - xyz.x) ** 2 + (after.y - xyz.y) ** 2) ** 0.5 < 80
+    return False
 
-    async def walk(self, xyz, avoid_doors):
-        """On foot along the zone's graph (travel.walk), once any scene is over. Returns the
-        walk's outcome, "scene" when one kept playing, or "failed"."""
-        client = self.client
-        try:
-            import world_state
-            if await world_state.wait_out_scene(client):
-                trail("walk_skipped", reason="a scene is playing")
-                return "scene"
-            doors = []
-            if avoid_doors:
-                with contextlib.suppress(Exception):
-                    import zone_volumes
-                    clearance, mine = teleport_governor.limit("door_clearance"), teleport_governor.limit("door_is_target")
-                    for name, (cx, cy, _cz) in zone_volumes.volumes(await client.zone_name()).items():
-                        if zone_volumes.is_door_name(name) and ((cx - xyz.x) ** 2 + (cy - xyz.y) ** 2) ** 0.5 > mine:
-                            doors.append((cx, cy, clearance))
-            _walking["on"] = True
-            try:
-                outcome = await asyncio.wait_for(travel.walk(client, xyz, trail, doors), teleport_governor.limit("walk_most"))
-            except asyncio.TimeoutError:
-                outcome = "too slow"
-            finally:
-                _walking["on"] = False
-            trail("walked", outcome=outcome, at=_short(await client.body.position()), to=_short(xyz))
-            return outcome
-        except Exception as exc:  # noqa: BLE001
-            trail("walk_failed", error=type(exc).__name__)
-            return "failed"
 
-    async def walk_in(self, xyz):
-        """The last steps into a zone door, as a player walks in, with X when the door asks
-        for it. "in", "kept out", "scene" or "failed"."""
-        client = self.client
-        try:
+async def _teleport_recorded(self, xyz, *args, **kwargs):
+    await lifecycle.gate.check("teleport")
+    here = None
+    with contextlib.suppress(Exception):
+        here = await self.body.position()
+        trail("teleport", zone=await self.zone_name(), start=_short(here), to=_short(xyz), distance=round(here.distance(xyz)))
+    if await _walk_short_step(self, here, xyz):
+        return None
+    if await _walk_instead(self, xyz):
+        return None  # walked; what walking could not reach is left to the hops below
+    if walk_last_stretch:
+        # The navigator teleports straight onto zone doors. Landing on the door's trigger
+        # mid-teleport lost the client three times at the same door (Ravenwood's exit,
+        # 2026-11-24). Land short of it and walk in, as a player does.
+        result = None
+        count, when = _refused_targets.get(_target_key(xyz), (0, 0.0))
+        if count >= 2 and time.time() - when < SNAP_BACK_BLOCK_SECONDS:
+            # This door did not let him in twice running. Jumping at it again every few
+            # seconds is how the client was lost at the Nightside gate (2026-11-25).
+            trail("door_blocked", to=_short(xyz), failures=count)
+            await asyncio.sleep(3)
+            return None
+        with contextlib.suppress(Exception):
+            zone = await self.zone_name()
+            here = await self.body.position()
+            span = here.distance(xyz)
+            if span > LAST_STRETCH + 200:
+                # Land on a walkable point of the zone about LAST_STRETCH short of the door. A
+                # point on the straight line toward it can hang over nothing: near the
+                # Nightside gate that put him in the clouds off the edge of the Commons.
+                short = await _walkable_near(self, xyz)
+                if short is None:
+                    part = (span - LAST_STRETCH) / span
+                    short = XYZ(here.x + (xyz.x - here.x) * part, here.y + (xyz.y - here.y) * part, xyz.z)
+                asked = time.time()
+                result = await _hop_teleport(self, short, *args, **kwargs)
+                if _scene_skips["at"] >= asked:
+                    return result  # a scene is playing; not the door's fault, and no walking into it
+                await asyncio.sleep(1.0)
+                landed = await self.body.position()
+                if landed.distance(short) > 400:
+                    trail("walk_in_skipped", reason="the jump did not land", to=_short(xyz))
+                    _note_refusal(xyz)
+                    return result
             import world_state
-            scene = await world_state.wait_out_scene(client)
+            scene = await world_state.wait_out_scene(self)
             if scene:
                 trail("walk_in_skipped", reason=f"{scene} still playing", to=_short(xyz))
-                return "scene"
-            zone = await client.zone_name()
+                return result
             trail("walk_in", to=_short(xyz))
-            await client.goto(xyz.x, xyz.y)
+            await self.goto(xyz.x, xyz.y)
             await asyncio.sleep(0.5)
-            if await client.zone_name() == zone and not await client.is_loading():
+            if await self.zone_name() == zone and not await self.is_loading():
                 # Not through yet: some doors want X pressed (a "Press X to enter" prompt).
-                prompt = await _door_prompt(client)
+                prompt = await _door_prompt(self)
                 if prompt:
                     trail("door_press_x", to=_short(xyz), prompt=prompt[:60])
-                    await client.send_key(Keycode.X, 0.1)
+                    await self.send_key(Keycode.X, 0.1)
                     await asyncio.sleep(2)
-                if await client.zone_name() == zone and not await client.is_loading():
-                    now = await client.body.position()
-                    if now.distance(xyz) > teleport_governor.limit("door_kept_out"):
+                if await self.zone_name() == zone and not await self.is_loading():
+                    now = await self.body.position()
+                    if now.distance(xyz) > 250:
+                        _note_refusal(xyz)  # the door kept him out; two of these block it for a while
                         trail("walk_in_failed", to=_short(xyz), left=round(now.distance(xyz)))
-                        return "kept out"
-            return "in"
-        except Exception as exc:  # noqa: BLE001
-            trail("walk_in_failed", error=type(exc).__name__)
-            return "failed"
-
-    async def ground(self, xyz):
-        with contextlib.suppress(Exception):
-            await remember_ground_near(self.client, xyz)
-
-    async def jump(self, xyz, yaw, kwargs):
-        await lifecycle.gate.check("teleport")
-        await _direct_teleport(self.client, XYZ(xyz.x, xyz.y, xyz.z), yaw, **kwargs)
-
-
-async def _teleport_recorded(self, xyz, yaw=None, **kwargs):
-    """Client.teleport, for every caller: one move, made under the rulebook (teleport_governor)."""
-    await lifecycle.gate.check("teleport")
-    # The navigator teleports straight onto zone doors. Landing on the door's trigger
-    # mid-teleport lost the client three times at the same door (Ravenwood's exit,
-    # 2026-11-24): with walk_last_stretch on, he lands short of it and walks in.
-    purpose = "door" if walk_last_stretch else "move"
-    done = await teleport_governor.go(_Hands(self), xyz, yaw, purpose=purpose, kwargs=kwargs)
-    if done in ("jumped", "walked in"):
-        with contextlib.suppress(Exception):
-            trail("teleport_done", at=_short(await self.body.position()))
-    if after_teleport_pause and done != "walked":
+    else:
+        result = await _hop_teleport(self, xyz, *args, **kwargs)
+    with contextlib.suppress(Exception):
+        trail("teleport_done", at=_short(await self.body.position()))
+    if after_teleport_pause:
         await asyncio.sleep(after_teleport_pause)
-    return None
-
-
-async def hop_over(client, xyz):
-    """A teleport the engine wants made as one (a walk leg that would cross a zone door):
-    never turned into a straight walk or a walk-mode walk; the rest of the rulebook applies."""
-    await lifecycle.gate.check("teleport")
-    return await teleport_governor.go(_Hands(client), xyz, purpose="hop over")
-
-
-def note_client_lost(when=None):
-    """The engine lost the client (first missed at `when`): count it against the last teleport
-    if that was within the rulebook's lost_window."""
-    seconds = teleport_governor.LEDGER.client_lost(time.time() if when is None else when)
-    if seconds is not None:
-        trail("teleport_outcome", outcome="client lost", seconds=round(seconds, 1))
+    return result
 
 
 Client.teleport = _teleport_recorded

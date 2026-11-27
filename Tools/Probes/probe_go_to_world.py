@@ -62,6 +62,7 @@ async def main():
         await asyncio.sleep(2)
         await mac_adapter.seed_ground_height(c)
         travel.set_mode("walk")
+        mac_adapter.MAX_TELEPORT_HOP = travel.hop_limit()
         zone = await c.zone_name()
         print("start", zone, flush=True)
         if zone not in (RAVENWOOD, CHAMBER, DORM):
@@ -83,6 +84,7 @@ async def main():
         # Doors the way the engine's transit takes them: land short of the door in hops, walk in.
         # (Walking the whole way from the dorm's door led straight back into the dorm.)
         travel.set_mode("hops")
+        mac_adapter.MAX_TELEPORT_HOP = travel.hop_limit()
         if zone == RAVENWOOD:
             mac_adapter.walk_last_stretch = True
             try:
