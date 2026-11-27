@@ -82,6 +82,7 @@ import world_state  # noqa: E402
 import travel  # noqa: E402
 import worlds  # noqa: E402
 import holds  # noqa: E402
+import phrases  # noqa: E402
 
 from loguru import logger  # noqa: E402
 from wizwalker import XYZ, Keycode, utils  # noqa: E402
@@ -882,7 +883,7 @@ Quester.auto_quest_solo = guarded_auto_quest_solo
 # a moment on an ordinary quest; on 2026-11-22 that sent the wizard on a zone-wide
 # search during "Talk To Olivia Dawnwillow" and the client died in the middle of it.
 # Objectives that always have an arrow do not start that search.
-ARROW_QUEST_PREFIXES = ("talk ", "go to ", "leave ", "enter ")
+ARROW_QUEST_PREFIXES = phrases.ARROW_QUEST_PREFIXES
 _auto_collect_rewrite = Quester.auto_collect_rewrite
 # Off: all three client losses whose last actions are known (2026-11-22 Olivia Dawnwillow,
 # 2026-11-23 22:22Z Triton Avenue, 22:41Z Dark Cave) happened inside this search, a second
@@ -1542,7 +1543,7 @@ async def _search_keeps_restarting(client, objective) -> bool:
 
 async def guarded_auto_collect_rewrite(self, client):
     objective = (await read_objective(client) or "").lower()
-    plain_defeat = objective.startswith("defeat ") and " collect " not in objective
+    plain_defeat = objective.startswith(phrases.DEFEAT + " ") and f" {phrases.COLLECT} " not in objective
     zone = await client.zone_name() or ""
     # "WC_Triton" in "... in Triton Avenue", "KT_Hub" by its name "the oasis"; a building of
     # the street is not the street.
@@ -1820,7 +1821,7 @@ def keep_game_log():
 
 
 QUIET_REALM = os.environ.get("ENGINE_QUIET_REALM", "1") == "1"
-REALM_LOAD = ("perfect", "normal", "busy", "crowded", "full")
+REALM_LOAD = phrases.REALM_LOAD
 
 
 async def go_to_quiet_realm(client):
@@ -2138,7 +2139,7 @@ async def leave_team_up_queue(client):
                 name, text = (await child.name()).lower(), ""
                 with contextlib.suppress(Exception):
                     text = (await child.maybe_text()).lower()
-                if any(word in name or word in text for word in ("cancel", "leave", "quit")):
+                if any(word in name or word in text for word in phrases.TEAM_UP_LEAVE):
                     await client.mouse_handler.click_window(child)
                     return name
                 pending.append(child)
@@ -3035,7 +3036,7 @@ async def restart_loops(client, tasks, why):
         closed = [path[-1] for path in MENU_EXITS if await is_visible_by_path(client, path)]
         if closed:
             await asyncio.wait_for(exit_menus(client, MENU_EXITS), 15)
-    if why.get("attempt") == 2 and not (await read_objective(client) or "").lower().startswith("collect "):
+    if why.get("attempt") == 2 and not (await read_objective(client) or "").lower().startswith(phrases.COLLECT + " "):
         # (not on a collect quest: those have no arrow to lead him back from the dorm)
         state["reset_position"] = True  # same objective twice: start from the dorm instead of from here
     apply_questing(client)
@@ -4309,7 +4310,7 @@ async def _do_what_the_tutorial_asks(client):
     (found among the zone's objects by that word) and let the lesson duel run. Up to 3 lessons."""
     for _ in range(3):
         text = await _tutorial_text(client)
-        match = re.search(r"approach the ([a-z]+)", text.lower())
+        match = phrases.TUTORIAL_APPROACH.search(text.lower())
         if not match:
             return
         word = match.group(1)

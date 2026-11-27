@@ -25,6 +25,7 @@ import json
 import re
 import time
 
+import phrases
 import window_policy as policy
 import window_sweep
 
@@ -290,7 +291,7 @@ async def handle_popup(client, report, watch, emit, notify, now=None, idle=None,
 
 # --- Wine's crash box -------------------------------------------------------------
 
-CRASH_TITLES = ("program error",)
+CRASH_TITLES = phrases.CRASH_TITLES   # Wine's title for it (phrases.py)
 CRASH_PROGRAMS = ("wizardgraphicalclient", "wizard101")
 
 

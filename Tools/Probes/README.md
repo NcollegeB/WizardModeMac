@@ -40,5 +40,6 @@ and never in a duel.
 | `probe_deck.py` | Looks at the deck page; `--apply` rebuilds the deck once. | Only with `--apply` | `Docs/Deck-Update.md` |
 | `probe_gear.py` | Looks at the gear in memory and the backpack window. | Opens and closes the backpack | `Docs/Auto-Equip.md` |
 | `probe_gui_layers.py` | Where the game's layout files (GUI/*.gui in the wads) define a window, and the style of each top window. Reads files only, plain `python3`. | No (never attaches) | `Engine/window_policy.py` |
+| `probe_phrase_ids.py` | Looks up each phrase of `Engine/phrases.py` in the game's own strings (`Locale/en-US/*.lang`) and prints the string ids it may come from. Reads files only; runs with the Mac's `python3`, game open or not. | No | `Engine/phrases.py` |
 | `console.py` | Keeps the hooks on and runs snippets dropped into a folder (`Tools/DeimosRuntime/eng` sends them). | Whatever the snippet does | |
 | `toggle_sound.py` | Presses the game's own sound toggle (Ctrl+V) without attaching. | The game's sound setting | |

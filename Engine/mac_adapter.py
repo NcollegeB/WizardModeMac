@@ -477,13 +477,14 @@ async def _door_prompt(client):
     the engine never uses the Spiral door itself (the player takes him to a new world)."""
     try:
         from src.utils import is_visible_by_path, get_window_from_path
+        import phrases
         if not await is_visible_by_path(client, ["WorldView", "NPCRangeWin"]):
             return None
         if (await client.zone_name() or "").endswith("Teleporter"):
             return None
         window = await get_window_from_path(client.root_window, ["WorldView", "NPCRangeWin", "imgBackground", "NPCRangeTxtMessage"])
         text = (await window.maybe_text()) if window else ""
-        if "to enter" in text.lower() and "spiral" not in text.lower():
+        if phrases.DOOR_PROMPT in text.lower() and phrases.DOOR_PROMPT_NOT not in text.lower():
             return text
     except Exception:
         pass
