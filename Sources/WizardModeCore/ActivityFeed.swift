@@ -284,6 +284,20 @@ public enum ActivityText {
         case "collectible_tried":
             return ActivityLine((event["taken"] as? Bool) == true ? .quest : .problem,
                                 (event["taken"] as? Bool) == true ? "Picked up the quest item" : "Quest item not picked up")
+        case "objective_outside_world":
+            return ActivityLine(.quest, "Quest step leads out of this world, choosing a side quest instead",
+                                text("objective").flatMap(cleanObjective) ?? "")
+        case "side_quest_instead":
+            // What he picks instead and why (user, 2026-11-27).
+            let step = text("now").flatMap(cleanObjective)
+            return ActivityLine(.quest, "Switched to \(text("quest") ?? "a side quest")" + (step.map { ": \($0)" } ?? ""),
+                                join([text("how"), text("was").flatMap(cleanObjective).map { "instead of \($0)" }]))
+        case "no_side_quest_left":
+            return ActivityLine(.quest, "No side quest left here: asking NPCs for new ones",
+                                text("was").flatMap(cleanObjective).map { "instead of \($0)" } ?? "")
+        case "side_quest_found":
+            return ActivityLine(.quest, "New quest from \(text("npc") ?? "an NPC")",
+                                text("objective").flatMap(cleanObjective) ?? "")
         case "stuck_diagnosed":
             // The stall check's diagnosis (Engine/stuck_doctor.py): the cause and the way out, in words.
             return ActivityLine(.problem, "Stuck: " + (text("words") ?? text("cause") ?? "unknown cause"),
