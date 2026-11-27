@@ -1454,6 +1454,8 @@ async def go_to_named(client, objective) -> bool:
             # The jump was undone (2026-11-26, The Commons' smith: landed back where it
             # started). Walk there along the zone's paths instead.
             emit("named_spot_walk", target=target)
+            # Nothing moves him for a while after a refused jump (the rulebook's refusal_settle).
+            await asyncio.sleep(max(0.0, teleport_governor.LEDGER.settle_left(time.time())))
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(travel.walk(client, short, mac_adapter.trail), 120)
         with contextlib.suppress(Exception):

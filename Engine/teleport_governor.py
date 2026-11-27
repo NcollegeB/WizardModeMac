@@ -27,6 +27,12 @@ The second Teleport-mode soak (2026-11-26 19:34-21:20Z) lost seven, five of them
 - hops of a chain are `hop_gap` apart, and the next teleport after a long jump waits 15 s
   (`long_jump_extra`); in the long-jump minute no last jump is longer than a hop.
 
+The 1-hour Teleport soak on 83b10c0 (2026-11-27) lost one, after a long jump at the end of a
+nine-hop chain was refused:
+
+- a travel budget: at most `travel_budget` units teleported in any `travel_window`;
+- nothing moves him for `refusal_settle` seconds after a refused or pulled-back jump.
+
 How it fits together. mac_adapter installs one wrapper as `Client.teleport`. Every call (Deimos's
 questing, wisps, zone trips, the engine's own moves) ends up in go(), which reads the facts
 through `hands` (mac_adapter's binding to the game), asks choose() for the next step, carries
@@ -133,6 +139,22 @@ LIMITS = {
                     "before the 07:57Z loss (2026-11-26) would have been held at the seventh. Hops of a chain are hop_gap apart, so "
                     "a chain alone stays under it."),
     "budget_window": Limit(30.0, "seconds", "The window the budget counts over."),
+    "travel_budget": Limit(12000.0, "units", "At most this many units teleported in any travel_window. A move that would go "
+                           "over goes in hops, and a hop that would go over waits. The jump refused before the loss in the "
+                           "1-hour Teleport soak of PR #41 (2026-11-27 07:08Z, 9,476 units) came straight after nine hops: "
+                           "21,600 units in 60 s. The refused jumps before the 17:42Z and 18:08Z losses (2026-11-26) ended about "
+                           "23,000 units in 60 s and 20,400 in 22 s. Two hops and a 9,230 jump, 11,700 units in 14 s, landed "
+                           "(2026-11-27 07:07Z)."),
+    "travel_window": Limit(60.0, "seconds", "The window the travel budget counts over."),
+    "travel_walk": Limit(6.0, "seconds", "A wait for the travel budget longer than this is walked instead, along the zone's "
+                         "paths. Walking covered about 550 units/s in the second soak's trail (2026-11-26 20:26Z, Triton "
+                         "Avenue), faster than the budget lets teleports go, and the probe of 2026-11-25 lost no client in "
+                         "55 walked routes."),
+    "refusal_settle": Limit(10.0, "seconds", "After a refused or pulled-back jump nothing moves him, not even a walk, for this "
+                            "long; then the cool-down's walk may start. A refused jump is one the game's movement step did not "
+                            "take (mac_adapter): the game had hold of him, or the client had stopped. In the 1-hour Teleport "
+                            "soak of PR #41 (2026-11-27 07:08Z) a walk began 2.6 s after a refused jump, did not move him, and "
+                            "the client was lost 2 s later; on 2026-11-26 it was lost 4 s (07:57Z) and 4.5 s (17:42Z) after one."),
     "cool_down": Limit(30.0, "seconds", "After a refused or pulled-back jump, moves are walked (or wait) this long. Every "
                        "drop traced on 2026-11-26 came within seconds of one: 07:57Z refused then lost 4 s later; 08:03Z a "
                        "known refused spot; 09:45Z refused right after a scene; 09:48Z pulled back, then refused indoors. "
@@ -228,6 +250,7 @@ class Ledger:
 
     def __init__(self):
         self.made = collections.deque()      # when each teleport went, for the budget
+        self.moved = collections.deque()     # (when, length) of each teleport, for the travel budget
         self.last_at = 0.0                   # end of the last teleport (or the slot just taken for the next)
         self.last_length = 0.0
         self.last_hop = False                # the last teleport was a hop of a chain
@@ -275,8 +298,25 @@ class Ledger:
         """A teleport is about to go: it counts from now, so a second caller waits its turn."""
         self.last_at, self.last_length, self.last_hop = now, length, hop
         self.made.append(now)
+        self.moved.append((now, length))
         if length > limit("long_jump"):
             self.long_at = now
+
+    def travel_room(self, now) -> float:
+        """Units that may still be teleported now under the travel budget."""
+        while self.moved and now - self.moved[0][0] >= limit("travel_window"):
+            self.moved.popleft()
+        return limit("travel_budget") - sum(length for _, length in self.moved)
+
+    def travel_wait(self, now, length) -> float:
+        """Seconds until a teleport of `length` fits the travel budget."""
+        room, need, wait = self.travel_room(now), min(length, limit("travel_budget")), 0.0
+        for when, made in self.moved:
+            if room >= need:
+                break
+            room += made
+            wait = when + limit("travel_window") - now
+        return wait
 
     def long_jump_left(self, now) -> float:
         """Seconds until a long jump may go again (0 or less: now)."""
@@ -289,6 +329,10 @@ class Ledger:
     # refusals, pull-backs and targets that failed
     def cooling(self, now) -> float:
         return self.cool_from + limit("cool_down") - now
+
+    def settle_left(self, now) -> float:
+        """Seconds until anything may move him again after a refused or pulled-back jump."""
+        return self.cool_from + limit("refusal_settle") - now
 
     def failed(self, target, now):
         count, _ = self.failures.get(_cell(target), (0, 0.0))
@@ -379,6 +423,7 @@ class Attempt:
     been: list = field(default_factory=list)   # where this move has hopped from
     best_left: float = math.inf
     since_best: int = 0        # hops since the chain last got hop_progress closer
+    assessed: int = -1         # the hop count at which progress was last judged
     zone_map: ZoneMap = None
     waited: float = 0.0
     held: str = None           # the last reason a wait was written to the trail for
@@ -399,6 +444,8 @@ class Step:
 
 SKIP, WAIT, BLOCKED, DONE, STEP, WALK, MAP, LAND, WALK_IN, HOP, JUMP, TOO_FAR = (
     "skip", "wait", "blocked", "done", "step", "walk", "map", "land", "walk in", "hop", "jump", "too far")
+MOVES = (STEP, WALK, LAND, WALK_IN, HOP, JUMP)   # the steps that move him
+TRAVELLED = "the last minute's teleports went far enough"
 WALK_ENDED = ("arrived", "interrupted", "scene")   # a walk outcome after which nothing is left to do
 PURPOSES = ("move", "door", "landing", "hop over")
 
@@ -450,11 +497,21 @@ def landing_point(here, door, zone_map, point=None):
 
 
 def choose(facts, target, purpose, mode, ledger, now, attempt) -> Step:
-    """The next step of a move to `target`.
+    """The next step of a move to `target`; nothing that moves him in the first seconds after a
+    refused or pulled-back jump (refusal_settle).
 
     purpose: "move" (an ordinary call), "door" (land short of a zone door and walk in), and
     "landing" or "hop over" (a teleport the engine wants made as one: never walked straight
     or in walk mode, though the cool-down and refused places still apply)."""
+    step = _choose(facts, target, purpose, mode, ledger, now, attempt)
+    settle = ledger.settle_left(now)
+    if step.kind in MOVES and settle > 0:
+        return Step(WAIT, f"settling: {ledger.cool_why or 'a jump was refused'}", settle)
+    return step
+
+
+def _choose(facts, target, purpose, mode, ledger, now, attempt) -> Step:
+    """choose(), before the settle after a refusal."""
     here = facts.here
     distance = flat(here, target)
     rise = abs(here.z - target.z)
@@ -535,19 +592,24 @@ def choose(facts, target, purpose, mode, ledger, now, attempt) -> Step:
     # One long jump a minute: until then a move goes as in Short hops mode.
     single, final = reach(mode), final_reach(mode)
     long_wait = ledger.long_jump_left(now)
-    if long_wait > 0:
+    room = ledger.travel_room(now)
+    if long_wait > 0 or distance > room:
         single, final = min(single, limit("hop_reach")), min(final, limit("hop_reach"))
     if distance > single and attempt.hops < limit("chain_most") and not attempt.hop_off and not attempt.no_hop:
         if attempt.zone_map is None:
             return Step(MAP)
-        if distance < attempt.best_left - limit("hop_progress"):
-            attempt.best_left, attempt.since_best = distance, 0
-        else:
-            attempt.since_best += 1
+        if attempt.assessed != attempt.hops:
+            attempt.assessed = attempt.hops
+            if distance < attempt.best_left - limit("hop_progress"):
+                attempt.best_left, attempt.since_best = distance, 0
+            else:
+                attempt.since_best += 1
         hop = None
         if attempt.since_best < limit("chain_stall"):
             hop = plan_hop(here, target, attempt.zone_map, limit("hop_reach"), attempt.been + [here])
         if hop is not None:
+            if flat(here, hop) > room:
+                return _walk_or_wait(facts, purpose, attempt, ledger.travel_wait(now, flat(here, hop)))
             attempt.been.append(here)
             return Step(HOP, point=hop)
         attempt.no_hop = True
@@ -561,7 +623,18 @@ def choose(facts, target, purpose, mode, ledger, now, attempt) -> Step:
         if long_wait > 0 and distance <= final_reach(mode):
             return Step(WAIT, "a long jump was made only now", long_wait)
         return Step(TOO_FAR, f"{round(distance)} units, more than {round(final)}")
+    if distance > room:
+        return _walk_or_wait(facts, purpose, attempt, ledger.travel_wait(now, distance))
     return Step(JUMP, point=target)
+
+
+def _walk_or_wait(facts, purpose, attempt, seconds):
+    """The travel budget holds the next teleport for `seconds`: walk on meanwhile where a walk
+    along the zone's paths can go, else wait."""
+    if (seconds > limit("travel_walk") and attempt.walk is None and purpose in ("move", "landing")
+            and not facts.indoors and not facts.walking):
+        return Step(WALK, TRAVELLED, avoid_doors=True)
+    return Step(WAIT, TRAVELLED, seconds)
 
 
 def _short(xyz):
@@ -643,7 +716,7 @@ async def go(hands, target, yaw=None, purpose="move", mode=None, ledger=None, kw
             elif step.reason == "cool-down":
                 hands.trail("teleport_avoided", reason=ledger.cool_why or "cool-down", to=_short(target),
                             seconds=round(ledger.cooling(now), 1))
-            elif step.reason in ("the hops got no closer", "no hop gets closer"):
+            elif step.reason in ("the hops got no closer", "no hop gets closer", TRAVELLED):
                 hands.trail("hops_walked", reason=step.reason, hops=attempt.hops, left=round(flat(facts.here, target)),
                             to=_short(target))
             attempt.walk_reason = step.reason
