@@ -44,7 +44,6 @@ import spell_plan
 import trainer_data
 from spell_plan import Row, clean
 
-DORM = "WizardCity/Interiors/WC_Housing_Dorm_Interior"
 CHECK_EVERY = 600.0     # seconds between looks at level and plan (user, 2026-11-26: about every 10 min)
 RETRY_AFTER = 600.0     # after a visit that went wrong
 MAX_FAILURES = 3        # per wizard level
@@ -54,16 +53,18 @@ BOOK_CACHE = "trainers-cache.json"   # what trainer_data read from the game's fi
 DOORS_SEEN = "doors-seen.json"       # doors the engine has walked through
 
 _engine = {"emit": lambda kind, **data: None, "state": {}, "flags": {}, "run_dir": None,
-           "dorm_button": None, "leave_dorm": None}
+           "dorm_button": None, "leave_dorm": None, "home": None}
 _run = {"checked": 0.0, "note": "", "said": set(), "left_open": False, "book": None, "doors": None}
 _sleep = asyncio.sleep
 _now = time.time
 
 
-def configure(emit, state, flags, run_dir, dorm_button=None, leave_dorm=None):
-    """Called once by engine.py. `dorm_button` is the window path of the game's dorm teleport
-    and `leave_dorm(client)` walks out of the dorm door; together they lead into Ravenwood."""
-    _engine.update(emit=emit, state=state, flags=flags, run_dir=run_dir, dorm_button=dorm_button, leave_dorm=leave_dorm)
+def configure(emit, state, flags, run_dir, dorm_button=None, leave_dorm=None, home=None):
+    """Called once by engine.py. `dorm_button` is the window path of the game's home teleport,
+    `leave_dorm(client)` walks out of home by its door, and `home` is the engine's places.Places:
+    which zone is home (where the home teleport lands). Together they lead into home's world."""
+    _engine.update(emit=emit, state=state, flags=flags, run_dir=run_dir, dorm_button=dorm_button, leave_dorm=leave_dorm,
+                   home=home)
     _run.update(checked=0.0, note="", said=set(), left_open=False, book=None, doors=None)
 
 
@@ -174,6 +175,15 @@ def _book():
     return _run["book"]
 
 
+def _home():
+    """The home zone (places.py, through the engine), or None while unknown."""
+    return _engine["home"].home() if _engine.get("home") else None
+
+
+def _at_home(zone) -> bool:
+    return bool(_engine.get("home")) and _engine["home"].is_home(zone)
+
+
 def _doors():
     """Named doors, the navigator's gates and the doors seen (door_map.py)."""
     if _run["doors"] is None:
@@ -221,22 +231,22 @@ def _trip(book, doors, trainer, here, home_landing):
     zone = trainer["zone"]
 
     def paid(place):
-        # The dorm is reached with its own button and left by its own door, never on a route.
-        return book.free_to_play(place) is False or place == DORM
+        # Home is reached with its own button and left by its own door, never on a route.
+        return book.free_to_play(place) is False or _at_home(place)
 
     if paid(zone):
         return {"why": "teaches in an area that needs a membership or a pass"}
-    world, home_world = trainer_data.world_of(zone), trainer_data.world_of(DORM)
-    if trainer_data.world_of(here) == world and here != DORM:  # out of the dorm by its own way, below
+    world, home_world = trainer_data.world_of(zone), trainer_data.world_of(_home())
+    if trainer_data.world_of(here) == world and not _at_home(here):  # out of home by its own way, below
         route = doors.route(here, zone, avoid=paid)
         if route is not None:
             return {"cost": len(route), "route": route, "home": False, "recall": False}
     if world == home_world:
-        # Home to the dorm and out of its door, then the doors from where that leads. Where it
-        # leads is known once it has been walked: from the record, or from the dorm's door seen
-        # while questing. Until then the trip is still tried, at an unknown length.
+        # Home and out of its door, then the doors from where that leads. Where it leads is
+        # known once it has been walked: from the record, or from home's door seen while
+        # questing. Until then the trip is still tried, at an unknown length.
         if not home_landing:
-            out = doors.exit_from(DORM)
+            out = doors.exit_from(_home())
             home_landing = out["to"] if out else None
         route = doors.route(home_landing, zone, avoid=paid) if home_landing else None
         if route is not None or not home_landing:
@@ -299,7 +309,7 @@ async def _step(game) -> bool:
             _say_once(("unreachable", key, level, tuple(reason)), "spell_training_unreachable", school=school, level=level,
                       reasons=reason, note="Spells are due, but: " + "; ".join(reason))
         return False
-    if zone not in (DORM, trainer["zone"]) and "/Interiors/" in zone and not way["route"]:
+    if zone != trainer["zone"] and not _at_home(zone) and "/Interiors/" in zone and not way["route"]:
         return False  # never walk out of a tower or a shop in the middle of a quest step
     # A visit that went wrong is not repeated for ten minutes, and at most three times at one
     # level. This is kept in the record file, not in memory: the engine is restarted often (a
@@ -512,7 +522,7 @@ async def _travel(game, plan, outcome):
             return False, "could not get home"
         outcome["landing"] = landing
         here = landing
-        route = _doors().route(here, plan["zone"], avoid=lambda z: _book().free_to_play(z) is False or z == DORM)
+        route = _doors().route(here, plan["zone"], avoid=lambda z: _book().free_to_play(z) is False or _at_home(z))
         if here == plan["zone"]:
             return True, None
         if route is None:
@@ -532,20 +542,24 @@ async def _travel(game, plan, outcome):
 
 
 async def _go_home(game, here):
-    """Home to the dorm, then out of its door. Returns the zone that leads to, or None."""
+    """Home, then out of its door. Returns the zone that leads to, or None. Where the home
+    teleport lands is home (places.py), so a wizard whose home is a house is known by it."""
     for attempt, how in enumerate(WAYS_HOME):
-        if here == DORM:
+        if _at_home(here):
             break
+        before = here
         detail = await (game.press_dorm_button() if how == "dorm button" else game.press_home_key())
         here = await game.wait_for_zone_change(here, 10)
         _emit("spell_training_travel", attempt=attempt, how=how, detail=detail, zone=here)
-    if here != DORM:
+        if here and here != before and _engine.get("home"):
+            _engine["home"].learn_home(here)
+    if not _at_home(here):
         _emit("spell_training_travel_blocked", zone=here, windows=await game.visible_windows())
         return None
     await game.leave_dorm()
     for _ in range(40):
         zone = await game.zone()
-        if zone not in (DORM, None) and not await game.loading():
+        if zone is not None and not _at_home(zone) and not await game.loading():
             await _sleep(2)
             return zone
         await _sleep(0.5)

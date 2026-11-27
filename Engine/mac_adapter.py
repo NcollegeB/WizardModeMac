@@ -385,7 +385,6 @@ def release_stuck_modifiers(game_is_foreground: bool, background_seconds: float 
 
 import asyncio
 import contextlib
-import json
 
 from wizwalker.client import Client
 
@@ -942,6 +941,8 @@ _user32.SendMessageW = _send_message_with_timeout
 # so the last actions before a loss can be compared across losses.
 import collections as _collections
 
+import state_store
+
 _TRAIL = _collections.deque(maxlen=60)
 _trail_file = {"handle": None}
 
@@ -952,8 +953,10 @@ def set_trail_file(path):
         with contextlib.suppress(Exception):
             old.close()
     with contextlib.suppress(OSError):
-        _trail_file["handle"] = open(path, "a", encoding="utf-8")
-    _refusals["path"] = os.path.join(os.path.dirname(os.path.abspath(path)), "teleport-refusals.json")
+        # Kept under a set size (state_store.LOGS): a new part is started once it is full.
+        _trail_file["handle"] = state_store.open_log(path)
+    # The places the game refused a jump are learned data, shared by every wizard (state_store.py).
+    _refusals["store"] = state_store.open_store(os.path.dirname(os.path.abspath(path))).handle("teleport-refusals")
 
 
 # Where the game refused or undid a teleport, kept between runs (zone, x, y). A refused jump
@@ -965,25 +968,25 @@ REFUSALS_BEFORE_WALKING = 2
 _refusals = {"path": None, "spots": None}
 
 
+def _refusal_store():
+    """The learned-data store of refusals (state_store.py), set by set_trail_file; in memory until then."""
+    if _refusals.get("store") is None:
+        _refusals["store"] = state_store.Store(None).handle("teleport-refusals")
+    return _refusals["store"]
+
+
 def _refusal_spots() -> list:
-    if _refusals["spots"] is None:
-        _refusals["spots"] = []
-        with contextlib.suppress(Exception):
-            with open(_refusals["path"]) as f:
-                _refusals["spots"] = [tuple(x) for x in json.load(f)][-300:]
-    return _refusals["spots"]
+    """[(zone, x, y)] of the refusals still in force (state_store: each one expires, at most 300)."""
+    with contextlib.suppress(Exception):
+        return _refusal_store().spots()
+    return []
 
 
 def remember_refusal(zone, xyz):
     if not zone or xyz is None:
         return
-    spots = _refusal_spots()
-    spots.append((zone, round(xyz.x), round(xyz.y)))
-    del spots[:-300]
     with contextlib.suppress(Exception):
-        value = [list(spot) for spot in spots]
-        with open(_refusals["path"], "w") as f:
-            json.dump(value, f)
+        _refusal_store().add_spot(zone, round(xyz.x), round(xyz.y))
 
 
 def near_refusal(zone, xyz) -> bool:
