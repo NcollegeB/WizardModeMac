@@ -225,9 +225,12 @@ class TheLedger(unittest.TestCase):
         ledger.take_slot(100.0, 1000)
         ledger.teleport_ended(100.5)
         self.assertAlmostEqual(ledger.wait_before_teleport(101.0)[0], 2.5)
-        ledger.take_slot(110.0, 4000)   # a long hop: one second more
+        ledger.take_slot(110.0, 4000)   # a long jump: 15 s
         ledger.teleport_ended(110.0)
-        self.assertAlmostEqual(ledger.wait_before_teleport(110.0)[0], 4.0)
+        self.assertAlmostEqual(ledger.wait_before_teleport(110.0)[0], 15.0)
+        ledger.take_slot(130.0, 1400, hop=True)   # a hop of a chain: 6 s
+        ledger.teleport_ended(130.0)
+        self.assertAlmostEqual(ledger.wait_before_teleport(130.0)[0], 6.0)
 
     def test_a_new_zone_waits(self):
         ledger = gov.Ledger()
@@ -387,21 +390,31 @@ class Choosing(unittest.TestCase):
         self.assertLessEqual(gov.flat(P(0, 0), step.point), 1500)
         self.assertEqual(self.choose(P(1400, 0), mode="jump").kind, gov.JUMP, "a short jump may go")
         nowhere = gov.Attempt(zone=STREET, zone_map=gov.ZoneMap())
-        self.assertEqual(self.choose(P(2900, 0), mode="jump", attempt=nowhere).kind, gov.JUMP, "as in Short hops mode")
-        nowhere = gov.Attempt(zone=STREET, zone_map=gov.ZoneMap())
+        self.assertEqual(self.choose(P(2900, 0), mode="jump", attempt=nowhere).kind, gov.WALK,
+                         "no way to hop and too far for a short jump: walked (21:20Z, a 2,985 jump 4 s after a long one)")
+        nowhere = gov.Attempt(zone=STREET, zone_map=gov.ZoneMap(), walk="blocked")
         step = self.choose(P(8000, 0), mode="jump", attempt=nowhere)
-        self.assertEqual((step.kind, step.reason), (gov.WAIT, "a long jump was made only now"), "no way to hop: wait")
+        self.assertEqual((step.kind, step.reason), (gov.WAIT, "a long jump was made only now"), "nor walk: wait")
         self.assertAlmostEqual(step.seconds, 40)
         self.now += 41
         self.assertEqual(self.choose(P(8000, 0), mode="jump").kind, gov.JUMP, "a minute later the long jump goes")
 
     def test_too_far(self):
         nowhere = gov.Attempt(zone=STREET, zone_map=gov.ZoneMap())
+        self.assertEqual(self.choose(P(11000, 0), mode="jump", attempt=nowhere).kind, gov.WALK, "walked first")
+        self.assertEqual(self.choose(P(11000, 0), mode="jump", attempt=nowhere).kind, gov.WALK)
+        nowhere.walk = "no way there"
         self.assertEqual(self.choose(P(11000, 0), mode="jump", attempt=nowhere).kind, gov.TOO_FAR)
         nowhere = gov.Attempt(zone=STREET, zone_map=gov.ZoneMap())
         self.assertEqual(self.choose(P(2900, 0), attempt=nowhere).kind, gov.JUMP)
-        nowhere = gov.Attempt(zone=STREET, zone_map=gov.ZoneMap())
+        nowhere = gov.Attempt(zone=STREET, zone_map=gov.ZoneMap(), walk="blocked")
         self.assertEqual(self.choose(P(3100, 0), attempt=nowhere).kind, gov.TOO_FAR)
+        indoors = gov.Attempt(zone=ROOM, zone_map=gov.ZoneMap())
+        self.assertEqual(self.choose(P(3100, 0), zone=ROOM, attempt=indoors, indoors=True).kind, gov.TOO_FAR,
+                         "indoors nothing is walked along a graph")
+        over = gov.Attempt(zone=STREET, zone_map=gov.ZoneMap())
+        self.assertEqual(self.choose(P(3100, 0), purpose="hop over", attempt=over).kind, gov.TOO_FAR,
+                         "a hop over is a teleport or nothing")
 
     def test_a_target_refused_twice_is_blocked(self):
         self.ledger.failed(P(5000, 0), self.now - 5)
@@ -466,9 +479,14 @@ class Moving(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((w.here.x, w.here.y), (15000, 0))
         lengths = [length for _, length, _, _ in w.jumps]
         self.assertTrue(all(length <= 1500 for length in lengths[:-1]), lengths)
-        self.assertGreaterEqual(min(gaps(w.jumps)), 3.0)
+        self.assertGreaterEqual(min(gaps(w.jumps)), 6.0, "hops of a chain 6 s apart (20:32Z: lost at the 6th, 3.3 s apart)")
         self.assertLessEqual(most_in_window([t for t, *_ in w.jumps], 30), 6)
-        self.assertIn("teleport_held", w.kinds())
+        w.ledger.take_slot(w.t, 100)   # five more teleports somewhere else...
+        for _ in range(5):
+            w.ledger.made.append(w.t)
+        w.t += 3.5
+        self.assertEqual(await w.go(P(0, 0)), "jumped")
+        self.assertIn("teleport_held", w.kinds(), "...and the budget holds the next chain")
 
     async def test_after_a_refused_jump_he_walks(self):
         w = settled(World())
@@ -526,6 +544,7 @@ class Moving(unittest.IsolatedAsyncioTestCase):
 
     async def test_too_far_is_remembered(self):
         w = settled(World(zone_map=gov.ZoneMap()))
+        w.walking_works, w.walk_outcome = False, "no way there"
         self.assertEqual(await w.go(P(5000, 0)), "too far")
         self.assertEqual(w.spots, [(STREET, 5000, 0)])
         self.assertEqual(w.jumps, [])
@@ -741,6 +760,88 @@ class SoakOfPR41(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(longs), 2, lengths)
         self.assertTrue(all(b - a >= gov.limit("long_jump_every") for a, b in zip(longs, longs[1:])), longs)
         self.assertTrue(all(length <= 1500 for t, length, *_ in w.jumps if t not in longs), "every other one hops short")
+
+
+def dead_end_map():
+    """Triton Avenue at 20:59Z and 21:01Z, as far as the trail shows it: from where he stood
+    the walking route goes north round a block and then east, and a point to the south-east
+    looks 590 units nearer the goal but leads nowhere (its only way on is back)."""
+    start_side, dead_end = P(-18240, -5143, 0), P(-17760, -6103, 30)
+    street = [P(-18240 + 480 * k, -3700, 0) for k in range(0, 52)]
+    goal_side = [P(street[-1].x, -3700 - 480 * k, 0) for k in range(1, 9)]
+    vertices = [start_side, dead_end] + street + goal_side
+    links = [(0, 1), (0, 2)] + [(i, i + 1) for i in range(2, len(vertices) - 1)]
+    return gov.ZoneMap(vertices, travel.Graph(vertices, links))
+
+
+class SecondSoakOfPR41(unittest.IsolatedAsyncioTestCase):
+    """The clients lost in the second Teleport-mode soak of PR #41 (2026-11-26 19:34-21:20Z,
+    7 lost), rebuilt from its action trail (streets are stand-ins). Two came with no teleport in
+    the 25 s before them: 20:29Z (a jump held 5 s after a popup closed, as the rules say; the
+    last teleport was 66 s earlier) and 21:20Z (in a duel, 28 s after the two jumps below)."""
+
+    async def test_2059_2101_hops_back_and_forth(self):
+        # Hops to (-17760,-6103) and back to (-18240,-5143), 'left' 23,399 then 23,963, eight
+        # times in 26 s at 20:59Z and thirteen times in 63 s at 21:01Z; the client was lost in both.
+        w = settled(World(at=P(-18268, -5168, 0), zone_map=dead_end_map()))
+        goal = P(5580, -7760, 45)
+        await w.go(goal, mode="jump")
+        ends = [end for *_, end in w.jumps]
+        self.assertTrue(all(gov.flat(a, b) > gov.limit("hop_revisit") for i, a in enumerate(ends) for b in ends[i + 1:]),
+                        "no place is hopped to twice")
+        self.assertFalse(any(gov.flat(end, P(-17760, -6103)) < 100 for end in ends), "never into the dead end")
+        self.assertLess(gov.flat(w.here, goal), gov.flat(P(-18268, -5168), goal) - 10000, "and the chain gets on")
+        self.assertGreaterEqual(min(gaps(w.jumps)), gov.limit("hop_gap"))
+
+    async def test_a_chain_that_gets_nowhere_stops_and_walks(self):
+        # Even with no route to follow, the nearer-looking point is not taken again and again.
+        stuck = dead_end_map()
+        stuck.graph = None
+        w = settled(World(at=P(-18268, -5168, 0), zone_map=stuck))
+        await w.go(P(5580, -7760, 45), mode="jump")
+        self.assertLessEqual(len(w.jumps), 2, w.jumps)
+        self.assertIn("hops_walked", w.kinds())
+        self.assertEqual(len(w.walks), 1)
+
+    async def test_2032_a_chain_of_short_hops_3_s_apart(self):
+        # 13,225 units after a popup: hops of 1,481, 956, 1,090, 1,430, 956 and 1,491, 3.25 s apart;
+        # the client was lost at the sixth.
+        w = settled(World(zone_map=line_map(length=20000, spacing=480)))
+        await w.go(P(13225, 0), mode="jump")
+        hops = [t for t, length, *_ in w.jumps if length <= gov.limit("hop_reach")]
+        self.assertGreaterEqual(min(b - a for a, b in zip(hops, hops[1:])), gov.limit("hop_gap"))
+        self.assertLessEqual(most_in_window(hops, 30), 5)
+
+    async def test_2023_a_door_trip_soon_after_a_long_jump(self):
+        # Old Town: 805, then 3,815 4 s later, 399 3 s after that, and 10 s later a trip to a door
+        # 4,938 away began with a 1,348 hop toward its landing; the client was lost at the hop.
+        w = settled(World(zone_map=line_map(length=12000, spacing=480)))
+        await w.go(P(805, 0), mode="jump")
+        w.t += 2.4
+        await w.go(P(805 + 3815, 0), mode="jump")
+        long_at = w.jumps[-1][0]
+        w.t += 2.9
+        await w.go(P(805 + 3815 + 399, 0), mode="jump")
+        self.assertGreaterEqual(w.jumps[-1][0] - long_at, gov.limit("gap") + gov.limit("long_jump_extra"),
+                                "the next teleport waits 15 s after a long jump")
+        w.t += 10
+        door = P(805 + 3815 + 399 + 4938, 0)
+        w.doors = [door]
+        self.assertEqual(await w.go(door, mode="jump"), "walked in")
+        after = [(t, length) for t, length, *_ in w.jumps if t > long_at]
+        self.assertTrue(all(length <= gov.limit("hop_reach") for _, length in after), after)
+        self.assertGreaterEqual(min(gaps(w.jumps[2:])), gov.limit("gap"))
+
+    async def test_2120_two_long_jumps_indoors(self):
+        # Inside a tower: 4,176, then 2,985 3 s later (held 1.4 s for the gap); refused 9 s later,
+        # a duel, and the client was lost.
+        w = settled(World(at=P(18, -1022, 2), zone=ROOM, zone_map=gov.ZoneMap()))
+        await w.go(P(-3837, 581, 2), mode="jump")
+        w.t += 2.5
+        await w.go(P(-872, 320, 2), mode="jump")
+        self.assertEqual(len(w.jumps), 2)
+        self.assertGreaterEqual(w.jumps[1][0] - w.jumps[0][0], gov.limit("long_jump_every"),
+                                "a second jump over 1,500 waits out the long-jump minute")
 
 
 if __name__ == "__main__":
