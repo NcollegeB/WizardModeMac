@@ -16,6 +16,8 @@ WizardModeMac runs the actual Deimos v3.14.1 engine (teleport, quest targeting, 
 | App window | A glossy "Aero"-style window: clear OFF/ON buttons for every option (they apply at once), a status panel with zone, quest, health, level and mana, Start and Stop, and a live activity log. |
 | Activity log | Shows what the bot does as it happens: moves and teleports, casts and combat plans, quest steps, health trips, and every key, click and hook it sends to the game. It reads the engine's `run/actions.log` and `run/events.jsonl` (nothing else), folds repeats, filters by kind, searches, and scrolls by itself until you scroll up to read. |
 
+English game client only: the engine still matches some of the game's words as the English client shows them (button labels, quest and message box text). Places are not among them: home, hubs, doors and wisps come from the game's own files and from what the engine has seen ([Engine/places.py](Engine/places.py)).
+
 It works by reading and writing the game client's memory, like Deimos does on Windows. That is against the game's terms of use and can get an account banned.
 
 ## Build and run

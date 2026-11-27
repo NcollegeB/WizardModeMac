@@ -17,6 +17,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "Engine"))
 import door_map  # noqa: E402
 import gear_data  # noqa: E402
+import places  # noqa: E402
 import spell_plan  # noqa: E402
 import spell_training  # noqa: E402
 import trainer_data  # noqa: E402
@@ -27,7 +28,8 @@ RAVENWOOD, COMMONS, NIGHTSIDE = "WizardCity/WC_Ravenwood", "WizardCity/WC_Hub", 
 DEATH_SCHOOL, FIRE_SCHOOL = "WizardCity/Interiors/WC_SchoolDeath", "WizardCity/Interiors/WC_SchoolFire"
 UNICORN = "WizardCity/WC_Streets/WC_Unicorn"
 KT_HUB, KT_SCHOOL, SPHINX = "Krokotopia/KT_Hub", "Krokotopia/Interiors/KT_School", "Krokotopia/KT_Hub_Sphinx"
-DORM = spell_training.DORM
+# Home as the engine knows it before the game has shown it one: the home Deimos's route knows.
+DORM = "WizardCity/Interiors/WC_Housing_Dorm_Interior"
 
 
 def needs(*spells, quest=None):
@@ -317,7 +319,7 @@ class SpellTrainingTests(unittest.TestCase):
     def configure(self):
         """A fresh engine start: new module state, the same run folder."""
         spell_training.configure(emit=lambda kind, **data: self.events.append((kind, data)), state=self.state, flags=self.flags,
-                                 run_dir=self.directory.name)
+                                 run_dir=self.directory.name, home=places.Places(home_zones=[DORM], hubs=[COMMONS, KT_HUB]))
         spell_training._run["book"] = FakeBook()
         spell_training._run["doors"] = FakeDoors(store_file=os.path.join(self.directory.name, spell_training.DOORS_SEEN))
 

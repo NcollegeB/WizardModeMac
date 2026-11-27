@@ -35,8 +35,9 @@ in-game gold) unless --no-potions is given or the control file turns them off.
   only reports unless --auto-equip-live is given. See auto_equip.py.
 - health guard (not in Deimos, on unless --no-health-guard): below 70% health the
   wizard stops questing, collects health wisps, and rests where health regenerates
-  (using the game's own dorm teleport in Wizard City, and its Go To Hub key to the
-  world's hub elsewhere, if nothing else helps) until back at 95%.
+  (using the game's own home teleport in home's world, and its Go To Hub key to the
+  world's hub elsewhere, if nothing else helps) until back at 95%. Home, hubs and wisps
+  come from the game's data and what the engine has seen: see places.py.
   Deimos alone walks a low-level wizard without potions straight back into the fight.
 - Team Up after a loss (not in Deimos, off unless --team-up-after-loss): after the
   wizard loses a duel, the next time questing enters a sigil on the same objective it
@@ -72,6 +73,7 @@ import home_world  # noqa: E402
 import state_store  # noqa: E402
 import stuck_doctor  # noqa: E402
 import zone_volumes  # noqa: E402
+import places  # noqa: E402
 import auto_equip  # noqa: E402
 import deck_update  # noqa: E402
 import spell_training  # noqa: E402
@@ -126,14 +128,12 @@ parser.add_argument("--no-team-up-always", dest="team_up_always", action="store_
 parser.add_argument("--stay-in-world", action="store_true",
                     help="side quests of the world he is in; never the main quest out of it (quest_book.py)")
 parser.add_argument("--stay-world", default="", metavar="WORLD",
-                    help="with --stay-in-world: the world to stay in (a zone path's first part, e.g. Krokotopia); "
+                    help="with --stay-in-world: the world to stay in (a zone path's first part, as the app lists them); "
                          "he is taken there and back there. Empty: the world he is in")
 parser.add_argument("--team-up-lost-to", metavar="OBJECTIVE",
                     help="count a loss on this objective that happened before the engine attached")
 parser.add_argument("--travel-mode", choices=travel.MODES, default=travel.DEFAULT,
                     help="how he moves inside a zone: one jump, short hops, or on foot (travel.py)")
-parser.add_argument("--team-up-test", metavar="PLACE",
-                    help="test aid: go to PLACE (a Wizard City street with a Team Up sigil), queue there and fight with the team")
 parser.add_argument("--until-objective-changes", action="store_true")
 parser.add_argument("--max-minutes", type=float, default=30)
 parser.add_argument("--control")
@@ -370,13 +370,19 @@ RECOVER_BELOW = 0.70
 RECOVER_UNTIL = 0.95
 # Mana too (the user, 2026-11-25: "he is out of mana rn"). He had walked into Triton Avenue with
 # 6 of 100 mana, could cast nothing and lost. Below 30% the guard holds questing as it does for
-# health, and lets go at 80%: a potion if he has one, then mana wisps, then rest in the Commons.
+# health, and lets go at 80%: a potion if he has one, then mana wisps, then rest in the hub.
 MANA_RECOVER_BELOW = 0.30
 MANA_RECOVER_UNTIL = 0.80
+# The game's home teleport. It takes a wizard to his dorm room, or to his house if he has one.
 DORM_BUTTON = ["WorldView", "windowHUD", "compassAndTeleporterButtons", "GotoDormButton"]
-PASS_THROUGH_ZONES = {"WizardCity/WC_Ravenwood"}
-REST_ZONES = {"WizardCity/WC_Hub"}
-# Outside the dorm's world the dorm button would take him out of that world for good (the way
+# Home, the hubs to rest in, the zone to walk through and where wisps are come from places.py:
+# the game's data and what the engine has seen. Until the game has shown them, the places
+# Deimos's own routes use stand in, read from its functions (its home route and its world
+# trip), so no place is named here.
+PLACES = places.Places(store_file=os.path.join(os.path.dirname(os.path.abspath(args.events)), "places.json"),
+                       home_zones=places.zones_in(deimos_utils.navigate_to_ravenwood),
+                       hubs=places.zones_in(deimos_utils.to_world))
+# Outside home's world the home teleport would take him out of that world for good (the way
 # back is the Spiral door, which the engine never uses). There the game's own Go To Hub key
 # (InputBindings.xml: GoHub = End) takes him to that world's hub, and he rests where it put him.
 GO_HUB_KEY = Keycode.END
@@ -439,16 +445,17 @@ async def health_guard(client) -> bool:
         recovery.update(last_mp=mana, last_gain=now)  # mana coming back counts as progress too
     recovery["last_mp"] = max(recovery["last_mp"], mana)
     zone = await client.zone_name()
-    if zone in PASS_THROUGH_ZONES:
-        # No mobs here and health comes back slowly; the way on leads through the
-        # Commons, where it comes back about three times faster and the guard holds.
+    if PLACES.is_pass_through(zone, zone_map(zone), await home_leads_to()):
+        # Where home's door leads, next to the hub (places.py): no mobs here and health comes
+        # back slowly; the way on leads through the hub, where it comes back about three times
+        # faster and the guard holds.
         recovery.update(last_hp=health, last_gain=now)
         return False
-    if zone not in REST_ZONES and zone != recovery.get("hub_zone") and not recovery["left_the_street"]:
+    if not PLACES.is_rest(zone) and zone != recovery.get("hub_zone") and not recovery["left_the_street"]:
         # Where there are mobs, standing still to recover gets the wizard pulled into the
         # next duel (it happened: 361 health, pulled in, down to 46). Take the safe wisps at
-        # once, and if that is not enough leave for the dorm (another world's hub, outside
-        # the dorm's world) straight away.
+        # once, and if that is not enough leave for home (the world's hub, outside home's
+        # world) straight away.
         recovery["left_the_street"] = True
         sprinter = SprintyClient(client)
         wisps = await safe_wisps(sprinter, health, maximum, mana, max_mana)
@@ -484,7 +491,7 @@ async def health_guard(client) -> bool:
         return True
     if health / maximum >= RECOVER_UNTIL and max_mana > 0 and mana / max_mana < MANA_RECOVER_UNTIL:
         # Health is back but mana is not, and mana does not come back by resting (2026-11-25:
-        # 0 of 100 for minutes in the Commons while health refilled). With no potion and no gold
+        # 0 of 100 for minutes in the hub while health refilled). With no potion and no gold
         # for one, mana wisps are the way: go where they are.
         if now - recovery["last_gain"] > 20 and now - recovery.get("mana_run_at", 0) > MANA_RUN_RETRY_SECONDS:
             recovery["mana_run_at"] = now
@@ -493,71 +500,142 @@ async def health_guard(client) -> bool:
             recovery["last_gain"] = time.time()
         return True
     if now - recovery["last_gain"] > 20 and now - recovery["dorm_tried"] > 180:
-        # Nothing heals here. The dorm is a Wizard City zone where health comes back; in
-        # another world the hub is the place (and if he stands in it already, he waits).
+        # Nothing heals here. Home is a zone with no mobs where health comes back; outside
+        # home's world the hub is the place (and if he stands in it already, he waits).
         await go_to_safety(client, health)
         recovery["last_gain"] = time.time()
     return True
 
 
-# Streets next to the Commons with mana wisps lying about, nearest first.
-MANA_STREETS = ("unicorn way", "firecat alley", "triton avenue")
 MANA_RUN_RETRY_SECONDS = 180
-MANA_STREET_SECONDS = 180
+MANA_STREET_SECONDS = 180    # in a zone where wisps are, waiting for safe ones to come back
+MANA_LOOK_SECONDS = 4        # in a zone just reached, before deciding it has no wisps at all
+MANA_RUN_ZONES = 4           # zones looked in per run, besides the one he is in
+
+
+def zone_map(zone):
+    """The navigator's zone map of the world `zone` is in (places.zone_graph), read once a world."""
+    world = worlds.world_of(zone)
+    maps = state.setdefault("zone_maps", {})
+    if world not in maps:
+        maps[world] = places.zone_graph(navigator_data("zoneMap.txt"), world)
+    return maps[world]
 
 
 async def mana_run(client) -> bool:
-    """Go to a street with mana wisps and take the safe ones (2,000 units from any mob)
-    until mana is back to MANA_RECOVER_UNTIL. True when it is.
+    """Take mana wisps away from mobs until mana is back to MANA_RECOVER_UNTIL. True when it is.
 
-    Those streets are Wizard City's. From another world only the Spiral door leads there, so
-    there Deimos's own potion trip does it instead: home to the Commons, buy, drink one at the
-    vendor, and Recall back to the mark it set before leaving."""
-    from wizwalker.extensions.wizsprinter.wiz_navigator import toZoneDisplayName
+    Where he is first, then the zones of this world nearest on the navigator's zone map, never
+    through a walled one (places.py: a zone where wisps were seen counts a step nearer, and one
+    that had none lately is left out). With none found and potions on, Deimos's own potion trip
+    does it instead: home to its vendor, buy, drink one there, and Recall to the mark it set."""
+    from wizwalker.extensions.wizsprinter.wiz_navigator import toZone
     health, maximum, mana, max_mana = await vitals(client)
     zone = await client.zone_name()
     emit("mana_run", mana=mana, max_mana=max_mana, zone=zone)
     sprinter = SprintyClient(client)
-    if not worlds.same_world(zone, DORM):
-        if not flags["potions"]:
+    walled = set(_load_json(WALLED_ZONES, []))   # zones the engine met a membership wall in, as the hunt skips them
+    for target in [zone] + PLACES.wisp_zones(zone_map(zone), zone, "mana", avoid=walled.__contains__, most=MANA_RUN_ZONES):
+        if state["stop"] is not None or not questing_running():
             return False
+        if target != await client.zone_name():
+            previous_teleport = client.__dict__.get("teleport")
+            client.teleport = walking_teleport(client)
+            try:
+                await asyncio.wait_for(toZone([client], target), 300)
+            except Exception as exc:  # noqa: BLE001
+                emit("mana_run_travel_failed", zone=target, error=type(exc).__name__)
+            finally:
+                if previous_teleport is None:
+                    client.__dict__.pop("teleport", None)
+                else:
+                    client.teleport = previous_teleport
+            for _ in range(20):
+                if not await client.is_loading():
+                    break
+                await asyncio.sleep(0.5)
+            if await client.zone_name() != target:
+                PLACES.note_unreached(target)
+                emit("mana_run_zone_unreached", zone=target, at=await client.zone_name())
+                continue
+        if await take_mana_wisps(client, sprinter, target):
+            return True
+    if flags["potions"] and state["stop"] is None:
         await bounded_refill_potions(client, mark=True)
         health, maximum, mana, max_mana = await vitals(client)
         return max_mana > 0 and mana / max_mana >= MANA_RECOVER_UNTIL
-    for street in MANA_STREETS:
-        if state["stop"] is not None or not questing_running():
-            return False
-        previous_teleport = client.__dict__.get("teleport")
-        client.teleport = walking_teleport(client)
+    return False
+
+
+WISP_SURVEY_SETTLE = 3   # seconds in a newly reached zone before its wisps are counted
+
+
+async def wisp_survey_loop(client):
+    """Counts the wisps of each zone he arrives in, once a visit, so the mana run knows where
+    they are before it needs them (places.py). Only zones with wisps are written down here: a
+    count of none right after arriving may be a zone still loading, so only the mana run's own
+    look rules a zone out. It only reads."""
+    sprinter = SprintyClient(client)
+    counted = None
+    while True:
+        await asyncio.sleep(2)
         try:
-            await asyncio.wait_for(toZoneDisplayName([client], "WC " + street), 300)
-        except Exception as exc:  # noqa: BLE001
-            emit("mana_run_travel_failed", street=street, error=type(exc).__name__)
-        finally:
-            if previous_teleport is None:
-                client.__dict__.pop("teleport", None)
-            else:
-                client.teleport = previous_teleport
-        deadline = time.time() + MANA_STREET_SECONDS
-        taken = 0
-        while time.time() < deadline and state["stop"] is None:
-            health, maximum, mana, max_mana = await vitals(client)
-            if max_mana <= 0 or mana / max_mana >= MANA_RECOVER_UNTIL:
-                emit("mana_run_done", mana=mana, max_mana=max_mana, wisps=taken, zone=await client.zone_name())
-                return True
-            if not await is_free(client):
-                await asyncio.sleep(1)  # a duel on the way: the combat loop has it
+            if await client.is_loading():
                 continue
-            here = await client.body.position()
-            wisps = await sprinter.find_safe_entities_from(await sprinter.get_mana_wisps())
-            if not wisps:
-                await asyncio.sleep(10)  # wisps come back after a while
+            zone = await client.zone_name()
+            if not zone or zone == counted:
                 continue
-            spots = sorted([await wisp.location() for wisp in wisps], key=lambda w: w.distance(here))
-            await client.teleport(spots[0])
-            taken += 1
-            await asyncio.sleep(1.5)
-        emit("mana_run_street_done", street=street, mana=mana, wisps=taken)
+            await asyncio.sleep(WISP_SURVEY_SETTLE)
+            if await client.is_loading() or await client.zone_name() != zone:
+                continue
+            mana, health = len(await sprinter.get_mana_wisps()), len(await sprinter.get_health_wisps())
+            if mana or health:
+                PLACES.note_wisps(zone, mana=mana or None, health=health or None)
+            counted = zone
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            continue
+
+
+async def take_mana_wisps(client, sprinter, zone) -> bool:
+    """Take the safe mana wisps in this zone for up to MANA_STREET_SECONDS. True once mana is
+    back. A zone with no mana wisp at all is left after a short look, and what was seen is kept
+    (places.py) for the next run."""
+    deadline = time.time() + MANA_STREET_SECONDS
+    looked_until = time.time() + MANA_LOOK_SECONDS
+    taken, noted = 0, False
+    mana = max_mana = 0
+    while time.time() < deadline and state["stop"] is None:
+        health, maximum, mana, max_mana = await vitals(client)
+        if max_mana <= 0 or mana / max_mana >= MANA_RECOVER_UNTIL:
+            emit("mana_run_done", mana=mana, max_mana=max_mana, wisps=taken, zone=zone)
+            return True
+        if not await is_free(client):
+            await asyncio.sleep(1)  # a duel on the way: the combat loop has it
+            continue
+        if await client.zone_name() != zone:
+            break   # something took him elsewhere (a duel's end, a dialogue)
+        every = await sprinter.get_mana_wisps()
+        if not noted and (every or time.time() >= looked_until):
+            with contextlib.suppress(Exception):
+                PLACES.note_wisps(zone, mana=len(every), health=len(await sprinter.get_health_wisps()))
+            noted = True
+        if not every:
+            if time.time() >= looked_until and not taken:
+                break   # none in this zone at all
+            await asyncio.sleep(10 if taken else 1)  # wisps come back after a while
+            continue
+        here = await client.body.position()
+        wisps = await sprinter.find_safe_entities_from(every)
+        if not wisps:
+            await asyncio.sleep(10)  # only near mobs now: they move, and wisps come back
+            continue
+        spots = sorted([await wisp.location() for wisp in wisps], key=lambda w: w.distance(here))
+        await client.teleport(spots[0])
+        taken += 1
+        await asyncio.sleep(1.5)
+    emit("mana_run_street_done", zone=zone, mana=mana, wisps=taken)
     return False
 
 
@@ -571,8 +649,37 @@ async def safe_wisps(sprinter, health, maximum, mana, max_mana):
     return await sprinter.find_safe_entities_from(found) if found else []
 
 
+def at_home(zone) -> bool:
+    """True in his home zone (places.py: where the home teleport lands)."""
+    return PLACES.is_home(zone)
+
+
+def left_home(zone) -> bool:
+    """True once he is somewhere (not loading) that is not home."""
+    return zone is not None and not PLACES.is_home(zone)
+
+
+def world_of_home() -> str:
+    """The world home lies in ("" while unknown, or for a house, which lies in no world)."""
+    return worlds.world_of(PLACES.home())
+
+
+async def note_home(client, why):
+    """The home teleport just put him where he stands: that zone is home, and that spot is where
+    a walk out of it starts (places.py)."""
+    with contextlib.suppress(Exception):
+        await asyncio.sleep(1)   # the arrival spot, once the zone has settled
+        zone = await client.zone_name()
+        if not zone or await client.is_loading():
+            return
+        at = await client.body.position()
+        if PLACES.learn_home(zone, (at.x, at.y, at.z)):
+            emit("home_learned", zone=zone, arrival=[round(at.x), round(at.y), round(at.z)], why=why)
+
+
 async def go_to_dorm(client, health, why="health_go_to_dorm"):
-    """The game's own dorm teleport: out of wherever this is, into a zone with no mobs."""
+    """The game's own home teleport: out of wherever this is, into a zone with no mobs. Where it
+    lands is home (note_home)."""
     recovery["dorm_tried"] = time.time()
     zone = await client.zone_name()
     emit(why, health=health, zone=zone)
@@ -580,12 +687,13 @@ async def go_to_dorm(client, health, why="health_go_to_dorm"):
     for _ in range(40):
         await asyncio.sleep(0.5)
         if await client.zone_name() not in (zone, None) and not await client.is_loading():
+            await note_home(client, why)
             break
 
 
 async def go_to_hub(client, health):
     """The game's own Go To Hub key: to the hub of the world he is in. Where it puts him is
-    remembered as the place to rest in that world."""
+    remembered as the place to rest in that world (places.py)."""
     recovery["dorm_tried"] = time.time()
     zone = await client.zone_name()
     emit("health_go_to_hub", health=health, zone=zone)
@@ -595,20 +703,22 @@ async def go_to_hub(client, health):
         now = await client.zone_name()
         if now not in (zone, None) and not await client.is_loading():
             recovery["hub_zone"] = now
+            PLACES.learn_hub(worlds.world_of(now), now)
             emit("hub_reached", zone=now)
             break
 
 
 async def go_to_safety(client, health, from_the_hub_too=False):
     """Out of wherever this is, into a zone with no mobs, without leaving the world he is in:
-    the dorm in the dorm's world (Wizard City), the world's hub anywhere else. In the hub
-    already he stays (from_the_hub_too: off the map, where only the game's teleport helps)."""
+    home in home's world, the world's hub anywhere else (a wizard whose home is a house always
+    goes to the hub). In the hub already he stays (from_the_hub_too: off the map, where only the
+    game's teleport helps)."""
     zone = await client.zone_name()
-    if worlds.same_world(zone, DORM) or not worlds.world_of(zone):
+    if PLACES.home_in(worlds.world_of(zone)) or not worlds.world_of(zone):
         await go_to_dorm(client, health)
     elif await taken_out_of_home_world(client) and await go_back_to_home_world(client):
         pass   # a dialogue took him out of his side-quest world (home_world.py): home first
-    elif from_the_hub_too or zone != recovery.get("hub_zone"):
+    elif from_the_hub_too or (zone != recovery.get("hub_zone") and not PLACES.is_rest(zone)):
         await go_to_hub(client, health)
     else:
         recovery["dorm_tried"] = time.time()
@@ -620,18 +730,55 @@ WALK_IN_TRANSIT = os.environ.get("ENGINE_WALK_IN_TRANSIT", "1") == "1"
 # graph. It follows the travel mode (travel.py) unless ENGINE_TRANSIT says otherwise.
 
 
-DORM = "WizardCity/Interiors/WC_Housing_Dorm_Interior"
+def home_exit(zone, near):
+    """The door out of home `zone` (places.exit_door): one door_map knows (seen, named, or the
+    navigator's), else the zone file's door-like volume nearest `near`. It reads the game's zone
+    files the first time (door_map caches them), so it is called off the event loop."""
+    doors = spell_training._doors()
+    known = []
+    with contextlib.suppress(Exception):
+        known = [door for door in doors.doors(worlds.world_of(zone)) if door["from"] == zone]
+    doorish = {}
+    with contextlib.suppress(Exception):
+        read = doors.zone(zone)
+        doorish = read.doorish() if read else {}
+    return places.exit_door(zone, known, doorish, near)
+
+
+async def home_leads_to():
+    """The zone home's door leads to: as last walked, else as the door data says, looked up once
+    a run off the event loop (None if unknown)."""
+    if PLACES.leads_to():
+        return PLACES.leads_to()
+    home = PLACES.home()
+    if not home:
+        return None
+    if state.get("home_leads_to", ("",))[0] != home:
+        out = None
+        with contextlib.suppress(Exception):
+            out = await asyncio.to_thread(spell_training._doors().exit_from, home)
+        state["home_leads_to"] = (home, out["to"] if out else None)
+    return state["home_leads_to"][1]
 
 
 async def leave_dorm(client) -> bool:
-    """Walk out of the dorm room, as Deimos's navigate_to_ravenwood does after teleporting home.
+    """Walk out of home by its door, as Deimos's navigate_to_ravenwood does after teleporting home.
 
     Deimos's potion refill begins by teleporting home and waiting for the loading screen. A
-    wizard who is already in his dorm never gets one and the refill waits forever (seen at
-    level 6, the level where Deimos starts buying potions). So nothing of Deimos's runs in
-    the dorm: the wizard is walked to the door first.
+    wizard who is already home never gets one and the refill waits forever (seen at level 6,
+    the level where Deimos starts buying potions). So nothing of Deimos's runs at home: the
+    wizard is walked out of the door first.
+
+    The walk starts from the spot the home teleport put him on (places.py; where he stands until
+    the engine has seen one): walking to the door from anywhere else can end outside the room
+    (2026-11-23: he stood in the sky past the floor edge and every retry backed him further
+    out). The door is the one door_map knows out of home, else the zone file's door-like volume
+    nearest that spot, and he walks through it as spell training walks through doors.
     """
     if not await is_free(client):
+        return False
+    home = await client.zone_name()
+    if not at_home(home):
         return False
     dorm_fails = state.get("dorm_fails", 0)
     if time.time() - state.get("dorm_seen", 0) > 120:
@@ -639,45 +786,56 @@ async def leave_dorm(client) -> bool:
     settle = state["dorm_seen"] + mac_adapter.ZONE_CHANGE_GAP_SECONDS - time.time()
     if settle > 0:
         await asyncio.sleep(settle)  # just arrived: let the zone change finish on the server first
-    emit("leaving_dorm", earlier_failures=dorm_fails)
-    # Start from where the game puts a wizard who arrives in the dorm. Walking to the door
-    # from anywhere else can end outside the room (2026-11-23: he stood in the sky past the
-    # floor edge and every retry backed him further out).
-    await client.teleport(XYZ(29.56, 4.14, 0.0))
-    await asyncio.sleep(1)
     if dorm_fails >= 2:
-        # Still inside after two tries: arrive afresh with the game's own dorm teleport.
+        # Still inside after two tries: arrive afresh with the game's own home teleport.
         state["dorm_fails"] = 0
         await click_window_by_path(client, DORM_BUTTON, True)
-        await asyncio.sleep(6)
-    await client.goto(70.15016174316406, 9.419374465942383)
-    # Deimos then walks backwards, which only leads out of the door if he faces the way he
-    # would after walking here from the arrival point. Coming from anywhere else he backs
-    # into a wall, so the facing is set, not assumed.
+        reloaded = False
+        for _ in range(40):
+            await asyncio.sleep(0.5)
+            loading = await client.is_loading()
+            reloaded = reloaded or loading
+            if reloaded and not loading:
+                break
+        if reloaded:
+            await note_home(client, "home teleport at home")
+        home = await client.zone_name()
+        if not at_home(home):
+            return False   # still loading, or somewhere unexpected: the next turn looks again
+    start = PLACES.arrival() if PLACES.home() == home else None
+    if start is None:
+        here = await client.body.position()
+        start = (here.x, here.y, here.z)
+    door = None
     with contextlib.suppress(Exception):
-        await client.body.write_yaw(utils.calculate_perfect_yaw(XYZ(29.56, 4.14, 0.0), XYZ(70.15, 9.42, 0.0)))
-    started = time.time()
-    while not await client.is_loading() and await client.zone_name() == DORM and time.time() - started < 20:
-        await client.send_key(Keycode.S, 0.1)
-    for _ in range(40):
-        if await client.zone_name() not in (DORM, None) and not await client.is_loading():
-            state["dorm_fails"] = 0
-            return True
-        await asyncio.sleep(0.5)
+        door = await asyncio.to_thread(home_exit, home, start)
+    emit("leaving_dorm", earlier_failures=dorm_fails, zone=home, volume=(door or {}).get("volume"),
+         source=(door or {}).get("source"), start=[round(v) for v in start])
+    arrived = home
+    if door is not None:
+        arrived = await spell_training.Game(client).through_door(door["spot"], home, start)
+    if left_home(arrived):
+        state["dorm_fails"] = 0
+        PLACES.learn_home_exit(home, arrived)
+        return True
     state["dorm_fails"] = dorm_fails + 1
-    emit("leaving_dorm_failed", failures=state["dorm_fails"])
+    emit("leaving_dorm_failed", failures=state["dorm_fails"], zone=home,
+         why="no door out of home is known" if door is None else "still at home")
+    if door is None and not state.get("home_exit_told"):
+        state["home_exit_told"] = True
+        notify("Your wizard is at home and the engine knows no door out of it. Walk him out once and it will remember.")
     return False
 
 
 spell_training.configure(emit=emit, state=state, flags=flags, run_dir=os.path.dirname(os.path.abspath(args.events)),
-                         dorm_button=DORM_BUTTON, leave_dorm=leave_dorm)
+                         dorm_button=DORM_BUTTON, leave_dorm=leave_dorm, home=PLACES)
 
 
 auto_equip.configure(emit=emit, state=state, flags=flags, run_dir=os.path.dirname(os.path.abspath(args.events)))
 
 
 async def guarded_auto_quest_solo(self, *args_, **kwargs):
-    if await self.client.zone_name() == DORM:
+    if at_home(await self.client.zone_name()):
         await leave_dorm(self.client)
         return
     if state.pop("reset_position", False) and await is_free(self.client):
@@ -1498,10 +1656,12 @@ Quester.auto_collect_rewrite = guarded_auto_collect_rewrite
 # now gets a time limit, and after a failed trip potions are left alone for a while.
 POTION_TRIP_SECONDS = 120
 POTION_RETRY_SECONDS = 20 * 60
-HUB = "WizardCity/WC_Hub"
 POTION_GOLD_STEP = 100
 POTION_MEMORY = LEARNED.handle("potion-backoff")
 _refill_potions = deimos_utils.refill_potions
+# Where Deimos's potion trip ends: the zone its refill_potions checks for before setting a mark
+# (read from Deimos's own code, places.zones_in, so the route and this check always agree).
+POTION_HUB = next(iter(places.zones_in(_refill_potions)), None)
 
 
 async def bounded_refill_potions(client, mark=False, recall=True, original_zone=None):
@@ -1516,7 +1676,7 @@ async def bounded_refill_potions(client, mark=False, recall=True, original_zone=
             return
     before = await client.stats.potion_charge()
     started_in = await client.zone_name()
-    if started_in == HUB:
+    if started_in == POTION_HUB:
         recall = False  # as Deimos's own auto_potions_force_buy does: there is nowhere to recall to
     emit("potion_trip", potions=before, zone=started_in, recall=recall)
     try:
@@ -1548,8 +1708,8 @@ async def bounded_refill_potions(client, mark=False, recall=True, original_zone=
         POTION_MEMORY.write({"gold": seen["gold"]})
     emit("potion_trip_gave_up", retry_in_minutes=POTION_RETRY_SECONDS // 60, needs_gold_above=seen.get("gold", 0) + POTION_GOLD_STEP, **seen)
     if mark and recall and not worlds.same_world(await client.zone_name(), started_in):
-        # The trip left another world for the Commons and stopped before Deimos's Recall.
-        # Without it he would stay in Wizard City, and only the Spiral door leads back.
+        # The trip left another world for the potion vendor's and stopped before Deimos's
+        # Recall. Without it he would stay in that world, and only the Spiral door leads back.
         await recall_to_mark(client, started_in)
 
 
@@ -1629,13 +1789,23 @@ def notify(text):
     state["notice"] = {"id": time.time(), "text": text}
 
 
-GAME_LOG = r"C:\ProgramData\KingsIsle Entertainment\Wizard101\Bin\WizardClient.log"
+def game_log_path():
+    """The client's own log, in the Bin folder of the install the running client was started
+    from (wizwalker's get_wiz_install, which the session points at the client with Deimos's
+    override_wiz_install_using_handle). None when no install is known."""
+    with contextlib.suppress(Exception):
+        from wizwalker.utils import get_wiz_install
+        return os.path.join(str(get_wiz_install()), "Bin", "WizardClient.log")
+    return None
 
 
 def keep_game_log():
     """The game starts a new log at every launch, so the end of a dead client's log is saved first."""
+    path = game_log_path()
+    if not path:
+        return None
     try:
-        with open(GAME_LOG, "rb") as f:
+        with open(path, "rb") as f:
             f.seek(0, 2)
             f.seek(max(0, f.tell() - 400_000))
             tail = f.read()
@@ -1719,31 +1889,18 @@ async def go_to_quiet_realm(client):
 
 
 TEAM_UP_BUTTON = ["WorldView", "NPCRangeWin", "imgBackground", "TeamUpButton"]  # Deimos src/paths.py
-TEAM_UP_HOLD_FILE = os.path.join(os.path.dirname(os.path.abspath(args.events)), "hold_at_team_up")
-TEAM_UP_HOLD_SECONDS = 180
 
 
 async def watch_team_up(client, key_name):
-    """Runs before every key. Reports a sigil that offers Team Up, and can hold the X that enters it.
-
-    Asked for on 2026-11-24 so the Team Up work can take over at the right moment: with the
-    file run/hold_at_team_up present, X is held back for up to three minutes (or until the
-    engine is told to stop) once the Team Up button is on screen.
-    """
+    """Runs before every key. Reports a sigil that offers Team Up (Tools/Probes/probe_team_up.py
+    can hold the X that enters it, for a test)."""
     if key_name != "X" or not await is_visible_by_path(client, TEAM_UP_BUTTON):
         return
     spot = (await client.zone_name(), await read_objective(client))
     if state.get("team_up_seen") != spot:
         state["team_up_seen"] = spot
-        hold = os.path.exists(TEAM_UP_HOLD_FILE)
-        emit("team_up_available", zone=spot[0], objective=(spot[1] or "")[:80], holding=hold)
-        notify("A Team Up sigil is in front of your wizard" + (": waiting before entering." if hold else "."))
-        waited = time.time()
-        while hold and state["stop"] is None and not os.path.exists(args.stop) and time.time() - waited < TEAM_UP_HOLD_SECONDS \
-                and os.path.exists(TEAM_UP_HOLD_FILE):
-            await asyncio.sleep(0.5)
-        if hold and (state["stop"] is not None or os.path.exists(args.stop)):
-            raise asyncio.CancelledError()  # stopping: do not enter
+        emit("team_up_available", zone=spot[0], objective=(spot[1] or "")[:80])
+        notify("A Team Up sigil is in front of your wizard.")
 
 
 mac_adapter.before_key = watch_team_up
@@ -2197,178 +2354,6 @@ async def approach_sigil_for_team_up(client, original_teleport, original_send_ke
         team_up["armed"] = None  # this sigil has no Team Up: go in alone rather than walk up again
         team_up_spend(await read_objective(client))
     return False
-
-
-ENTRANCE_WORDS = ("sigil", "door", "portal", "entrance", "dungeon", "tower", "gate")
-# Team Up entrances the navigator's map does not reach, from earlier runs' quest markers.
-# Lord Nightshade (2026-11-25): Triton Avenue's door to the Haunted Cave, then the sigil.
-TEAM_UP_ENTRANCES = {
-    "haunted cave": {"via": "triton avenue", "via_zone": "WizardCity/WC_Streets/WC_Triton", "door": (-37005, 3289, 59),
-                     "zone": "WizardCity/WC_Streets/WC_HauntedCave", "sigil": (9156, 11552, -134)},
-}
-
-
-async def entrances_in_zone(client):
-    """Objects named like an entrance, nearest first (sigils_near looks for "sigil" only)."""
-    here = await client.body.position()
-    found = []
-    for entity in await client.get_base_entity_list():
-        with contextlib.suppress(Exception):
-            name = await (await entity.object_template()).object_name()
-            if any(word in name.lower() for word in ENTRANCE_WORDS):
-                where = await entity.location()
-                found.append((where.distance(here), name, where))
-    return [(name, where) for _, name, where in sorted(found, key=lambda f: f[0])]
-
-
-TEAM_UP_TEST_FIGHTS = 3
-TEAM_UP_TEST_MINUTES = 30
-TEAM_UP_TEST_FILE = os.path.join(os.path.dirname(os.path.abspath(args.events)), "team_up_test")
-
-
-def take_team_up_test_request():
-    """The place written in run/team_up_test, if any; the file is used up (one test per request)."""
-    try:
-        with open(TEAM_UP_TEST_FILE, encoding="utf-8") as f:
-            place = f.read().strip()
-        os.remove(TEAM_UP_TEST_FILE)
-        return place or None
-    except OSError:
-        return None
-
-
-async def team_up_test(client, place):
-    """Test aid (--team-up-test PLACE): queue for Team Up at a sigil in PLACE, fight with the team.
-
-    Checks team fights on a new client build without waiting for a loss. On r815378 the hand
-    read empty in the Team Up fight at Lord Nightshade (2026-11-25 09:40Z), so the wizard passed
-    every round. Questing stays off; the queue, the walk to the team's fight and the duels
-    are the code that runs after a loss. If no team forms he does not go in alone. Ends
-    after TEAM_UP_TEST_FIGHTS team fights, when he leaves the instance, or after
-    TEAM_UP_TEST_MINUTES.
-    """
-    team_up["test"] = True
-    flags["teamUpAfterLoss"] = True
-    started = time.time()
-    await asyncio.sleep(8)  # time for a travel mode written to control.json just after the start
-    # Not into mob streets with nothing to cast (2026-11-25: 6 mana, lost in Triton Avenue).
-    if flags["healthGuard"]:
-        waited = time.time()
-        while time.time() - waited < 900 and state["stop"] is None and await health_guard(client):
-            await asyncio.sleep(2)
-    emit("team_up_test", place=place, zone=await client.zone_name(), travel=travel.mode())
-    from wizwalker.extensions.wizsprinter.wiz_navigator import toZoneDisplayName
-    # The way questing's transit goes: on foot in walk mode, else short of each door and walking in.
-    entrance = TEAM_UP_ENTRANCES.get(place.lower())
-    previous_teleport = client.__dict__.get("teleport")
-    client.teleport = walking_teleport(client)
-    # The walk leaves for the health guard below 70% (it hands over to questing, which is off
-    # here), so the guard stands aside for the trip; duels on the way still use potions.
-    guard_before, flags["healthGuard"] = flags["healthGuard"], False
-    try:
-        if (not entrance or await client.zone_name() != entrance["zone"]) and await client.zone_name() not in known_travel_zones(await client.zone_name()):
-            # The navigator's map does not know this zone (a cave, a dungeon street): start from
-            # the dorm, as travel_to_quest_zone does.
-            await go_to_dorm(client, await client.stats.current_hitpoints())
-            for _ in range(80):
-                if await client.zone_name() == DORM and not await client.is_loading():
-                    break
-                await asyncio.sleep(0.5)
-            await asyncio.sleep(3)
-            await leave_dorm(client)
-            for _ in range(80):
-                if await client.zone_name() not in (DORM, None) and not await client.is_loading():
-                    break
-                await asyncio.sleep(0.5)
-        if not entrance or await client.zone_name() != entrance["zone"]:
-            result = await asyncio.wait_for(toZoneDisplayName([client], "WC " + (entrance or {}).get("via", place).lower()), 600)
-            if entrance and await client.zone_name() != entrance["via_zone"]:
-                # The navigator did not get him to the street with the door: its coordinates mean
-                # nothing anywhere else (live 2026-11-25: a 32,840-unit "door" in the Shopping District).
-                emit("team_up_test_done", result=f"did not reach {entrance['via']}", zone=await client.zone_name())
-                return
-            if entrance:
-                # The last door by hand: walked or jumped up to the way the travel mode says.
-                for _ in range(3):
-                    if await client.zone_name() == entrance["zone"]:
-                        break
-                    while await client.in_battle():
-                        await asyncio.sleep(1)
-                    await client.teleport(XYZ(*entrance["door"]))
-                    for _ in range(60):
-                        if await client.zone_name() == entrance["zone"] and not await client.is_loading():
-                            break
-                        await asyncio.sleep(0.5)
-        else:
-            result = "already there"
-    except Exception as exc:  # noqa: BLE001
-        result = type(exc).__name__
-    finally:
-        flags["healthGuard"] = guard_before
-        if previous_teleport is None:
-            client.__dict__.pop("teleport", None)
-        else:
-            client.teleport = previous_teleport
-    zone = await client.zone_name()
-    sigils = await sigils_near(client, await client.body.position(), radius=1e6)
-    if entrance and zone == entrance["zone"]:
-        sigils = [(place, XYZ(*entrance["sigil"]))] + sigils
-    if not sigils:
-        # Some entrances are doors rather than "sigil" objects (Bastilla's in Firecat Alley,
-        # 2026-11-23): try what is named like an entrance, nearest first.
-        sigils = await entrances_in_zone(client)
-    emit("team_up_test_arrived", zone=zone, result=str(result)[:80],
-         sigils=[[name, round(where.x), round(where.y), round(where.z)] for name, where in sigils[:12]])
-    queued = False
-    for name, where in sigils[:8]:
-        for _ in range(3):  # a mob can pull him into a duel on the way up
-            while await client.in_battle() or await client.is_loading():
-                await asyncio.sleep(1)
-            team_up["armed"] = {"objective": await read_objective(client) or "test", "at": time.time(), "zone": zone}
-            team_up["sigil"] = where
-            outcome = await approach_sigil_for_team_up(client, lambda xyz: type(client).teleport(client, xyz),
-                                                      client._team_up_original_send_key, name, where)
-            if outcome is True:
-                queued = True
-                break
-            if not await client.in_battle():
-                break  # no button at this one: try the next sigil
-        if queued:
-            break
-    if not queued:
-        emit("team_up_test_done", result="no Team Up button at any sigil here")
-        return
-    fights, was_in_battle = 0, False
-    while time.time() - started < TEAM_UP_TEST_MINUTES * 60 and state["stop"] is None:
-        await asyncio.sleep(1)
-        battle = await client.in_battle()
-        if battle and not was_in_battle:
-            fights += 1
-            emit("team_up_test_fight", number=fights)
-        was_in_battle = battle
-        if battle or team_up["waiting"]:
-            continue  # in the queue or walking to the first fight: team_up_wait has it
-        if not team_up.get("instance"):
-            emit("team_up_test_done", result="no team formed", fights=fights)
-            return
-        if await client.zone_name() != team_up["instance"]:
-            emit("team_up_test_done", result="left the instance", fights=fights)
-            return
-        if fights >= TEAM_UP_TEST_FIGHTS:
-            emit("team_up_test_done", result=f"fought {fights} team fights", fights=fights)
-            return
-        if not await is_free(client):
-            continue
-        await asyncio.sleep(3)  # the team gathers after a fight
-        team_up["joining"] = True
-        try:
-            joined = await join_team_fight(client, True)
-        finally:
-            team_up["joining"] = False
-        if not joined and not await client.in_battle():
-            emit("team_up_test_done", result="no next fight found", fights=fights)
-            return
-    emit("team_up_test_done", result="time limit", fights=fights)
 
 
 def marker_key(zone, where):
@@ -3022,6 +3007,8 @@ async def auto_equip_loop(client):
 LOOPS += (auto_equip_loop,)
 # Notes each door he walks through, so spell training can find its way to trainers later.
 LOOPS += (spell_training.door_watch_loop,)
+# Counts the wisps where he arrives, so the mana run knows where to look (places.py).
+LOOPS += (wisp_survey_loop,)
 
 
 def start_loops(client):
@@ -3714,8 +3701,8 @@ async def taken_out_of_home_world(client) -> bool:
 
 
 async def go_back_to_home_world(client) -> bool:
-    """Take him to the world side questing belongs in: the dorm for Wizard City, the dorm and
-    then the Spiral door for any other (user, 2026-11-26: "use the dorm and then ..."; "what if
+    """Take him to the world side questing belongs in: home for home's world, home and then the
+    Spiral door for any other (user, 2026-11-26: "use the dorm and then ..."; "what if
     I want krokotopia"). True while that is under way (or was just tried)."""
     home = home_world_name()
     if not home or state.get("home_return_busy"):
@@ -3736,7 +3723,7 @@ async def go_back_to_home_world(client) -> bool:
             if state["world_trip_wait_zone"] == zone:
                 return False   # a dungeon he is finishing first (world_trip)
             state["world_trip_wait_zone"] = None
-        if home != worlds.world_of(DORM):
+        if home != world_of_home():
             if world_trip_paused(home):
                 return False   # trips there failed: side quests where he is for now
             state["world_trip"] = home
@@ -3770,8 +3757,8 @@ def world_trip_paused(world) -> bool:
 
 
 async def world_trip(client, world):
-    """To `world` through Wizard City: the dorm (from any world), out of it, the navigator to the
-    zone of Wizard City's Spiral door (wizsprinter's uniqueObjectLocations.txt), the door, the
+    """To `world` through home's world: home (from any world), out of it, the navigator to the
+    zone of that world's Spiral door (wizsprinter's uniqueObjectLocations.txt), the door, the
     world's button on its map ("wbtn" + the world's key, as the game names them) and Teleport.
     Questing waits meanwhile (a hold, holds.py) and comes back on whatever ends the trip."""
     mine = hold_questing("world_trip", detail=world_words(world), task=asyncio.current_task())
@@ -3808,13 +3795,13 @@ async def world_trip(client, world):
     try:
         emit("world_trip", world=world, name=world_words(world), zone=started_in, attempt=tries[world])
         if tries[world] == 1:
-            notify(f"Taking your wizard to {world_words(world)} for its side quests: the dorm, then the Spiral door.")
+            notify(f"Taking your wizard to {world_words(world)} for its side quests: home, then the Spiral door.")
         here = await client.zone_name() or ""
         doors = worlds.spiral_door_zones(navigator_data("uniqueObjectLocations.txt"))
-        start_door = doors.get(worlds.world_of(DORM), "")
-        if worlds.world_of(here) != worlds.world_of(DORM) or (here != start_door and spell_training._doors().route(here, start_door) is None):
-            # Any world's dorm button leads to Wizard City, and from a zone with no known doors
-            # to the Spiral door (a building, a cave, a dungeon) the dorm is the way out.
+        start_door = doors.get(world_of_home(), "")
+        if worlds.world_of(here) != world_of_home() or (here != start_door and spell_training._doors().route(here, start_door) is None):
+            # Any world's home teleport leads home, and from a zone with no known doors to the
+            # Spiral door (a building, a cave, a dungeon) home is the way out.
             await close_info_box(client)
             await go_to_dorm(client, await client.stats.current_hitpoints(), why="world_trip_dorm")
             if await in_a_dungeon():
@@ -3823,11 +3810,11 @@ async def world_trip(client, world):
             if not await client.is_loading():
                 break
             await asyncio.sleep(0.5)
-        if await client.zone_name() == DORM:
+        if at_home(await client.zone_name()):
             await asyncio.sleep(3)
             await leave_dorm(client)
             for _ in range(80):
-                if await client.zone_name() not in (DORM, None) and not await client.is_loading():
+                if left_home(await client.zone_name()) and not await client.is_loading():
                     break
                 await asyncio.sleep(0.5)
         here = await client.zone_name() or ""
@@ -4027,7 +4014,7 @@ async def objective_outside_world(client) -> bool:
 
 
 async def _side_quest_instead(client=None, after_wall=False):
-    """Track another Wizard City side quest; True when one is tracked (or was, moments ago).
+    """Track another side quest of this world; True when one is tracked (or was, moments ago).
 
     The Spiral map can be closed twice in a row while the book is being read: on
     2026-11-26 05:42Z the second call found the first one busy, stopped the engine, and the
@@ -4094,7 +4081,7 @@ async def _side_quest_instead(client=None, after_wall=False):
                 emit("side_quest_instead", quest=picked["name"], zone=picked["world"], was=before[:80])
                 why = ("That quest leads behind the membership paywall" if after_wall
                        else "The main quest leads to another world")
-                notify(f"{why}. Doing the Wizard City side quest “{picked['name']}” instead.")
+                notify(f"{why}. Doing the side quest “{picked['name']}” instead.")
                 return True
             emit("no_side_quest_left", was=before[:80])
             # None left in the book: go and find new ones (user, 2026-11-26).
@@ -4354,7 +4341,7 @@ async def _do_what_the_tutorial_asks(client):
 
 
 async def _back_onto_the_map(client):
-    """The dorm, then out of its door: a zone the navigator's map lists."""
+    """Home, then out of its door: a zone the navigator's map lists."""
     with contextlib.suppress(Exception):
         await _through_a_tutorial(client)
     with contextlib.suppress(Exception):
@@ -4362,7 +4349,7 @@ async def _back_onto_the_map(client):
     before = await client.zone_name()
     await go_to_dorm(client, await client.stats.current_hitpoints(), why="hunt_via_dorm")
     for _ in range(60):
-        if await client.zone_name() == DORM and not await client.is_loading():
+        if at_home(await client.zone_name()) and not await client.is_loading():
             break
         await asyncio.sleep(0.5)
     if await client.zone_name() == before:
@@ -4377,11 +4364,11 @@ async def _back_onto_the_map(client):
                 emit("hunt_door_out", zone=before, volume=name, arrived=arrived)
                 if arrived != before:
                     break
-    if await client.zone_name() == DORM:
+    if at_home(await client.zone_name()):
         await asyncio.sleep(3)
         await leave_dorm(client)
         for _ in range(80):
-            if await client.zone_name() not in (DORM, None) and not await client.is_loading():
+            if left_home(await client.zone_name()) and not await client.is_loading():
                 break
             await asyncio.sleep(0.5)
 
@@ -4397,19 +4384,19 @@ async def _world_after_talk(client) -> str:
 
 
 async def _home_for_the_hunt(client):
-    """Back from the world an NPC's talk took him to, and out of the dorm, for the next zone."""
+    """Back from the world an NPC's talk took him to, and out of home, for the next zone."""
     for _ in range(3):
         if not await taken_out_of_home_world(client):
             break
         state["home_return_tried"] = 0
         if not await go_back_to_home_world(client):
-            return   # a home the dorm does not lead to
+            return   # a home world the home teleport does not lead to
         await asyncio.sleep(3)
-    if await client.zone_name() == DORM:
+    if at_home(await client.zone_name()):
         await asyncio.sleep(3)
         await leave_dorm(client)
         for _ in range(60):
-            if await client.zone_name() not in (DORM, None) and not await client.is_loading():
+            if left_home(await client.zone_name()) and not await client.is_loading():
                 break
             await asyncio.sleep(0.5)
 
@@ -4685,9 +4672,9 @@ async def session(credentials) -> str:
                 await go_to_safety(client, await client.stats.current_hitpoints(), from_the_hub_too=True)
         tasks = start_loops(client)
         guard = lifecycle.spawn(contained(watchdog(client)), name="watchdog")
-        place = args.team_up_test or take_team_up_test_request()
-        if place and not state.get("team_up_test"):
-            state["team_up_test"] = lifecycle.spawn(contained(team_up_test(client, place)), name="team_up_test",
+        if TEST_AID is not None and not state.get("team_up_test"):
+            # Kept under the key the window and travel rules already watch for a test.
+            state["team_up_test"] = lifecycle.spawn(contained(TEST_AID(client, globals())), name="team_up_test",
                                                     session_level=True)
         failures = []
         gone_since = None
@@ -4817,6 +4804,10 @@ async def session(credentials) -> str:
 
 # Tasks beside the loops that move the wizard about. They outlive a restart of the loops
 # (lifecycle.spawn(session_level=True)), are retired as a Stop begins and cancelled at the detach.
+# A test aid from Tools/Probes (probe_team_up.py) runs inside a session: the probe starts this
+# file with runpy and passes TEST_AID, a coroutine function called once as TEST_AID(client,
+# globals()). The app passes none.
+TEST_AID = globals().get("TEST_AID")
 TRAVELLING_TASKS = ("hunt_task", "side_quest_after_stall", "team_up_test", "doctor_task", "world_trip_task")
 MAX_RELAUNCHES_PER_HOUR = 3
 MAX_LOOP_FAILURES = 5  # in ten minutes
