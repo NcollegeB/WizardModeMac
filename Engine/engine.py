@@ -55,6 +55,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 import traceback
 
@@ -147,7 +148,19 @@ parser.add_argument("--spell-training", action="store_true")
 parser.add_argument("--spell-training-live", action="store_true")
 parser.add_argument("--auto-equip", action="store_true")
 parser.add_argument("--auto-equip-live", action="store_true")
-args = parser.parse_args()
+
+
+def parse_arguments(argv=None):
+    """The engine's command line. Run as a program, it reads the real one. Imported instead (by
+    a test), it starts from the defaults with its run files in a new temporary folder, so an
+    import writes nothing into a real run and starts nothing: run() below starts the engine."""
+    if argv is None and __name__ != "__main__":
+        folder = tempfile.mkdtemp(prefix="wizardmode-engine-")
+        argv = ["--events", os.path.join(folder, "events.jsonl"), "--stop", os.path.join(folder, "stop")]
+    return parser.parse_args(argv)
+
+
+args = parse_arguments()
 
 # Game text can hold characters the runtime's console encoding lacks; printing one must
 # never take a loop down (it did, in a spell training step, on 2026-11-24).
@@ -4891,6 +4904,12 @@ async def main():
     await lifecycle.finish(_report_leftovers)
 
 
-logger.remove()
-logger.add(sys.stdout, level=os.environ.get("ENGINE_LOG_LEVEL", "INFO"), format="{time:HH:mm:ss} {level} {message}")
-asyncio.run(main())
+def run():
+    """Start the engine: log to stdout and run main() until it stops."""
+    logger.remove()
+    logger.add(sys.stdout, level=os.environ.get("ENGINE_LOG_LEVEL", "INFO"), format="{time:HH:mm:ss} {level} {message}")
+    asyncio.run(main())
+
+
+if __name__ == "__main__":   # also under Tools/Probes/probe_team_up.py, which runs this file as __main__
+    run()

@@ -1,0 +1,38 @@
+# The app's Swift build and tests on macOS, for pull requests that change Swift.
+# macOS minutes count ten times on a private repository, so this runs only when a pull
+# request touches the app's sources, its tests or the package (or when started by hand).
+name: Swift tests
+
+on:
+  pull_request:
+    paths:
+      - "Sources/**"
+      - "Tests/WizardModeCoreTests/**"
+      - "Package.swift"
+      - "Package.resolved"
+      - ".github/workflows/swift-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  swift:
+    name: Swift build and tests
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Show the toolchain
+        run: swift --version
+
+      - name: Build
+        run: swift build
+
+      - name: Test
+        run: swift test
