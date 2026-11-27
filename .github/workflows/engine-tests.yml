@@ -1,0 +1,64 @@
+# The engine's Python tests on Linux, for every pull request and every push to main.
+# No game is needed: what the engine reads from the game is stood in for by the tests.
+# The combat tests also need the pinned Deimos sources, which are fetched here the way
+# Tools/DeimosRuntime/prepare.sh fetches them (same commit, same folders), and cached.
+name: Engine tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Python engine tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+
+      # The engine runs on the Python inside its runtime (python313.dll, see build.py).
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install the pure-Python packages the combat tests use
+        run: python -m pip install --disable-pip-version-check loguru lark
+
+      - name: Read the pinned Deimos commit from prepare.sh
+        id: pin
+        run: |
+          commit="$(sed -n 's/^PIN=//p' Tools/DeimosRuntime/prepare.sh)"
+          test -n "$commit"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the Deimos sources
+        id: deimos
+        uses: actions/cache@v5
+        with:
+          path: .build/deimos-src
+          key: deimos-src-${{ steps.pin.outputs.commit }}
+
+      - name: Fetch the pinned Deimos sources
+        if: steps.deimos.outputs.cache-hit != 'true'
+        env:
+          PIN: ${{ steps.pin.outputs.commit }}
+        run: |
+          upstream=.build/deimos-upstream
+          git init -q "$upstream"
+          git -C "$upstream" fetch -q --depth 1 https://github.com/Deimos-Wizard101/Deimos-Wizard101 "$PIN"
+          mkdir -p .build/deimos-src
+          git -C "$upstream" archive "$PIN" libs/wizwalker/wizwalker libs/wizwalker/LICENSE \
+              libs/wizsprinter/wizwalker libs/wizsprinter/LICENSE src locale LICENSE | tar -x -C .build/deimos-src
+          echo "$PIN" > .build/deimos-src/PINNED_COMMIT
+
+      - name: Run the engine tests
+        run: python -m unittest discover -s Tests/EngineTests

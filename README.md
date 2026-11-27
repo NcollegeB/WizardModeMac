@@ -52,6 +52,8 @@ python3 -m unittest discover -s Tests/EngineTests
 
 The engine tests run without the game. The combat tests also need the pinned Deimos sources from `prepare.sh` (or `DEIMOS_SRC` pointing at a Deimos checkout) and are skipped without them. A few tests compare against the installed game's data files and are skipped when the game is not installed.
 
+GitHub runs the same checks by itself (`.github/workflows/`). The engine tests run on Linux for every pull request and every push to `main`, with the pinned Deimos sources fetched so the combat tests run too. `swift build` and `swift test` run on macOS for pull requests that change the app's Swift sources, its tests or `Package.swift`, and can be started by hand from the Actions tab.
+
 ### Settings
 
 The app's toggles cover everyday use. These environment variables are for other setups and for development:
