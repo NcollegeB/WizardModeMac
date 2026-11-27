@@ -26,19 +26,24 @@ Here:
 - The engine's own logs (events.jsonl, actions.log, lost-*.log) are kept under a set size.
 - The files from before this module are read into the stores once and copied to a backup folder;
   the originals are left where they were. If an older build writes them again (after a rollback),
-  the changes are read in at the next start.
+  the changes are read in at the next start. Those files kept no times, so an entry read in from
+  one gets the time the run's own logs show for it (events.jsonl, actions.log). One the logs do
+  not show is marked as learned on or before the old file's last write, never given that time as
+  if it were known.
 
     python3 Engine/state_store.py report RUN_DIR [--json]    what was learned, for whom and why
 
 Nothing here imports the game: the module runs under the Deimos runtime and in the tests.
 """
+import bisect
+import calendar
 import contextlib
 import copy
 import glob
 import hashlib
 import json
 import os
-import shutil
+import re
 import sys
 import time
 
@@ -71,6 +76,7 @@ REPLACE_WAIT = 0.02
 # its store's life.
 MAX_DOUBLINGS = 3
 WHY_CHARS = 160
+UNDATED_WHY = "learned before the store, whose old files kept no times"
 
 
 class Spec:
@@ -117,6 +123,31 @@ STORES = {spec.name: spec for spec in (
 LOGS = {"events.jsonl": (16_000_000, 4), "actions.log": (16_000_000, 4)}
 # Copies of a lost client's game log: the newest kept, by count and by bytes in all.
 LOST_LOGS = ("lost-*.log", 30, 24_000_000)
+
+# The files from before this module kept no times. Where an entry came from shows in events.jsonl
+# (engine.emit) when it was learned: store -> [(event kind, the field naming the entry, the other
+# fields it must hold, the reason it gives)]. A refusal shows in actions.log instead
+# (_LogTimes.refusals). Both as the builds before this module wrote them (2026-11-23 to 27): only
+# their lines are read for this, so later changes to those events do not matter here. An entry no
+# log shows keeps the old file's time, marked "undated": it was learned on or before then.
+WITNESSES = {
+    "finder-dead-ends": (("named_talk", "target", {"prompt": False}, "no talk prompt next to them"),),
+    "given-up-steps": (("side_quest_given_up", "objective", {}, "stalled {stalls} times"),),
+    "walled-side-quests": (("side_quest_not_tracked", "quest", {}, "tracking it did not change the quest he follows"),),
+    "hunt-skip-zones": (("hunt_zone_skipped_from_now", "zone", {}, "the trip there ended in {arrived}, off the map"),),
+}
+# The newest bytes of each log read for those times (a log from before this module could be huge;
+# about a second for 100 MB).
+LOG_SCAN_BYTES = 128_000_000
+# actions.log gives a time of day only (_LogTimes): a silence this long between two of its lines
+# may hide whole days, and events.jsonl lines this close show the engine was running; days are
+# looked for this far back.
+SILENCE = 30 * 60
+NEAR = 10 * 60
+DAYS_BACK = 60
+# A time from the logs counts for an old file's entry when it is no later than the file's last
+# write (plus this much for the write itself).
+WRITE_SLACK = 5.0
 
 _owned = {"logs": False}
 
@@ -279,6 +310,7 @@ class Store:
         self.wizard = None
         self._docs = {}
         self._migrated = set()
+        self._logs = None
 
     # -- where things are
 
@@ -497,7 +529,12 @@ class Store:
                 if mine is None:
                     doc.body["entries"][key] = dict(entry, why=entry.get("why") or why)
                     continue
-                mine["first"] = min(mine.get("first") or mine["last"], entry.get("first") or entry["last"])
+                if (entry.get("first") or entry["last"]) < (mine.get("first") or mine["last"]):
+                    mine["first"] = entry.get("first") or entry["last"]
+                    if entry.get("undated"):
+                        mine["undated"] = True   # the earlier time is a bound, not a known time
+                    else:
+                        mine.pop("undated", None)
                 mine["checks"] = max(int(mine.get("checks", 0)), int(entry.get("checks", 0)))
                 if entry["last"] > mine["last"]:
                     mine["last"] = entry["last"]
@@ -529,13 +566,18 @@ class Store:
         self._migrated.add(owner)
         marker = self._marker()
         done = marker.setdefault("files", {})
-        moved = []
+        moved, redated = [], False
         for spec in self.stores.values():
             if (spec.scope == SHARED) != (owner == SHARED) or not spec.legacy:
                 continue
             old = os.path.join(self.run_dir, spec.legacy)
             stamp = _stamp(old)
             seen = done.get(spec.legacy)
+            if seen and "dated" not in seen and seen.get("owner") == (None if owner == SHARED else owner):
+                # Read in by a build that gave every entry the file's time (2026-11-27): dated now.
+                # (A record's time is its file's last write, which is when it was set.)
+                seen["dated"] = 0 if spec.kind == "record" else self._redate(spec, owner, seen)
+                redated = True
             if stamp is None or (seen and seen.get("stamp") == list(stamp)):
                 continue
             if seen and owner != SHARED and seen.get("owner") not in (None, owner):
@@ -544,18 +586,100 @@ class Store:
                 backup = self._backup(old)
                 with open(old, encoding="utf-8") as f:
                     value = json.load(f)
-                body = _from_legacy(spec, value, os.path.getmtime(old))
+                body = _from_legacy(spec, value, stamp[0] / 1e9)
             except (OSError, ValueError, TypeError) as exc:
                 self.emit("learned_migration_failed", file=spec.legacy, error=type(exc).__name__)
                 continue
-            self._merge(self._doc(spec.name, owner), body, replace_record=True,
-                        why=f"learned before the store (file of {_utc(os.path.getmtime(old))})")
+            dated = self._date_old(spec, body, stamp[0] / 1e9)
+            self._merge(self._doc(spec.name, owner), body, replace_record=True, why=UNDATED_WHY)
             done[spec.legacy] = {"stamp": list(stamp), "at": self.now(), "owner": None if owner == SHARED else owner,
-                                 "backup": backup, "store": spec.name}
+                                 "backup": backup, "store": spec.name, "dated": dated}
             moved.append(spec.legacy)
-        if moved:
+        if moved or redated:
             self._save_marker(marker)
         return moved
+
+    def _log_times(self):
+        """The run's logs, read once for the times of entries from old files (a second or two)."""
+        if self._logs is None:
+            began = time.monotonic()
+            self._logs = _LogTimes(self.run_dir)
+            self.emit("learned_logs_read", seconds=round(time.monotonic() - began, 2),
+                      refusals=len(self._logs.refusals), events=sum(len(v) for v in self._logs.events.values()))
+        return self._logs
+
+    def _date_old(self, spec, body, file_time) -> int:
+        """Give the undated entries of `body` (read from an old file last written at `file_time`)
+        the times the run's logs show for them. Returns how many got one. The rest stay undated,
+        with the tightest bound known: a refusal is no later than the next one in its file (the
+        old file kept them in order)."""
+        undated = [e for e in (body["entries"].values() if spec.kind == "verdicts" else body["entries"])
+                   if e.get("undated")] if spec.kind != "record" else []
+        if not undated or not self.run_dir or (spec.kind == "verdicts" and spec.name not in WITNESSES):
+            return 0
+        logs, latest, dated = self._log_times(), file_time + WRITE_SLACK, 0
+        if spec.kind == "spots":
+            seen = [r for r in logs.refusals if r[0] is not None and r[0] <= latest]
+            left, bound = len(seen), latest
+            for entry in reversed(undated):
+                for i in range(left - 1, -1, -1):
+                    t, zone, spots, what = seen[i]
+                    if t <= bound and zone == entry["zone"] and (entry["x"], entry["y"]) in spots:
+                        entry.update(t=t, why=entry.get("why") or what)
+                        entry.pop("undated")
+                        left, bound, dated = i, t, dated + 1
+                        break
+                else:
+                    entry["t"] = min(entry["t"], bound)
+            return dated
+        for key, entry in body["entries"].items():
+            if not entry.get("undated"):
+                continue
+            seen = []
+            for kind, field, must, why in WITNESSES[spec.name]:
+                for t, event in logs.events.get(kind, []):
+                    if t <= latest and _plain(event.get(field)) == _plain(key) \
+                            and all(event.get(k) == v for k, v in must.items()):
+                        seen.append((t, why, event))
+            if seen:
+                seen.sort(key=lambda row: row[0])
+                t, why, event = seen[-1]
+                with contextlib.suppress(KeyError, IndexError, ValueError):
+                    why = why.format(**event)
+                # A confirmation since the old file (an earlier read of it) is kept.
+                entry.update(first=seen[0][0], last=entry["last"] if entry["last"] > latest else t,
+                             why=str(why)[:WHY_CHARS])
+                entry.pop("undated")
+                dated += 1
+        return dated
+
+    def _redate(self, spec, owner, seen) -> int:
+        """The entries an earlier read of an old file stamped with the file's own time (those
+        still at that time), dated from the logs like a new read."""
+        with contextlib.suppress(TypeError, ValueError, IndexError):
+            file_time = seen["stamp"][0] / 1e9
+            doc = self._doc(spec.name, owner)
+            if doc.read_only:
+                return 0
+            entries = doc.body["entries"]
+            old = [e for e in (entries.values() if spec.kind == "verdicts" else entries)
+                   if abs((e.get("first") or e.get("last") or 0) - file_time) < 0.01
+                   or abs(e.get("t", 0) - file_time) < 0.01]
+            if not old:
+                return 0
+            for entry in old:
+                entry["undated"] = True
+                if str(entry.get("why", "")).startswith("learned before the store"):
+                    entry["why"] = ""
+            dated = self._date_old(spec, doc.body, file_time)
+            for entry in old:
+                if entry.get("undated") and not entry.get("why"):
+                    entry["why"] = UNDATED_WHY
+            if spec.kind == "spots":
+                doc.body["entries"].sort(key=lambda e: e["t"])
+            self._write(doc)
+            return dated
+        return 0
 
     def _marker(self) -> dict:
         with contextlib.suppress(OSError, ValueError):
@@ -654,19 +778,181 @@ def _new_spots(have, wanted) -> list:
 
 def _from_legacy(spec, value, mtime) -> dict:
     """A store body from a file of the old shape: a list of keys, a list of [zone, x, y], or a
-    value. The old files kept no times; each entry gets the file's own time."""
+    value. The old files kept no times: each entry gets the file's last write, marked "undated"
+    (learned on or before then) until the logs give it its own time (Store._date_old). A record
+    was set when the file was last written, so its time is known."""
     body = _empty(spec, None)
     if spec.kind == "verdicts":
         if not isinstance(value, list):
             raise TypeError("expected a list")
-        body["entries"] = {str(k): {"first": mtime, "last": mtime, "checks": 0, "why": ""} for k in value if k}
+        body["entries"] = {str(k): {"first": mtime, "last": mtime, "checks": 0, "why": "", "undated": True}
+                           for k in value if k}
     elif spec.kind == "spots":
         if not isinstance(value, list):
             raise TypeError("expected a list")
-        body["entries"] = [{"zone": z, "x": x, "y": y, "t": mtime} for z, x, y in value]
+        body["entries"] = [{"zone": z, "x": x, "y": y, "t": mtime, "undated": True} for z, x, y in value]
     else:
         body.update(value=value, since=mtime)
     return body
+
+
+def _plain(value) -> str:
+    """A name as the engine compares it: no layout tags, no case (engine.step_key)."""
+    return str(value or "").split("<")[0].strip().lower()
+
+
+def _iso_time(text):
+    """engine.emit's time ("2026-11-26T21:19:03.123Z") as seconds, or None."""
+    with contextlib.suppress(TypeError, ValueError):
+        seconds = calendar.timegm(time.strptime(text[:19], "%Y-%m-%dT%H:%M:%S"))
+        return seconds + (int(text[20:23]) / 1000 if text[19:20] == "." else 0)
+    return None
+
+
+def _log_files(run_dir, name) -> list:
+    """Every part of one of the engine's logs still on disk, oldest first, as (path, where to start
+    reading): big logs from before this module (kept in the backup folder), the older parts, the
+    live one. Only their newest LOG_SCAN_BYTES are read: the oldest part read may start part way."""
+    base, ext = os.path.splitext(name)
+    paths = glob.glob(os.path.join(run_dir, FOLDER, BACKUPS, "logs", f"{base}-before-*{ext}"))
+    paths += glob.glob(os.path.join(run_dir, f"{base}.[0-9]*{ext}")) + [os.path.join(run_dir, name)]
+    found = []
+    for path in paths:
+        with contextlib.suppress(OSError):
+            found.append((os.path.getmtime(path), os.path.getsize(path), path))
+    kept, left = [], LOG_SCAN_BYTES
+    for _mtime, size, path in sorted(found, reverse=True):
+        if left <= 0:
+            break
+        kept.append((path, max(0, size - left)))
+        left -= size
+    return kept[::-1]
+
+
+def _whole_lines(path, start=0, size=1 << 23):
+    """A file's bytes from `start` on (from the first whole line there), in pieces of whole lines."""
+    with open(path, "rb") as f:
+        rest = b""
+        if start:
+            f.seek(start - 1)
+            if f.read(1) != b"\n":
+                f.readline()   # the rest of a line cut in two
+        while True:
+            data = f.read(size)
+            if not data:
+                if rest:
+                    yield rest
+                return
+            data = rest + data
+            cut = data.rfind(b"\n") + 1
+            rest = data[cut:]
+            if cut:
+                yield data[:cut]
+
+
+_EVENT_MINUTE = re.compile(rb'"t": "(\d{4}-\d\d-\d\dT\d\d:\d\d)')
+# mac_adapter.trail writes "HH:MM:SS.mmm kind k=v ...", UTC, with no date. The kinds a refusal shows in:
+_TRAIL_KINDS = {b"teleport", b"hop", b"teleport_refused", b"teleport_snapped_back"}
+_TRAIL_ZONE = re.compile(r"\bzone=(.*?) start=")
+_TRAIL_TO = re.compile(r"\bto=\((-?\d+),(-?\d+),(-?\d+)\)")
+
+
+class _LogTimes:
+    """What the run's own logs tell about when things happened: read once, and only when an entry
+    from an old file needs its time.
+
+    - `minutes`: every minute ("2026-11-26T21:19") with a line in events.jsonl: the engine ran then;
+    - `events`: kind -> [(time, fields)] for the kinds in WITNESSES;
+    - `refusals`: [(time or None, zone, [(x, y)], what)] from actions.log, oldest first.
+
+    A line of actions.log has a time of day and no date. A file's last line was written at the
+    file's last write, and each line before it is dated back from the one after it. Lines a few
+    minutes apart are the same running engine. A silence of SILENCE or more may hide whole days
+    (the engine was off), so the line before it is moved back by as many days as it takes for
+    events.jsonl to show the engine running within NEAR of it. When no day fits, that line and
+    every one before it stay undated (None): a time is never guessed."""
+
+    def __init__(self, run_dir):
+        self.minutes, self.events, self.refusals = set(), {}, []
+        kinds = sorted({w[0] for witnesses in WITNESSES.values() for w in witnesses})
+        wanted = re.compile(rb'^[^\n]*"kind": "(?:' + b"|".join(re.escape(k.encode()) for k in kinds) + rb')"[^\n]*$', re.M)
+        for path, start in _log_files(run_dir, "events.jsonl"):
+            with contextlib.suppress(OSError):
+                for chunk in _whole_lines(path, start):
+                    self.minutes.update(m.group(1).decode() for m in _EVENT_MINUTE.finditer(chunk))
+                    for m in wanted.finditer(chunk):
+                        with contextlib.suppress(ValueError):
+                            event = json.loads(m.group(0))
+                            t = _iso_time(event.get("t")) if isinstance(event, dict) else None
+                            if t is not None:
+                                self.events.setdefault(event.get("kind"), []).append((t, event))
+        for path, start in _log_files(run_dir, "actions.log"):
+            with contextlib.suppress(OSError):
+                self.refusals += self._refusals_in(path, start)
+
+    def running(self, start, end) -> bool:
+        """events.jsonl has a line between `start` and `end`, to the minute."""
+        t = start - start % 60
+        while t <= end:
+            if time.strftime("%Y-%m-%dT%H:%M", time.gmtime(t)) in self.minutes:
+                return True
+            t += 60
+        return False
+
+    def _refusals_in(self, path, start=0) -> list:
+        rows, silences, at, last = [], [], None, None   # `at`: seconds since the first line
+        for chunk in _whole_lines(path, start):
+            for line in chunk.split(b"\n"):
+                if len(line) < 14 or line[2:3] != b":" or line[12:13] != b" ":
+                    continue
+                try:
+                    tod = int(line[0:2]) * 3600 + int(line[3:5]) * 60 + int(line[6:8]) + int(line[9:12]) / 1000
+                except ValueError:
+                    continue
+                if at is None:
+                    at = 0.0
+                else:
+                    gap = (tod - last) % DAY
+                    if gap >= SILENCE:
+                        silences.append(at)
+                    at += gap
+                last = tod
+                kind, _, rest = line[13:].rstrip(b"\r").partition(b" ")
+                if kind in _TRAIL_KINDS:
+                    rows.append((at, kind.decode(), rest.decode("utf-8", "replace")))
+        if at is None or not rows:
+            return []
+        written = os.path.getmtime(path)
+        offset = written - (written % DAY - last) % DAY - at   # the last line's time, less its `at`
+        bounds, shifts, shift = [], [], 0.0
+        for before in reversed(silences):
+            t = before + offset - shift
+            days = next((d for d in range(DAYS_BACK) if self.running(t - d * DAY - NEAR, t - d * DAY + NEAR)), None)
+            bounds.append(before)
+            if days is None:
+                shifts.append(None)
+                break
+            shift += days * DAY
+            shifts.append(shift)
+        bounds.reverse()
+        shifts.reverse()
+        found, zone, target, hop = [], None, None, None
+        for at, kind, rest in rows:
+            i = bisect.bisect_left(bounds, at)
+            moved = 0.0 if i == len(bounds) else shifts[i]
+            t = None if moved is None else at + offset - moved
+            to = _TRAIL_TO.search(rest)
+            spot = (int(to.group(1)), int(to.group(2))) if to else None
+            if kind == "teleport":
+                named = _TRAIL_ZONE.search(rest)
+                zone, target, hop = (named.group(1) if named else None), spot, None
+            elif kind == "hop":
+                hop = spot
+            elif kind == "teleport_refused" and zone:
+                found.append((t, zone, [s for s in (hop, target) if s], "the game refused the jump"))
+            elif kind == "teleport_snapped_back" and zone and spot:
+                found.append((t, zone, [spot], "the game undid the jump"))
+        return found
 
 
 def _describe(doc, now) -> dict:
@@ -678,12 +964,14 @@ def _describe(doc, now) -> dict:
         for key, e in sorted(doc.body["entries"].items(), key=lambda kv: -kv[1]["last"]):
             life = verdict_life(spec, e)
             row["entries"].append({"key": key, "why": e.get("why", ""), "first": e.get("first"), "last": e["last"],
+                                   "undated": bool(e.get("undated")),
                                    "checks": e.get("checks", 0), "in_force": in_force(spec, e, now),
                                    "until": None if life is None else e["last"] + life})
     elif spec.kind == "spots":
         for e in reversed(doc.body["entries"]):
             row["entries"].append({"key": f"{e['zone']} ({e['x']}, {e['y']})", "why": e.get("why", ""),
-                                   "last": e["t"], "in_force": in_force(spec, e, now),
+                                   "first": e["t"], "last": e["t"], "undated": bool(e.get("undated")),
+                                   "in_force": in_force(spec, e, now),
                                    "until": None if spec.life is None else e["t"] + spec.life})
     else:
         value = doc.body.get("value")
@@ -869,8 +1157,15 @@ def report_text(report) -> str:
                     state = "due for a new check"
                 checks = f", confirmed again {e['checks']}x" if e.get("checks") else ""
                 why = f"  why: {e['why']}" if e.get("why") else ""
-                lines.append(f"    - {e['key']}  [{state}; learned {_utc(e.get('first') or e['last'])}, "
-                             f"last seen {_utc(e['last'])}{checks}]{why}")
+                first = e.get("first") or e["last"]
+                if e.get("undated"):
+                    # From a file of before the store: the file's last write is all that is known.
+                    when = f"learned on or before {_utc(first)} (the old file kept no times)"
+                else:
+                    when = f"learned {_utc(first)}"
+                if e["last"] and first and e["last"] - first >= 60:
+                    when += f", last seen {_utc(e['last'])}"
+                lines.append(f"    - {e['key']}  [{state}; {when}{checks}]{why}")
         lines.append("")
     if report["old_files"]:
         lines.append("Files from before the store (read in; left in place, a copy in the backup folder)")
