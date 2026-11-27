@@ -1156,12 +1156,23 @@ SHORT_STEP_UNITS = 300.0
 SHORT_STEP_HEIGHT = 60.0
 
 
+# Inside a building every move within the room is walked: in the Library a 777-unit jump
+# landed, was pulled back to the door, the next was refused and the client was lost
+# (2026-11-26 09:47Z). Rooms are small; floors and stairs differ in height a little.
+INDOOR_STEP_UNITS = 1500.0
+INDOOR_STEP_HEIGHT = 200.0
+
+
 async def _walk_short_step(self, here, xyz) -> bool:
-    """True when a short level move was made on foot."""
+    """True when a short level move (or any move inside a building) was made on foot."""
     if walk_last_stretch or here is None:
         return False
+    indoors = False
+    with contextlib.suppress(Exception):
+        indoors = "/Interiors/" in (await self.zone_name() or "")
+    limit, height = (INDOOR_STEP_UNITS, INDOOR_STEP_HEIGHT) if indoors else (SHORT_STEP_UNITS, SHORT_STEP_HEIGHT)
     flat_distance = ((here.x - xyz.x) ** 2 + (here.y - xyz.y) ** 2) ** 0.5
-    if flat_distance >= SHORT_STEP_UNITS or abs(here.z - xyz.z) >= SHORT_STEP_HEIGHT:
+    if flat_distance >= limit or abs(here.z - xyz.z) >= height:
         return False
     with contextlib.suppress(Exception):
         if await self.in_battle() or await self.is_loading():
