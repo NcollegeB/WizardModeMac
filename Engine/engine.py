@@ -380,7 +380,9 @@ DORM_BUTTON = ["WorldView", "windowHUD", "compassAndTeleporterButtons", "GotoDor
 # the game's data and what the engine has seen. Until the game has shown them, the places
 # Deimos's own routes use stand in, read from its functions (its home route and its world
 # trip), so no place is named here.
-PLACES = places.Places(store_file=os.path.join(os.path.dirname(os.path.abspath(args.events)), "places.json"),
+# What it has seen is kept per wizard (a wizard with a house has another home), in the learned
+# data (state_store.py); PLACES reads it again once identify_wizard knows who is logged in.
+PLACES = places.Places(store=LEARNED.handle("places"),
                        home_zones=places.zones_in(deimos_utils.navigate_to_ravenwood),
                        hubs=places.zones_in(deimos_utils.to_world))
 # Outside home's world the home teleport would take him out of that world for good (the way
@@ -4080,12 +4082,18 @@ async def _side_quest_instead(client=None, after_wall=False):
                         WALLED_QUESTS.learn(picked["name"], "tracking it did not change the quest he follows")
                     return False
                 state["side_quest_switched"] = time.time()
-                emit("side_quest_instead", quest=picked["name"], zone=picked["world"], was=before[:80])
                 why = ("That quest leads behind the membership paywall" if after_wall
                        else "The main quest leads to another world")
+                # Which quest replaces it and how it was found, in one line (user, 2026-11-27:
+                # the log said the quest led out of the world, not what he picked instead or why).
+                how = ("the game's Quest Finder picked it" if picked.get("finder")
+                       else f"the next side quest the quest book lists under {picked.get('world') or 'this world'}")
+                emit("side_quest_instead", quest=picked["name"], zone=picked["world"], was=before[:80],
+                     now=(now or "")[:80], how=how, why=why)
                 notify(f"{why}. Doing the side quest “{picked['name']}” instead.")
                 return True
-            emit("no_side_quest_left", was=before[:80])
+            emit("no_side_quest_left", was=before[:80],
+                 how="no side quest left in the book and the Quest Finder had none: asking NPCs for new ones")
             # None left in the book: go and find new ones (user, 2026-11-26).
             if not state.get("hunt_task"):
                 state["hunt_task"] = lifecycle.spawn(run_side_quest_hunt(client), name="side quest hunt",
@@ -4136,6 +4144,7 @@ async def identify_wizard(client):
     with contextlib.suppress(Exception):
         character = await client.client_object.global_id_full()
     emit("learned_data", **LEARNED.set_wizard(character))
+    PLACES.reload()   # his home, hubs and wisps (places.py)
 
 
 async def _zone_npcs(client):

@@ -14,6 +14,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
@@ -529,6 +530,240 @@ class Migration(Folder):
         self.assertEqual(store.keys("walled-zones"), [], "his own data waits for him")
 
 
+# --------------------------------------------------------------------------- the times of today's entries
+
+
+def trail_line(t, kind, text=""):
+    """A line of actions.log as mac_adapter.trail writes it: time of day (UTC), no date."""
+    return time.strftime("%H:%M:%S", time.gmtime(t)) + f".{int(t * 1000) % 1000:03d} {kind} {text}".rstrip() + "\n"
+
+
+def event_line(t, kind, **data):
+    """A line of events.jsonl as engine.emit writes it."""
+    data.update(kind=kind, t=time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + f".{int(t * 1000) % 1000:03d}Z")
+    return json.dumps(data, sort_keys=True) + "\n"
+
+
+class MigrationTimes(Folder):
+    """The old files kept no times. Each entry gets the time the run's logs show for it, and one
+    they do not show is learned "on or before" the file's last write, never at that time."""
+
+    def setUp(self):
+        super().setUp()
+        self.file_time = self.clock.t - 3600
+        for name, value in TODAY.items():
+            os.utime(self.legacy(name, value), (self.file_time, self.file_time))
+        f = self.file_time
+        # Two days before the others the engine ran for a while and stopped: one refusal then, and
+        # a day and more of nothing. Today it ran for the three hours before the file's last write.
+        self.refused_at = [f - 2 * DAY - 4 * 3600, f - 600, f - 1]
+        self.actions = [
+            (self.refused_at[0] - 3, "teleport", "zone=WorldA/WA_Street start=(0,0,0) to=(-30000,3000,0) distance=30000"),
+            (self.refused_at[0] - 2, "hop", "to=(-37005,3289,10) length=4000 left=7000"),
+            (self.refused_at[0], "teleport_refused", "hold_seconds=4"),
+        ] + [(t, "walked", "outcome=arrived at=(1,2,3) to=(1,2,3)") for t in range(int(f) - 3 * 3600, int(f) - 900, 1200)] + [
+            (f - 900, "teleport", "zone=WorldA/WA_Hub start=(0,0,0) to=(500,700,0) distance=860"),
+            (f - 899, "teleport_refused", "hold_seconds=4"),            # in a duel: not kept
+            (f - 601, "teleport", "zone=WorldA/WA_Street start=(0,0,0) to=(-1000,-1000,0) distance=1400"),
+            (self.refused_at[1], "teleport_snapped_back", "to=(-37005,3289,12)"),
+            (f - 2, "teleport", "zone=WorldA/WA_Hub start=(900,900,0) to=(10,20,5) distance=1200"),
+            (self.refused_at[2], "teleport_refused", "hold_seconds=4"),
+            (f + 400, "teleport_done", "to=(10,20,5)"),
+        ]
+        self.event_lines = [
+            event_line(self.refused_at[0] - 20, "state", zone="WorldA/WA_Street"),
+            event_line(self.refused_at[0] + 60, "engine_stop", reason="stopped by the user"),
+            event_line(f - 3 * 3600 - 300, "engine_start"),
+            event_line(f - 3 * 3600, "named_talk", target="Someone Silent", prompt=False),
+            event_line(f - 7200, "side_quest_given_up", objective="Read The History of Magic <icon>", stalls=3),
+            event_line(f - 1800, "named_talk", target="Someone Silent", prompt=False),
+            event_line(f - 1000, "side_quest_not_tracked", quest="A Quest Elsewhere", objective="x"),
+            event_line(f - 900, "hunt_zone_skipped_from_now", zone="WorldA/WA_Arena", arrived="WorldA/WA_Tutorial"),
+            event_line(f - 700, "state", zone="WorldA/WA_Hub"),
+            event_line(f - 100, "named_talk", target="Someone Silent", prompt=True),
+            event_line(f + 600, "named_talk", target="Someone Silent", prompt=False),   # after the file: not its time
+        ]
+
+    def write_logs(self, actions=True, events=True):
+        if actions:
+            with open(os.path.join(self.run, "actions.log"), "w") as f:
+                f.writelines(trail_line(t, kind, text) for t, kind, text in self.actions)
+            os.utime(os.path.join(self.run, "actions.log"), (self.actions[-1][0], self.actions[-1][0]))
+        if events:
+            with open(os.path.join(self.run, "events.jsonl"), "w") as f:
+                f.writelines(self.event_lines)
+
+    def entries(self, store, name):
+        return store._doc(name).body["entries"]
+
+    def test_refusals_keep_their_own_times(self):
+        self.write_logs()
+        store = self.store()
+        store.set_wizard(WIZARD_A)
+        spots = self.entries(store, "teleport-refusals")
+        self.assertEqual([(e["zone"], e["x"], e["y"]) for e in spots], [tuple(s) for s in TODAY["teleport-refusals.json"]])
+        self.assertEqual([e["t"] for e in spots], self.refused_at, "the times actions.log shows, on the right days")
+        self.assertFalse(any(e.get("undated") for e in spots))
+        self.assertEqual([e["why"] for e in spots],
+                         ["the game refused the jump", "the game undid the jump", "the game refused the jump"])
+
+    def test_verdicts_take_their_times_from_the_events(self):
+        self.write_logs()
+        store = self.store()
+        store.set_wizard(WIZARD_A)
+        f = self.file_time
+        silent = self.entries(store, "finder-dead-ends")["Someone Silent"]
+        self.assertEqual((silent["first"], silent["last"]), (f - 3 * 3600, f - 1800),
+                         "first and last seen; a talk prompt and a time after the file do not count")
+        self.assertEqual(silent["why"], "no talk prompt next to them")
+        step = self.entries(store, "given-up-steps")["read the history of magic"]
+        self.assertEqual((step["first"], step["why"]), (f - 7200, "stalled 3 times"))
+        arena = self.entries(store, "hunt-skip-zones")["WorldA/WA_Arena"]
+        self.assertEqual((arena["first"], arena["why"]), (f - 900, "the trip there ended in WorldA/WA_Tutorial, off the map"))
+        quests = self.entries(store, "walled-side-quests")
+        self.assertEqual(quests["A Quest Elsewhere"]["first"], f - 1000)
+        self.assertTrue(quests["Quest Behind A Wall"].get("undated"), "no event names it")
+        for zone in TODAY["walled-zones.json"]:
+            entry = self.entries(store, "walled-zones")[zone]
+            self.assertTrue(entry.get("undated"))
+            self.assertEqual(entry["first"], f, "a bound: learned on or before the file's last write")
+        for name in ("finder-dead-ends", "given-up-steps", "hunt-skip-zones"):
+            self.assertFalse(any(e.get("undated") for e in self.entries(store, name).values()), name)
+
+    def test_without_logs_every_entry_is_on_or_before_the_file(self):
+        store = self.store()
+        store.set_wizard(WIZARD_A)
+        spots = self.entries(store, "teleport-refusals")
+        self.assertTrue(all(e.get("undated") and e["t"] == self.file_time for e in spots))
+        self.assertEqual(len(store.spots("teleport-refusals")), 3, "still in force: a bound keeps it")
+        text = ss.report_text(self.store().report())
+        refusals = [line for line in text.splitlines() if "(-37005, 3289)" in line or "(10, 20)" in line]
+        self.assertEqual(len(refusals), 3)
+        for line in refusals:
+            self.assertIn(f"learned on or before {ss._utc(self.file_time)} (the old file kept no times)", line)
+
+    def test_a_day_events_jsonl_does_not_show_is_not_guessed(self):
+        self.write_logs(events=False)
+        store = self.store()
+        store.set_wizard(WIZARD_A)
+        spots = self.entries(store, "teleport-refusals")
+        self.assertEqual([bool(e.get("undated")) for e in spots], [True, False, False],
+                         "across the day of silence nothing tells the day; today's lines run on from the last write")
+        self.assertEqual([e["t"] for e in spots], [self.refused_at[1], self.refused_at[1], self.refused_at[2]],
+                         "the undated one: on or before the refusal after it")
+
+    def test_a_silence_with_the_engine_running_keeps_the_day(self):
+        f = self.file_time
+        self.actions = [(f - 5000, "teleport", "zone=WorldA/WA_Hub start=(0,0,0) to=(10,20,5) distance=1200"),
+                        (f - 4999, "teleport_refused", "hold_seconds=4"),
+                        (f - 30, "walked", "outcome=arrived at=(1,2,3) to=(1,2,3)")]
+        self.event_lines = [event_line(f - 4990, "stalled", reason="no progress"), event_line(f - 40, "state", zone="x")]
+        os.utime(self.legacy("teleport-refusals.json", [["WorldA/WA_Hub", 10, 20]]), (f, f))
+        self.write_logs()
+        store = self.store()
+        self.assertEqual([e["t"] for e in self.entries(store, "teleport-refusals")], [f - 4999])
+
+    def test_a_hidden_day_is_found_in_events_jsonl(self):
+        f = self.file_time
+        self.actions = [(f - DAY - 5000, "teleport", "zone=WorldA/WA_Hub start=(0,0,0) to=(10,20,5) distance=1200"),
+                        (f - DAY - 4999, "teleport_refused", "hold_seconds=4"),
+                        (f - 30, "walked", "outcome=arrived at=(1,2,3) to=(1,2,3)")]
+        self.event_lines = [event_line(f - DAY - 4990, "engine_stop"), event_line(f - 600, "engine_start")]
+        os.utime(self.legacy("teleport-refusals.json", [["WorldA/WA_Hub", 10, 20]]), (f, f))
+        self.write_logs()
+        store = self.store()
+        self.assertEqual([e["t"] for e in self.entries(store, "teleport-refusals")], [f - DAY - 4999])
+
+    def test_a_refusal_the_logs_miss_is_bounded_by_the_next_one(self):
+        f = self.file_time
+        os.utime(self.legacy("teleport-refusals.json", [["WorldA/WA_Street", -37005, 3289], ["WorldA/WA_Gone", 1, 2],
+                                                         ["WorldA/WA_Hub", 10, 20]]), (f, f))
+        self.write_logs()
+        store = self.store()
+        spots = self.entries(store, "teleport-refusals")
+        self.assertEqual([e["t"] for e in spots], [self.refused_at[1], self.refused_at[2], self.refused_at[2]],
+                         "each the latest refusal there before the next one; the missing one bounded by it")
+        self.assertEqual([bool(e.get("undated")) for e in spots], [False, True, False])
+
+    def test_the_report_tells_known_times_from_bounds(self):
+        self.write_logs()
+        store = self.store()
+        store.set_wizard(WIZARD_A)
+        text = ss.report_text(self.store().report())
+        self.assertIn(f"WorldA/WA_Street (-37005, 3289)  [in force for", text)
+        self.assertIn(f"learned {ss._utc(self.refused_at[0])}]  why: the game refused the jump", text)
+        self.assertIn(f"learned {ss._utc(self.file_time - 3 * 3600)}, last seen {ss._utc(self.file_time - 1800)}", text)
+        self.assertIn(f"learned on or before {ss._utc(self.file_time)} (the old file kept no times)", text)
+
+    def test_what_the_first_build_read_in_is_dated_at_the_next_start(self):
+        store = self.store()
+        store.set_wizard(WIZARD_A)
+        # As the first build left it (2026-11-27): every entry at the file's time, no mark.
+        marker_path = os.path.join(self.run, "learned", ss.MARKER)
+        with open(marker_path) as f:
+            marker = json.load(f)
+        for info in marker["files"].values():
+            info.pop("dated")
+        with open(marker_path, "w") as f:
+            json.dump(marker, f)
+        for name in ("teleport-refusals", "finder-dead-ends", "walled-zones"):
+            doc = store._doc(name)
+            for entry in (doc.body["entries"].values() if isinstance(doc.body["entries"], dict) else doc.body["entries"]):
+                entry.pop("undated", None)
+                if "why" in entry:
+                    entry["why"] = f"learned before the store (file of {ss._utc(self.file_time)})"
+            store._write(doc)
+        self.clock.t += 60
+        store.add_spot("teleport-refusals", "WorldA/WA_Hub", 10, 20)            # learned since, with its time
+        store.learn("finder-dead-ends", "Someone Silent", "no talk prompt next to them")   # confirmed since
+
+        self.write_logs()
+        again = self.store()
+        again.set_wizard(WIZARD_A)
+        spots = self.entries(again, "teleport-refusals")
+        self.assertEqual([e["t"] for e in spots], self.refused_at + [self.clock.t])
+        silent = self.entries(again, "finder-dead-ends")["Someone Silent"]
+        self.assertEqual((silent["first"], silent["last"]), (self.file_time - 3 * 3600, self.clock.t),
+                         "dated, and the confirmation since is kept")
+        gate = self.entries(again, "walled-zones")["WorldA/WA_Gate"]
+        self.assertTrue(gate["undated"])
+        self.assertEqual(gate["why"], ss.UNDATED_WHY)
+        with open(marker_path) as f:
+            self.assertTrue(all("dated" in info for info in json.load(f)["files"].values()))
+        with mock.patch.object(ss, "_LogTimes", side_effect=AssertionError("logs read again")):
+            self.store().set_wizard(WIZARD_A)
+
+    def test_logs_are_read_once_and_only_when_needed(self):
+        self.write_logs()
+        with mock.patch.object(ss, "_LogTimes", wraps=ss._LogTimes) as reads:
+            store = self.store()
+            store.set_wizard(WIZARD_A)
+            self.assertEqual(reads.call_count, 1)
+            self.store().set_wizard(WIZARD_A)
+            self.assertEqual(reads.call_count, 1, "nothing left to date")
+
+    def test_only_the_newest_logs_are_read(self):
+        self.write_logs()
+        old = os.path.join(self.run, "actions.1.log")
+        with open(old, "w") as f:
+            f.write("x" * 1000)
+        os.utime(old, (self.file_time - 30 * DAY, self.file_time - 30 * DAY))
+        live = os.path.join(self.run, "actions.log")
+        with mock.patch.object(ss, "LOG_SCAN_BYTES", os.path.getsize(live)):
+            self.assertEqual(ss._log_files(self.run, "actions.log"), [(live, 0)])
+        with mock.patch.object(ss, "LOG_SCAN_BYTES", os.path.getsize(live) + 10):
+            self.assertEqual(ss._log_files(self.run, "actions.log"), [(old, 990), (live, 0)], "the newest bytes only")
+        self.assertEqual(ss._log_files(self.run, "actions.log"), [(old, 0), (live, 0)])
+
+    def test_a_log_read_from_part_way_starts_at_a_whole_line(self):
+        path = os.path.join(self.run, "some.log")
+        with open(path, "wb") as f:
+            f.write(b"first line\nsecond line\nthird\n")
+        self.assertEqual(b"".join(ss._whole_lines(path, 3)), b"second line\nthird\n")
+        self.assertEqual(b"".join(ss._whole_lines(path, 11)), b"second line\nthird\n")
+        self.assertEqual(b"".join(ss._whole_lines(path, 0, size=4)), b"first line\nsecond line\nthird\n")
+
+
 # --------------------------------------------------------------------------- the report
 
 
@@ -710,6 +945,64 @@ class Handles(Folder):
         self.assertIsNone(home_world.load(handle))
 
 
+class PlacesPerWizard(Folder):
+    """places.py keeps home, hubs and wisps in the wizard's own learned data: a wizard with a
+    house has another home than one in a dorm."""
+
+    def places(self, store):
+        import places
+        return places.Places(store=store.handle("places"))
+
+    def test_each_wizard_has_his_own_home(self):
+        store = self.store()
+        mine = self.places(store)            # made before anyone logs in, as the engine does
+        store.set_wizard(WIZARD_A)
+        mine.reload()
+        mine.learn_home("WorldA/WA_Dorm", (1.0, 2.0, 3.0))
+        mine.learn_hub("WorldA", "WorldA/WA_Hub")
+        store.set_wizard(WIZARD_B)
+        mine.reload()
+        self.assertIsNone(mine.home())
+        mine.learn_home("Housing_Two/Interior")
+        store.set_wizard(WIZARD_A)
+        mine.reload()
+        self.assertEqual(mine.home(), "WorldA/WA_Dorm")
+        self.assertEqual(mine.arrival(), (1.0, 2.0, 3.0))
+        self.assertEqual(mine.hub_of("WorldA"), "WorldA/WA_Hub")
+        again = self.store()
+        again.set_wizard(WIZARD_B)
+        self.assertEqual(self.places(again).home(), "Housing_Two/Interior", "kept between runs")
+
+    def test_todays_places_file_goes_to_the_first_wizard(self):
+        body = {"version": 1, "home": {"zone": "WorldA/WA_Dorm", "arrival": [1, 2, 3], "leads_to": "WorldA/WA_Yard",
+                                       "at": 1}, "hubs": {"WorldA": "WorldA/WA_Hub"}, "wisps": {"WorldA/WA_Yard": {"mana": 3}}}
+        path = self.legacy("places.json", body)
+        with open(path, "rb") as f:
+            before = f.read()
+        store = self.store()
+        mine = self.places(store)
+        self.assertIn("places.json", store.set_wizard(WIZARD_A)["migrated"])
+        mine.reload()
+        self.assertEqual(mine.home(), "WorldA/WA_Dorm")
+        self.assertEqual(mine.leads_to(), "WorldA/WA_Yard")
+        self.assertEqual(mine.data["wisps"], body["wisps"])
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), before, "the original stays as it was")
+        store.set_wizard(WIZARD_B)
+        mine.reload()
+        self.assertIsNone(mine.home(), "a second wizard does not inherit it")
+
+    def test_a_store_that_fails_never_stops_places(self):
+        import places
+        broken = mock.Mock()
+        broken.read.side_effect = RuntimeError("disk")
+        broken.write.side_effect = RuntimeError("disk")
+        mine = places.Places(store=broken, home_zones=["WorldA/WA_Dorm"], hubs=["WorldA/WA_Hub"])
+        self.assertEqual(mine.home(), "WorldA/WA_Dorm")
+        mine.learn_hub("WorldA", "WorldA/WA_Hub2")
+        self.assertEqual(mine.hub_of("WorldA"), "WorldA/WA_Hub2", "kept in memory")
+
+
 class NoOtherWriter(unittest.TestCase):
     """Every learned-data file is read and written by state_store alone: the old file names
     appear nowhere else in the shipped engine."""
@@ -723,6 +1016,27 @@ class NoOtherWriter(unittest.TestCase):
                     text = f.read()
                 found += [f"Engine/{name}: {legacy}" for legacy in names if re.search(re.escape(legacy), text)]
         self.assertEqual(found, [], "read and write learned data through state_store")
+
+    def test_no_file_copy_wine_lacks(self):
+        """shutil's copies call KERNEL32 CopyFile2 under Windows Python, and Wine does not have it:
+        the first start with the learned-data store died on one (2026-11-27 06:41Z). Copy bytes
+        (state_store.copy_bytes) and move with os.replace."""
+        import ast
+        banned = {"copy", "copy2", "copyfile", "copytree", "move"}
+        found = []
+        for folder, _dirs, names in os.walk(ENGINE):
+            for name in sorted(n for n in names if n.endswith(".py")):
+                path = os.path.join(folder, name)
+                with open(path, encoding="utf-8") as f:
+                    tree = ast.parse(f.read())
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Attribute) and node.attr in banned \
+                            and isinstance(node.value, ast.Name) and node.value.id == "shutil":
+                        found.append(f"{os.path.relpath(path, ROOT)}:{node.lineno} shutil.{node.attr}")
+                    elif isinstance(node, ast.ImportFrom) and node.module == "shutil":
+                        found += [f"{os.path.relpath(path, ROOT)}:{node.lineno} from shutil import {a.name}"
+                                  for a in node.names if a.name in banned or a.name == "*"]
+        self.assertEqual(found, [])
 
     def test_no_plain_write_of_a_learned_file(self):
         """The engine's JSON helpers no longer open a file for writing themselves."""
