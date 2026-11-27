@@ -7,7 +7,7 @@ Commons as the end of the potion trip. None of that holds for a wizard whose hom
 in the next world. So each of them now comes from one of these:
 
 - Home is the zone the game's own home teleport (the dorm button, the Home key) lands in, kept
-  in the run folder with the spot it put him on. Until the engine has used it once, the homes
+  with the spot it put him on in the engine's learned data for this wizard (state_store.py). Until the engine has used it once, the homes
   Deimos's own potion route knows (the zone names in its navigate_to_ravenwood) stand in for it.
   The way out is the home zone's door data (door_map.py: a door seen, a named door, else the
   zone file's door-like volume nearest that spot).
@@ -149,13 +149,16 @@ def exit_door(zone, known, doorish, near) -> dict | None:
 # --- what has been learned ----------------------------------------------------------------------
 
 class Places:
-    """Home, hubs and wisps, learned while the engine runs and kept in the run folder.
+    """Home, hubs and wisps, learned while the engine runs and kept between runs: in `store`, the
+    engine's learned-data record for the wizard (state_store.Learned, written whole, one per
+    wizard), or in `store_file`.
 
     `home_zones` are the homes Deimos's potion route knows, `hubs` the hubs its world trip knows
     (both from zones_in). Both stand in until the game has shown the engine its own."""
 
-    def __init__(self, store_file=None, home_zones=(), hubs=(), now=time.time):
+    def __init__(self, store_file=None, home_zones=(), hubs=(), now=time.time, store=None):
         self.store_file = store_file
+        self.store = store
         self.home_zones = [zone for zone in home_zones if zone]
         self.deimos_hubs = {}
         for zone in hubs:
@@ -290,13 +293,24 @@ class Places:
 
     # the file
 
+    def reload(self) -> None:
+        """Read what was learned again: the engine calls this once it knows which wizard is
+        logged in, as each wizard has his own home."""
+        self.data = self._load()
+
     def _load(self) -> dict:
-        if not self.store_file:
-            return {"version": VERSION}
-        try:
-            with open(self.store_file, encoding="utf-8") as f:
-                body = json.load(f)
-        except (OSError, ValueError):
+        if self.store is not None:
+            try:
+                body = self.store.read()
+            except Exception:  # noqa: BLE001 - nothing learned is better than a stopped engine
+                body = None
+        elif self.store_file:
+            try:
+                with open(self.store_file, encoding="utf-8") as f:
+                    body = json.load(f)
+            except (OSError, ValueError):
+                return {"version": VERSION}
+        else:
             return {"version": VERSION}
         if not isinstance(body, dict) or body.get("version") != VERSION:
             return {"version": VERSION}
@@ -306,6 +320,12 @@ class Places:
         return body
 
     def _save(self) -> None:
+        if self.store is not None:
+            try:
+                self.store.write(self.data)
+            except Exception:  # noqa: BLE001 - kept in memory, written with the next change
+                pass
+            return
         if not self.store_file:
             return
         try:

@@ -380,7 +380,9 @@ DORM_BUTTON = ["WorldView", "windowHUD", "compassAndTeleporterButtons", "GotoDor
 # the game's data and what the engine has seen. Until the game has shown them, the places
 # Deimos's own routes use stand in, read from its functions (its home route and its world
 # trip), so no place is named here.
-PLACES = places.Places(store_file=os.path.join(os.path.dirname(os.path.abspath(args.events)), "places.json"),
+# What it has seen is kept per wizard (a wizard with a house has another home), in the learned
+# data (state_store.py); PLACES reads it again once identify_wizard knows who is logged in.
+PLACES = places.Places(store=LEARNED.handle("places"),
                        home_zones=places.zones_in(deimos_utils.navigate_to_ravenwood),
                        hubs=places.zones_in(deimos_utils.to_world))
 # Outside home's world the home teleport would take him out of that world for good (the way
@@ -4135,6 +4137,7 @@ async def identify_wizard(client):
     with contextlib.suppress(Exception):
         character = await client.client_object.global_id_full()
     emit("learned_data", **LEARNED.set_wizard(character))
+    PLACES.reload()   # his home, hubs and wisps (places.py)
 
 
 async def _zone_npcs(client):
