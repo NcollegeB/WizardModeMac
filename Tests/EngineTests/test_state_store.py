@@ -710,6 +710,64 @@ class Handles(Folder):
         self.assertIsNone(home_world.load(handle))
 
 
+class PlacesPerWizard(Folder):
+    """places.py keeps home, hubs and wisps in the wizard's own learned data: a wizard with a
+    house has another home than one in a dorm."""
+
+    def places(self, store):
+        import places
+        return places.Places(store=store.handle("places"))
+
+    def test_each_wizard_has_his_own_home(self):
+        store = self.store()
+        mine = self.places(store)            # made before anyone logs in, as the engine does
+        store.set_wizard(WIZARD_A)
+        mine.reload()
+        mine.learn_home("WorldA/WA_Dorm", (1.0, 2.0, 3.0))
+        mine.learn_hub("WorldA", "WorldA/WA_Hub")
+        store.set_wizard(WIZARD_B)
+        mine.reload()
+        self.assertIsNone(mine.home())
+        mine.learn_home("Housing_Two/Interior")
+        store.set_wizard(WIZARD_A)
+        mine.reload()
+        self.assertEqual(mine.home(), "WorldA/WA_Dorm")
+        self.assertEqual(mine.arrival(), (1.0, 2.0, 3.0))
+        self.assertEqual(mine.hub_of("WorldA"), "WorldA/WA_Hub")
+        again = self.store()
+        again.set_wizard(WIZARD_B)
+        self.assertEqual(self.places(again).home(), "Housing_Two/Interior", "kept between runs")
+
+    def test_todays_places_file_goes_to_the_first_wizard(self):
+        body = {"version": 1, "home": {"zone": "WorldA/WA_Dorm", "arrival": [1, 2, 3], "leads_to": "WorldA/WA_Yard",
+                                       "at": 1}, "hubs": {"WorldA": "WorldA/WA_Hub"}, "wisps": {"WorldA/WA_Yard": {"mana": 3}}}
+        path = self.legacy("places.json", body)
+        with open(path, "rb") as f:
+            before = f.read()
+        store = self.store()
+        mine = self.places(store)
+        self.assertIn("places.json", store.set_wizard(WIZARD_A)["migrated"])
+        mine.reload()
+        self.assertEqual(mine.home(), "WorldA/WA_Dorm")
+        self.assertEqual(mine.leads_to(), "WorldA/WA_Yard")
+        self.assertEqual(mine.data["wisps"], body["wisps"])
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), before, "the original stays as it was")
+        store.set_wizard(WIZARD_B)
+        mine.reload()
+        self.assertIsNone(mine.home(), "a second wizard does not inherit it")
+
+    def test_a_store_that_fails_never_stops_places(self):
+        import places
+        broken = mock.Mock()
+        broken.read.side_effect = RuntimeError("disk")
+        broken.write.side_effect = RuntimeError("disk")
+        mine = places.Places(store=broken, home_zones=["WorldA/WA_Dorm"], hubs=["WorldA/WA_Hub"])
+        self.assertEqual(mine.home(), "WorldA/WA_Dorm")
+        mine.learn_hub("WorldA", "WorldA/WA_Hub2")
+        self.assertEqual(mine.hub_of("WorldA"), "WorldA/WA_Hub2", "kept in memory")
+
+
 class NoOtherWriter(unittest.TestCase):
     """Every learned-data file is read and written by state_store alone: the old file names
     appear nowhere else in the shipped engine."""
