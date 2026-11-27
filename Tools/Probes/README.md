@@ -34,10 +34,12 @@ and never in a duel.
 | `probe_teleports.py` | How often each teleport method loses the client. | Moves the wizard | `Tools/Evidence/teleport_trial.sh` |
 | `probe_travel.py` | Walking against hops against single jumps over the same routes. | Moves the wizard | `Tools/Evidence/travel_trial.sh` |
 | `probe_go_to_world.py` | Takes the wizard through the Spiral door to the world his quest is in (the engine never does this itself). | Moves the wizard to another world | |
+| `probe_team_up.py` | Runs the engine with one Team Up test at a sigil (`PLACE -- ENGINE ARGS`), and holds the X that enters a sigil while `run/hold_at_team_up` exists. Moved out of the engine's `--team-up-test`. | Moves the wizard, queues for Team Up and fights | |
 | `probe_quests.py` | Lists the wizard's quests from memory, their goals and which one the quest helper follows; `track QUEST_ID GOAL_ID` makes one the tracked quest. | Only with `track` | |
 | `probe_select_quest.py` | Reads the quest book; `side [TEXT]` tracks a Wizard City side quest by clicking it, going home through the dorm first if needed. | Opens and closes the quest book; with `side`, may move the wizard home | |
 | `probe_deck.py` | Looks at the deck page; `--apply` rebuilds the deck once. | Only with `--apply` | `Docs/Deck-Update.md` |
 | `probe_gear.py` | Looks at the gear in memory and the backpack window. | Opens and closes the backpack | `Docs/Auto-Equip.md` |
 | `probe_gui_layers.py` | Where the game's layout files (GUI/*.gui in the wads) define a window, and the style of each top window. Reads files only, plain `python3`. | No (never attaches) | `Engine/window_policy.py` |
+| `probe_phrase_ids.py` | Looks up each phrase of `Engine/phrases.py` in the game's own strings (`Locale/en-US/*.lang`) and prints the string ids it may come from. Reads files only; runs with the Mac's `python3`, game open or not. | No | `Engine/phrases.py` |
 | `console.py` | Keeps the hooks on and runs snippets dropped into a folder (`Tools/DeimosRuntime/eng` sends them). | Whatever the snippet does | |
 | `toggle_sound.py` | Presses the game's own sound toggle (Ctrl+V) without attaching. | The game's sound setting | |

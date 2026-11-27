@@ -22,6 +22,8 @@ from __future__ import annotations
 import contextlib
 import re
 
+from phrases import WALL_PHRASES, WALL_PLACE  # noqa: F401  (read here by the closers and tests)
+
 
 def world_of(zone) -> str:
     """"Krokotopia" for "Krokotopia/KT_Hub": the first part of a zone's path."""
@@ -183,12 +185,9 @@ WALL_WINDOWS = ("PayToPlay", "AccessPassOffer", "buyAccessPassWindow", "subscrib
 AREA_BUTTONS = ("btnAccessPass", "btnRentAccessPass")
 # Big window trees that never hold one: not walked, to keep the look every few seconds cheap.
 NOT_WALKED = ("windowHUD",)
-# The game's own words for an area it wants paid for (GUI.lang AccessPassZones, PayToPlay,
-# PremiumArea, 00000756; WizardZone.lang SubscriberOnlyZoneText), plain or still as the string
-# tags a window can hold.
-WALL_PHRASES = ("pay by zone", "upgrade to a membership", "access pass holders", "only available to subscribers",
-                "zone is for subscribers only", "premium zone", "unlocks these premium areas",
-                "accesspasszones", "gui_premiumarea", "subscriberonlyzone")
+# The game's own words for an area it wants paid for, plain or still as the string tags a window
+# can hold (WALL_PHRASES), and the area a wall names (WALL_PLACE) are phrases.py's, with their
+# string ids.
 # Which button declines a wall, and which may never be pressed, is window_policy.py's
 # (NEVER_PRESS): only a No Thanks, Cancel or Close kind of button, or a lone OK.
 
@@ -208,7 +207,7 @@ def is_wall_text(text) -> bool:
 def wall_place(text) -> str | None:
     """"the Pyramid of the Sun" from "To play in the Pyramid of the Sun you will need to either
     Pay by Zone OR upgrade to a Membership!", else None."""
-    match = re.search(r"to play in (.+?) you will need", plain(text), re.IGNORECASE)
+    match = WALL_PLACE.search(plain(text))
     return match.group(1).strip() if match else None
 
 

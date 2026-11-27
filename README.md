@@ -16,6 +16,8 @@ WizardModeMac runs the actual Deimos v3.14.1 engine (teleport, quest targeting, 
 | App window | A glossy "Aero"-style window: clear OFF/ON buttons for every option (they apply at once), a status panel with zone, quest, health, level and mana, Start and Stop, and a live activity log. |
 | Activity log | Shows what the bot does as it happens: moves and teleports, casts and combat plans, quest steps, health trips, and every key, click and hook it sends to the game. It reads the engine's `run/actions.log` and `run/events.jsonl` (nothing else), folds repeats, filters by kind, searches, and scrolls by itself until you scroll up to read. |
 
+English game client only: the engine still matches some of the game's words as the English client shows them (button labels, quest and message box text). Places are not among them: home, hubs, doors and wisps come from the game's own files and from what the engine has seen ([Engine/places.py](Engine/places.py)).
+
 It works by reading and writing the game client's memory, like Deimos does on Windows. That is against the game's terms of use and can get an account banned.
 
 ## Build and run
@@ -69,6 +71,8 @@ The other `ENGINE_*` switches are described where they are read, in `Engine/engi
 ### Your data
 
 The app keeps its files in `~/Library/Application Support/WizardModeMac/`: the toggles, the engine's status and logs (`run/events.jsonl`, `run/actions.log`, `run/engine.log`), pictures the screen watchdog kept (`run/watchdog/`), and what spell training and the deck and gear features remember about your wizard. WizardModeMac does not upload them. These files name your wizard and where it has been, so look through them before you attach them to a bug report.
+
+What the engine learns while it plays (zones behind the membership wall, side quests it dropped, people with nothing to say, places where the game refused a teleport) is kept in `run/learned/`: one folder per wizard, named by a hash of the game's id for the character, and one shared folder for facts about the map. Each entry has a time and a reason, and an old one is checked again rather than trusted for good. To see it all, run `python3 Engine/state_store.py report ~/Library/Application\ Support/WizardModeMac/run`. `events.jsonl` and `actions.log` start a new part at 16 MB and keep the four before it, so the logs stay under a set size.
 
 The code and Deimos attribution are available under the [GPL-3.0 license](LICENSE).
 

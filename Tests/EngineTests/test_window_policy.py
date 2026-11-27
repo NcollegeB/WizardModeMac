@@ -82,14 +82,15 @@ class Fixtures(unittest.TestCase):
 
 
 class OneNeverList(unittest.TestCase):
-    """No module but window_policy keeps its own list of buttons never to press."""
+    """No module but window_policy keeps its own list of buttons never to press (its words are
+    phrases.py's, the one table of the game's English)."""
 
     WORDS = {"buy", "sell", "subscribe", "accept", "purchase", "upgrade"}
 
     def test_no_other_never_list(self):
         offenders = []
         for path in sorted(glob.glob(os.path.join(ENGINE, "*.py"))):
-            if os.path.basename(path) == "window_policy.py":
+            if os.path.basename(path) in ("window_policy.py", "phrases.py"):
                 continue
             with open(path, encoding="utf-8") as f:
                 tree = ast.parse(f.read(), path)
@@ -103,7 +104,7 @@ class OneNeverList(unittest.TestCase):
                     strings = {e.value.lower() for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)}
                     if len(strings & self.WORDS) >= 2:
                         offenders.append(f"{os.path.basename(path)}:{node.lineno} {sorted(strings & self.WORDS)}")
-        self.assertEqual(offenders, [], "keep never-press words in window_policy.NEVER_PRESS only")
+        self.assertEqual(offenders, [], "keep never-press words in window_policy.NEVER_PRESS (phrases.py) only")
 
 
 class Never(unittest.TestCase):

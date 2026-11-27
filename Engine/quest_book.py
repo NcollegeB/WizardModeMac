@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import re
 
+import phrases
 import window_policy
 
 try:  # the choice below is tested on any Python; the clicks need the engine's runtime
@@ -37,9 +38,9 @@ def world_label(title):
     """"wizard city" from the book's title "Wizard City Quests": the world the book shows,
     which is the world he is in. Read from the game, so no world is named in code."""
     title = clean(title).strip()
-    for suffix in (" quests", " quest"):
-        if title.lower().endswith(suffix):
-            title = title[: -len(suffix)]
+    for word in phrases.QUEST_BOOK_TITLE:
+        if title.lower().endswith(" " + word):
+            title = title[: -len(word) - 1]
     return title.strip().lower()
 
 
@@ -49,9 +50,14 @@ def world_from_zone(zone) -> str:
     return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", first).lower().strip()
 
 
-def pick_side_quest(entries, world="wizard city", skip=(), skip_tracked=False):
-    """The first entry that is a side quest in `world` and not in `skip` (names), or None.
-    With skip_tracked, the quest tracked now is passed over too (it led to a paywall)."""
+def pick_side_quest(entries, world, skip=(), skip_tracked=False):
+    """The first entry that is a side quest in `world` (as the book writes it, "krokotopia")
+    and not in `skip` (names), or None. With skip_tracked, the quest tracked now is passed over
+    too (it led to a paywall). No world is assumed: the caller reads it from the book's title
+    or from the zone he is in (track_side_quest)."""
+    world = (world or "").lower().strip()
+    if not world:
+        return None
     for e in entries:
         if e["main"] or e.get("finder") or e["name"] in skip or (skip_tracked and e.get("active")):
             continue
@@ -94,7 +100,7 @@ async def _title_text(client):
             if text:
                 texts.append(text)
             pending.extend(await w.children())
-    return next((t for t in texts if "quest" in t.lower()), texts[0] if texts else "")
+    return next((t for t in texts if any(word in t.lower() for word in phrases.QUEST_BOOK_TITLE)), texts[0] if texts else "")
 
 
 async def _toggle_book(client, want_open):

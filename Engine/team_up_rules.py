@@ -12,6 +12,7 @@ Two options (Team Up is the one exception to playing solo):
 Whether an entrance offers Team Up at all is read from the game (its Team Up button); there
 is no list of bosses here.
 """
+import phrases
 
 ARMED_FOR = 45 * 60
 
@@ -29,7 +30,7 @@ def armed_for(armed, objective, now) -> bool:
 
 
 def looks_like_a_fight(objective) -> bool:
-    return objective_key(objective).lower().startswith("defeat")
+    return objective_key(objective).lower().startswith(phrases.DEFEAT)
 
 
 def enabled(flags) -> bool:
