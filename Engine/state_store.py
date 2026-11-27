@@ -42,6 +42,20 @@ import shutil
 import sys
 import time
 
+
+def copy_bytes(source, target):
+    """Copy a file's bytes and its times. Not shutil.copy2: under Wine, Windows Python's copy calls
+    KERNEL32 CopyFile2, which Wine does not implement, and the engine died at its first start
+    with the learned-data store (2026-11-27 06:41Z, "Unimplemented function KERNEL32.dll.CopyFile2")."""
+    with open(source, "rb") as reader, open(target, "wb") as writer:
+        while True:
+            chunk = reader.read(1 << 20)
+            if not chunk:
+                break
+            writer.write(chunk)
+    stat = os.stat(source)
+    os.utime(target, (stat.st_atime, stat.st_mtime))
+
 SCHEMA = 1
 FOLDER = "learned"
 SHARED = "shared"
@@ -564,7 +578,7 @@ class Store:
         target = os.path.join(self.root, relative)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         if not os.path.exists(target):
-            shutil.copy2(path, target)
+            copy_bytes(path, target)
         return relative
 
     # -- the lost client's game logs
