@@ -141,7 +141,7 @@ public struct EngineNotice: Codable, Equatable, Sendable {
 /// membership wall, the Spiral door). The user's switch stays as it is; the window says why
 /// questing waits. Written by the engine's holds (stability plan, package 6).
 public struct EngineHold: Codable, Equatable, Sendable {
-    /// side_quest_hunt, world_trip, membership_wall, spiral_door, objective_changed.
+    /// side_quest_hunt, world_trip, membership_wall, spiral_door, objective_changed, last_resort.
     public var name: String
     /// In words, for the window: "looking for a side quest".
     public var reason: String

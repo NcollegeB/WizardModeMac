@@ -79,7 +79,8 @@ class World:
                                              and math.hypot(x - target.x, y - target.y)
                                              < gov.limit("refused_near") + gov.limit("refused_last_steps")),
                          loading_ended=self.loading_ended,
-                         door_at_target=any(gov.flat(d, target) <= gov.limit("door_clearance") for d in self.doors))
+                         door_at_target=any(gov.flat(d, target) <= gov.limit("door_clearance") for d in self.doors),
+                         target_off_graph=min((gov.flat(v, target) for v in self.map.vertices), default=0.0))
 
     async def zone_map(self):
         return self.map
@@ -1049,12 +1050,12 @@ class OneHourSoakOfPR41(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(w.walks, [])
 
     async def test_0708_nothing_moves_him_after_the_refusal(self):
-        w = settled(World())
+        w = settled(World(at=P(10000, 0)))   # the street runs from 0 to 40,000: both targets are on it
         w.outcomes = ["refuse"]
-        self.assertEqual(await w.go(P(9000, 0), mode="jump"), "refused")
+        self.assertEqual(await w.go(P(19000, 0), mode="jump"), "refused")
         refused_at = w.t
         w.t += 2.6
-        await w.go(P(9000 - 16818, 0), mode="jump")
+        await w.go(P(19000 - 16818, 0), mode="jump")
         moves = [t for t, *_ in w.walks + w.steps + w.jumps if t > refused_at]
         self.assertTrue(moves, "it moves him in the end")
         self.assertGreaterEqual(min(moves) - refused_at, gov.limit("refusal_settle"))
@@ -1138,6 +1139,66 @@ class FifthSoakOfPR41(unittest.IsolatedAsyncioTestCase):
         await w.go(P(12236, 0), mode="hops")
         self.assertGreaterEqual(w.jumps[0][0] - w.duel_ended, gov.limit("duel_quiet"))
         self.assertLessEqual(len(w.jumps), 2, "two hops, then walked")
+
+
+def room_map():
+    """A room about 1,200 units across, as the dorm's navigation points are."""
+    vertices = [P(x, y) for x in range(-600, 601, 300) for y in range(-600, 601, 300)]
+    return gov.ZoneMap(vertices, None)
+
+
+class PointsOfAnotherZone(unittest.IsolatedAsyncioTestCase):
+    """2026-11-28 20:26Z: a door took him out of Unicorn Way mid-search, the search went on with
+    Unicorn Way's points in the dorm, and seven jumps of 4,000 to 9,500 units took him 27,000
+    units out into the void (off_graph)."""
+
+    async def test_a_target_off_the_zones_map_is_not_jumped_to(self):
+        for mode in ("jump", "hops", "walk"):
+            w = settled(World(zone=ROOM, zone_map=room_map()))
+            started = w.t
+            self.assertEqual(await w.go(P(-9027, 2852), mode=mode), "skipped", mode)
+            self.assertEqual((w.jumps, w.walks, w.steps), ([], [], []), mode)
+            reasons = [d["reason"] for _, kind, d in w.lines if kind == "teleport_skipped"]
+            self.assertEqual(reasons, ["the target is not on this zone's map"], mode)
+            self.assertGreaterEqual(w.t - started, gov.limit("blocked_pause"), "a caller asking again does not spin")
+
+    async def test_a_target_beside_the_route_still_goes(self):
+        w = settled(World())
+        self.assertEqual(await w.go(P(6000, 2000), mode="jump"), "jumped")
+        self.assertEqual(len(w.jumps), 1)
+
+    async def test_a_zone_with_no_known_map_judges_nothing(self):
+        w = settled(World(zone_map=gov.ZoneMap([], None)))
+        self.assertEqual(await w.go(P(3000, 9000), mode="jump"), "jumped")
+
+    def test_the_last_ways_out_use_the_same_distance(self):
+        import last_resort
+        self.assertEqual(last_resort.OFF_MAP, gov.limit("off_graph"))
+
+
+class LedgerAcrossZones(unittest.IsolatedAsyncioTestCase):
+    def test_targets_that_failed_are_forgotten_in_another_zone(self):
+        ledger = gov.Ledger()
+        ledger.see_zone(STREET, 0.0)
+        ledger.failed(P(100, 0), 1.0)
+        ledger.failed(P(100, 0), 2.0)
+        self.assertEqual(ledger.failures_at(P(100, 0), 3.0), 2)
+        ledger.see_zone(None, 4.0)
+        self.assertEqual(ledger.failures_at(P(100, 0), 5.0), 2, "a loading screen is not another zone")
+        ledger.see_zone(STREET, 6.0)
+        self.assertEqual(ledger.failures_at(P(100, 0), 7.0), 2, "back in the same zone")
+        ledger.see_zone(ROOM, 8.0)
+        self.assertEqual(ledger.failures_at(P(100, 0), 9.0), 0, "the same spot in another zone is another place")
+
+    async def test_after_a_way_out_the_next_jump_waits_and_goes_alone(self):
+        w = settled(World())
+        w.ledger.failed(P(3000, 0), w.t)
+        w.ledger.failed(P(3000, 0), w.t)
+        w.ledger.after_way_out(w.t)
+        started = w.t
+        self.assertEqual(await w.go(P(3000, 0), mode="jump"), "jumped", "the targets that failed before are forgotten")
+        self.assertGreaterEqual(w.jumps[0][0] - started, gov.limit("cool_down") - 1.0, "it waits out the cool-down")
+        self.assertEqual(w.walks, [], "Teleport mode waits, it does not walk")
 
 
 if __name__ == "__main__":

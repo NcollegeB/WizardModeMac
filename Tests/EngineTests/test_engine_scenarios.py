@@ -313,5 +313,230 @@ class TeleportModeTransit(Scenario):
         to_zone.assert_not_awaited()
 
 
+STREET, HUB, DORM = "World/Street", "World/Hub", "World/Interiors/Dorm"
+
+
+class Stranded(Scenario):
+    """2026-11-28 20:25-20:40Z: a search point of Unicorn Way lay in its door, the search went on
+    with that zone's points in the Commons and then in the dorm, and seven jumps left him 27,000
+    units out in the void. Nothing got him back: every teleport home was too far or blocked, the
+    dorm button does nothing at home, and the stall check only restarted the loops. The user:
+    "you gotta fix this thing" "if you notice this and nothing is working"."""
+
+    def setUp(self):
+        super().setUp()
+        engine = self.engine
+        self.where = {"zone": STREET, "at": fakes.XYZ(0, 0, 0)}
+        real_sleep = asyncio.sleep
+
+        async def quick(seconds, *args, **kwargs):
+            await real_sleep(0)
+        for patcher in (mock.patch.dict(engine.LAST_RESORT, {"history": [], "off_map_since": None, "checked": 0.0,
+                                                             "told": 0.0, "task": None}),
+                        mock.patch.object(engine.teleport_governor, "LEDGER", engine.teleport_governor.Ledger()),
+                        mock.patch.object(self.mac_adapter, "DEAD_MOVES", engine.last_resort.DeadMoves()),
+                        mock.patch.object(engine.asyncio, "sleep", quick)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def standing(self):
+        client = self.client()
+        where = self.where
+
+        async def zone_name():
+            return where["zone"]
+
+        async def no():
+            return False
+
+        async def position():
+            return where["at"]
+        client.zone_name, client.is_loading, client.in_battle = zone_name, no, no
+        client.body = mock.Mock(position=position)
+        return client
+
+    def map_reads(self, off_by_zone):
+        where = self.where
+
+        async def off_map_distance(_client):
+            return where["zone"], off_by_zone.get(where["zone"])
+        return mock.patch.object(self.mac_adapter, "off_map_distance", off_map_distance)
+
+    def test_the_search_ends_when_a_door_takes_him_out_of_its_zone(self):
+        engine, where = self.engine, self.where
+        client = self.standing()
+        jumps = []
+
+        async def teleport(_client, xyz, *args, **kwargs):
+            jumps.append(xyz.x)
+            if len(jumps) == 2:   # this point lay in the zone's door
+                where["zone"] = HUB
+
+        async def search(_quester, client):
+            for x in (1000, 2000, 3000, 4000):
+                await client.teleport(fakes.XYZ(x, 0, 0))
+
+        async def objective(_client):
+            return "Collect 3 Lost Souls in Street"
+
+        async def no(*_args):
+            return False
+        with mock.patch.object(type(client), "teleport", teleport), \
+                mock.patch.object(engine, "read_objective", objective), \
+                mock.patch.object(engine.worlds, "zone_named_in", lambda *args, **kwargs: True), \
+                mock.patch.object(engine, "display_zones", lambda: []), \
+                mock.patch.object(engine, "_search_keeps_restarting", no), \
+                mock.patch.object(engine, "search_on_foot", lambda: False), \
+                mock.patch.object(engine, "_auto_collect_rewrite", search):
+            self.run_async(engine.guarded_auto_collect_rewrite(mock.Mock(client=client), client))
+        self.assertEqual(jumps, [1000, 2000], "no point planned for the street is jumped to from the hub")
+        self.assertEqual([e["now"] for e in self.events("zone_search_left_zone")], [HUB])
+        self.assertNotIn("teleport", client.__dict__, "the client's own teleport is back")
+
+    def test_search_points_in_a_door_are_left_out(self):
+        engine = self.engine
+        client = self.standing()
+        nav = importlib.import_module("src.teleport_math")
+        ground = [fakes.XYZ(x, 0, 0) for x in (0, 2000, 4000, 6000)]
+
+        async def cells(_quester):
+            return [fakes.XYZ(v.x, v.y, 0) for v in ground]
+
+        async def load_wad(_zone):
+            return mock.Mock(get_file=mock.AsyncMock(return_value=b""))
+        quester = mock.Mock(client=client, load_wad=load_wad)
+        with mock.patch.object(engine, "_get_zone_chunks", cells), \
+                mock.patch.object(nav, "parse_nav_data", lambda data: (ground, []), create=True), \
+                mock.patch.object(engine.zone_volumes, "volumes", lambda zone: {"Door_ToHub": (4100, 50, 0),
+                                                                                 "Fountain": (2000, 0, 0)}), \
+                mock.patch.object(engine.zone_volumes, "is_door_name", lambda name: name.startswith("Door")):
+            points = self.run_async(engine.surface_zone_chunks(quester))
+        self.assertEqual(sorted(p.x for p in points), [0, 2000, 6000])
+        self.assertEqual(self.events("zone_search_points")[-1]["by_doors"], 1)
+
+    def test_off_the_map_he_logs_out_and_in_first_and_questing_plans_again(self):
+        engine, where = self.engine, self.where
+        where.update(zone=DORM, at=fakes.XYZ(-22498, 16292, 0))
+        client = self.standing()
+        go_to_hub, go_to_dorm = mock.AsyncMock(), mock.AsyncMock()
+
+        async def relog(_client):
+            where.update(at=fakes.XYZ(30, 4, 0))   # back in at the dorm's arrival spot
+        engine.state.update(travel_tried={"Unicorn Way": time.time()}, home_exit_streak=3, home_exit_fails=3)
+        engine.teleport_governor.LEDGER.failed(fakes.XYZ(30, 4, 0), time.time())
+        self.mac_adapter.DEAD_MOVES.note((DORM, 0, 0), (DORM, 0, 0), (9000, 0), time.time())
+        with self.map_reads({DORM: 27800.0}), mock.patch.object(engine, "at_home", lambda zone: zone == DORM), \
+                mock.patch.object(engine, "go_to_hub", go_to_hub), mock.patch.object(engine, "go_to_dorm", go_to_dorm), \
+                mock.patch.object(engine.deimos_utils, "logout_and_in", relog, create=True):
+            reads = {DORM: 27800.0}
+
+            async def off_map(_client):   # off the map until the relog put him on the floor
+                return where["zone"], 20.0 if where["at"].x == 30 else reads[DORM]
+            with mock.patch.object(self.mac_adapter, "off_map_distance", off_map):
+                self.assertTrue(self.run_async(engine.take_last_resort(client, "he has stood off the zone's map for 45 s",
+                                                                       "off_map")))
+        go_to_hub.assert_not_awaited()
+        go_to_dorm.assert_not_awaited()
+        self.assertEqual([(rung, ok) for _, rung, ok in engine.LAST_RESORT["history"]], [("relog", True)])
+        self.assertNotIn("travel_tried", engine.state)
+        self.assertEqual((engine.state["home_exit_streak"], engine.state["home_exit_fails"]), (0, 0))
+        self.assertEqual(self.mac_adapter.DEAD_MOVES.count, 0)
+        ledger = engine.teleport_governor.LEDGER
+        self.assertEqual(ledger.failures, {}, "the targets that failed in the void are forgotten")
+        self.assertGreater(ledger.cooling(time.time()), 0, "the next teleport waits out the cool-down")
+        self.assertTrue(engine.state["restart_loops"]["reason"].startswith("nothing works"))
+        self.assertEqual([e["hold"] for e in self.events("questing_held")], ["last_resort"])
+        self.assertEqual([e["hold"] for e in self.events("questing_released")], ["last_resort"])
+        self.assertFalse(engine.quest_holds.active(), "questing goes on afterwards")
+
+    def test_a_failed_home_exit_takes_go_to_hub_then_logs_out_and_in(self):
+        engine, where = self.engine, self.where
+        where.update(zone=DORM, at=fakes.XYZ(30, 4, 0))
+        client = self.standing()
+        go_to_hub = mock.AsyncMock()   # no loading screen
+
+        async def relog(_client):
+            where.update(at=fakes.XYZ(-400, 300, 0))
+        with self.map_reads({DORM: 10.0}), mock.patch.object(engine, "at_home", lambda zone: zone == DORM), \
+                mock.patch.object(engine, "go_to_hub", go_to_hub), \
+                mock.patch.object(engine.deimos_utils, "logout_and_in", relog, create=True):
+            self.assertTrue(self.run_async(engine.take_last_resort(client, "leaving home failed 4 times in a row", "home")))
+        go_to_hub.assert_awaited_once()
+        self.assertEqual([(rung, ok) for _, rung, ok in engine.LAST_RESORT["history"]], [("hub", False), ("relog", True)])
+
+    def test_when_nothing_works_the_user_is_told_and_it_is_not_repeated_at_once(self):
+        engine, where = self.engine, self.where
+        where.update(zone=DORM, at=fakes.XYZ(-22498, 16292, 0))
+        client = self.standing()
+        go_to_hub, relog = mock.AsyncMock(), mock.AsyncMock()
+        with self.map_reads({DORM: 27800.0}), mock.patch.object(engine, "at_home", lambda zone: zone == DORM), \
+                mock.patch.object(engine, "go_to_hub", go_to_hub), \
+                mock.patch.object(engine.deimos_utils, "logout_and_in", relog, create=True):
+            self.assertFalse(self.run_async(engine.take_last_resort(client, "he has stood off the zone's map for 45 s")))
+            self.assertIn("He may need a hand", engine.state["notice"]["text"])
+            self.assertFalse(self.run_async(engine.take_last_resort(client, "he has stood off the zone's map for 45 s")))
+        self.assertEqual((relog.await_count, go_to_hub.await_count), (1, 1), "each way out once in its window")
+        self.assertEqual([rung for _, rung, _ in engine.LAST_RESORT["history"]], ["relog", "hub"])
+        self.assertEqual(len(self.events("last_resort_exhausted")), 1)
+        self.assertFalse(engine.quest_holds.active(), "questing is never left held")
+
+    def test_the_rulebook_reads_how_far_the_target_is_from_the_zones_map(self):
+        client = self.standing()
+        room = [fakes.XYZ(x, y, 0) for x in (-600, 0, 600) for y in (-600, 0, 600)]
+
+        async def vertices(_client):
+            return DORM, room
+        with mock.patch.object(self.mac_adapter, "_zone_vertices", vertices):
+            near = self.run_async(self.mac_adapter._Hands(client).read(fakes.XYZ(30, 4, 0)))
+            far = self.run_async(self.mac_adapter._Hands(client).read(fakes.XYZ(-9027, 2852, 29)))
+        self.assertLess(near.target_off_graph, 100)
+        self.assertGreater(far.target_off_graph, self.engine.teleport_governor.limit("off_graph"))
+
+    def test_teleports_that_leave_him_in_place_are_counted(self):
+        where = self.where
+        where.update(zone=DORM, at=fakes.XYZ(-22498, 16292, 0))
+        client = self.standing()
+        dead = self.mac_adapter.DEAD_MOVES
+        with mock.patch.object(self.mac_adapter.teleport_governor, "go", mock.AsyncMock(return_value="too far")):
+            for _ in range(3):
+                self.run_async(type(client).teleport(client, fakes.XYZ(30, 4, 0)))
+            self.assertEqual(dead.count, 3)
+            where.update(zone=HUB, at=fakes.XYZ(0, 0, 0))   # the next one finds him moved: a fresh count
+            self.run_async(type(client).teleport(client, fakes.XYZ(5000, 0, 0)))
+        self.assertEqual(dead.count, 1)
+        with mock.patch.object(self.mac_adapter.teleport_governor, "go", mock.AsyncMock(return_value="skipped")):
+            self.run_async(type(client).teleport(client, fakes.XYZ(5000, 0, 0)))
+        self.assertEqual(dead.count, 1, "a move the rulebook skipped (a point of another zone, a long hold) is no sign")
+
+    def test_the_watch_starts_it_after_45_s_off_the_map_while_questing(self):
+        engine, where = self.engine, self.where
+        where.update(zone=DORM, at=fakes.XYZ(-22498, 16292, 0))
+        client = self.standing()
+        started = mock.AsyncMock()
+
+        async def yes(_client):
+            return True
+        with self.map_reads({DORM: 27800.0}), mock.patch.object(engine, "is_free", yes), \
+                mock.patch.object(engine, "take_last_resort", started), \
+                mock.patch.dict(engine.state, {"phase": "running"}), mock.patch.dict(engine.flags, {"questing": True}):
+            async def watch():
+                await engine.check_stranded(client)
+                self.assertIsNotNone(engine.LAST_RESORT["off_map_since"], "the off-map clock starts")
+                started.assert_not_called()
+                engine.LAST_RESORT.update(checked=0.0, off_map_since=time.time() - 46)
+                await engine.check_stranded(client)
+                await engine.LAST_RESORT["task"]
+            self.run_async(watch())
+            started.assert_awaited_once()
+            self.assertIn("off the zone's map", started.await_args.args[1])
+            self.assertEqual(started.await_args.args[2], "off_map")
+            engine.LAST_RESORT.update(checked=0.0, task=None, off_map_since=time.time() - 46)
+            started.reset_mock()
+            with mock.patch.dict(engine.flags, {"questing": False}):
+                self.run_async(engine.check_stranded(client))
+            started.assert_not_called()
+            self.assertIsNone(engine.LAST_RESORT["off_map_since"], "with Questing off it watches nothing")
+
+
 if __name__ == "__main__":
     unittest.main()

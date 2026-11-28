@@ -124,6 +124,10 @@ LIMITS = {
                             "six times in two minutes and the client was lost (2026-11-26 09:07Z). A move whose target is this close "
                             "to a door's centre is a trip through the door, made as one (land short, walk in)."),
     "door_is_target": Limit(500.0, "units", "A door this close to the target is the one the move is meant to take."),
+    "off_graph": Limit(2500.0, "units", "A target farther than this from every walkable point of the zone (its navigation "
+                       "graph) is not in this zone, and is not jumped to. On 2026-11-28 (20:26Z) a door took him out of "
+                       "Unicorn Way mid-search, the search went on with Unicorn Way's points, and seven jumps of 4,000 to "
+                       "9,500 units took him 27,000 units out into the void beside the dorm, where nothing got him back."),
     # --- places the game refused ----------------------------------------------------------
     "refused_near": Limit(1500.0, "units", "Remembered refusals within this distance of a target count for it. Triton Avenue's "
                           "far west lost the client on 2026-11-24, 11-25 and 11-26 08:03Z, the jump refused 4 s before."),
@@ -300,7 +304,8 @@ class Ledger:
         self.long_at = -1e18                 # when the last long jump went
         self.zone, self.zone_since = None, 0.0
         self.cool_from, self.cool_why = -1e18, None
-        self.failures = {}                   # target cell -> (count, when)
+        self.failures = {}                   # target cell -> (count, when), in failures_zone
+        self.failures_zone = None
         self.expected = None                 # the last jump, to check where it left him
         self.refusals = 0
         self.outcomes = collections.Counter()
@@ -311,6 +316,9 @@ class Ledger:
         samples). A door walked through and back out is a zone change no teleport saw: the
         clock counts from the end of its loading screen too."""
         if zone != self.zone:
+            if zone and self.failures and self.failures_zone not in (None, zone):
+                # The targets that failed were places of the zone he left: they say nothing here.
+                self.failures.clear()
             self.zone, self.zone_since = zone, now
         if loading_ended and self.zone_since < loading_ended <= now:
             self.zone_since = loading_ended
@@ -378,6 +386,8 @@ class Ledger:
         return self.cool_from + limit("refusal_settle") - now
 
     def failed(self, target, now):
+        if self.zone:
+            self.failures_zone = self.zone
         count, _ = self.failures.get(_cell(target), (0, 0.0))
         self.failures[_cell(target)] = (count + 1, now)
 
@@ -418,6 +428,14 @@ class Ledger:
         self.outcomes[outcome] += 1
         return outcome
 
+    def after_way_out(self, now, why="a way out was taken only now"):
+        """The engine took him out of a place nothing else got him out of (last_resort.py): the
+        targets that failed before are forgotten, and the next teleport waits out the cool-down
+        (Teleport mode waits; no chain of jumps right after)."""
+        self.failures.clear()
+        self.expected = None
+        self.cool_from, self.cool_why = now, why
+
     def client_lost(self, now):
         """Seconds since the last teleport when the client was lost within lost_window of it, else None."""
         self.expected = None
@@ -446,6 +464,7 @@ class Facts:
     loading_ended: float = 0.0         # when the last loading screen ended (0: none seen)
     door_at_target: bool = False       # the target lies in a zone door (its volume, from the zone's files)
     refused_spots: tuple = ()          # (x, y) of the remembered refusals of this zone near the target
+    target_off_graph: float = 0.0      # the target's distance from the zone's nearest walkable point (0: not known)
 
 
 @dataclass
@@ -595,6 +614,9 @@ def _choose(facts, target, purpose, mode, ledger, now, attempt) -> Step:
     attempt.loading_since = None
     if attempt.zone is not None and facts.zone != attempt.zone:
         return Step(DONE, "a door took him to another zone")
+    # A point of another zone (off_graph): not jumped to, in any mode.
+    if purpose in ("move", "hop over") and facts.target_off_graph > limit("off_graph"):
+        return Step(SKIP, "the target is not on this zone's map", limit("blocked_pause"))
 
     # A zone door: once landed short of it, or when it is that close already, walk in.
     if purpose == "door":
@@ -837,6 +859,8 @@ async def go(hands, target, yaw=None, purpose="move", mode=None, ledger=None, kw
                 attempt.waited += pause
         if step.kind == SKIP:
             hands.trail("teleport_skipped", reason=step.reason, to=_short(target))
+            if step.seconds > 0:
+                await hands.sleep(step.seconds)   # a caller that asks again at once does not spin
             return "skipped"
         if step.kind == BLOCKED:
             hands.trail("door_blocked" if purpose == "door" else "teleport_blocked", to=_short(target), failures=step.count)

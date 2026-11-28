@@ -393,6 +393,7 @@ import contextlib
 
 from wizwalker.client import Client
 
+import last_resort
 import lifecycle
 import teleport_governor
 import travel
@@ -677,6 +678,22 @@ async def off_the_map(client):
     here = await client.body.position()
     nearest = min((v.x - here.x) ** 2 + (v.y - here.y) ** 2 for v in vertices) ** 0.5
     return nearest > OFF_MAP_DISTANCE
+
+
+def _off_graph(vertices, xyz):
+    """xyz's flat distance from the nearest of `vertices` (None when there are none)."""
+    if not vertices:
+        return None
+    return min((v.x - xyz.x) ** 2 + (v.y - xyz.y) ** 2 for v in vertices) ** 0.5
+
+
+async def off_map_distance(client):
+    """(zone, how far he stands from the nearest walkable point of it), rooms included; the
+    distance is None when the zone's navigation points are not known. The last ways out
+    (last_resort.py) watch it: on 2026-11-28 he stood 27,000 units out beside the dorm, and
+    off_the_map() leaves rooms out."""
+    zone, vertices = await _zone_vertices(client)
+    return zone, _off_graph(vertices, await client.body.position())
 
 
 async def remember_ground_near(client, xyz, radius: float = 2500.0) -> bool:
@@ -987,6 +1004,10 @@ class _Hands:
             facts.refused_spots = tuple((x, y) for z, x, y in _refusal_spots()
                                         if z == zone and ((x - target.x) ** 2 + (y - target.y) ** 2) ** 0.5 < reach)
         with contextlib.suppress(Exception):
+            # A point planned for another zone (teleport_governor's off_graph).
+            _zone, vertices = await _zone_vertices(client)
+            facts.target_off_graph = _off_graph(vertices, target) or 0.0
+        with contextlib.suppress(Exception):
             import zone_volumes
             near = teleport_governor.limit("door_clearance")
             facts.door_at_target = any(zone_volumes.is_door_name(name) and travel.flat(XYZ(cx, cy, cz), target) <= near
@@ -1086,13 +1107,31 @@ async def _teleport_recorded(self, xyz, yaw=None, **kwargs):
     # mid-teleport lost the client three times at the same door (Ravenwood's exit,
     # 2026-11-24): with walk_last_stretch on, he lands short of it and walks in.
     purpose = "door" if walk_last_stretch else "move"
+    before = await _where(self)
     done = await teleport_governor.go(_Hands(self), xyz, yaw, purpose=purpose, kwargs=kwargs)
+    if done != "skipped":   # a move the rulebook let go (not one it held back or skipped) that left him in place
+        with contextlib.suppress(Exception):
+            DEAD_MOVES.note(before, await _where(self), (xyz.x, xyz.y), time.time())
     if done in ("jumped", "walked in"):
         with contextlib.suppress(Exception):
             trail("teleport_done", at=_short(await self.body.position()))
     if after_teleport_pause and done != "walked":
         await asyncio.sleep(after_teleport_pause)
     return None
+
+
+# Teleports in a row that left him where he stood: one of the signs that nothing works any more
+# (last_resort.py; the engine reads it).
+DEAD_MOVES = last_resort.DeadMoves()
+
+
+async def _where(client):
+    """(zone, x, y), or None when it cannot be read."""
+    try:
+        here = await client.body.position()
+        return await client.zone_name(), here.x, here.y
+    except Exception:  # noqa: BLE001
+        return None
 
 
 async def hop_over(client, xyz):
