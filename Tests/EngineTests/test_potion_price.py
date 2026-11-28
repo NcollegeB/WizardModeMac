@@ -121,10 +121,13 @@ class Vendor:
             raise RuntimeError("no loading screen")
 
     async def deimos_refill(self, client, mark=False, recall=True, original_zone=None):
-        """Deimos's refill_potions, after its walk: at the vendor, then its buy_potions."""
+        """Deimos's refill_potions, after its walk: at the vendor, then its buy_potions, which the
+        engine replaces with bounded_buy_potions. Called on this engine module directly: in the
+        whole suite, test_engine_import runs another copy of the engine (runpy), and that copy's
+        replacement is the one left in the shared stand-in for Deimos's utils."""
         self.trips += 1
         self.zone = VENDOR_ZONE
-        await self.engine.deimos_utils.buy_potions(client, recall, original_zone=original_zone)
+        await self.engine.bounded_buy_potions(client, recall, original_zone=original_zone)
 
 
 class PotionPrice(fakes.EngineTestCase):
@@ -299,6 +302,13 @@ class PotionPrice(fakes.EngineTestCase):
         gave_up = self.events("potion_trip_gave_up")
         self.assertEqual([e["failure"] for e in gave_up], ["PotionsNotBought"])
         self.assertIn("window gone", gave_up[0]["error"])
+
+
+    def test_the_engine_replaces_deimoss_buy_step(self):
+        with open(fakes.ENGINE_FILE, encoding="utf-8") as f:
+            source = f.read()
+        self.assertIn("deimos_utils.buy_potions = bounded_buy_potions", source)
+        self.assertIn("deimos_utils.refill_potions = bounded_refill_potions", source)
 
 
 class ShownAmount(unittest.TestCase):
