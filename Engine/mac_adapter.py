@@ -393,6 +393,7 @@ import contextlib
 
 from wizwalker.client import Client
 
+import last_resort
 import lifecycle
 import teleport_governor
 import travel
@@ -679,6 +680,22 @@ async def off_the_map(client):
     return nearest > OFF_MAP_DISTANCE
 
 
+def _off_graph(vertices, xyz):
+    """xyz's flat distance from the nearest of `vertices` (None when there are none)."""
+    if not vertices:
+        return None
+    return min((v.x - xyz.x) ** 2 + (v.y - xyz.y) ** 2 for v in vertices) ** 0.5
+
+
+async def off_map_distance(client):
+    """(zone, how far he stands from the nearest walkable point of it), rooms included; the
+    distance is None when the zone's navigation points are not known. The last ways out
+    (last_resort.py) watch it: on 2026-11-28 he stood 27,000 units out beside the dorm, and
+    off_the_map() leaves rooms out."""
+    zone, vertices = await _zone_vertices(client)
+    return zone, _off_graph(vertices, await client.body.position())
+
+
 async def remember_ground_near(client, xyz, radius: float = 2500.0) -> bool:
     """Set the fallback ground height to that of the navigation point nearest to xyz."""
     hook = client.hook_handler._active_hooks.get(MovementTeleportHook)
@@ -777,6 +794,7 @@ def set_trail_file(path):
         _trail_file["handle"] = state_store.open_log(path)
     # The places the game refused a jump are learned data, shared by every wizard (state_store.py).
     _refusals["store"] = state_store.open_store(os.path.dirname(os.path.abspath(path))).handle("teleport-refusals")
+    _landings["store"] = state_store.open_store(os.path.dirname(os.path.abspath(path))).handle("teleport-landings")
 
 
 # Where the game refused or undid a teleport, kept between runs (zone, x, y). A refused jump
@@ -799,6 +817,34 @@ def _refusal_spots() -> list:
     with contextlib.suppress(Exception):
         return _refusal_store().spots()
     return []
+
+
+# Where jumps landed, kept between runs (zone, x, y): the zone's walkable points the game has
+# taken him to. Landings before doors and hops prefer them (teleport_governor.ZoneMap.landed).
+_landings = {"store": None, "cache": None}
+
+
+def _landing_store():
+    if _landings.get("store") is None:
+        _landings["store"] = state_store.Store(None).handle("teleport-landings")
+    return _landings["store"]
+
+
+def landings_in(zone) -> list:
+    """[(x, y)] of the remembered landings of this zone."""
+    with contextlib.suppress(Exception):
+        return [(x, y) for z, x, y in _landing_store().spots() if z == zone]
+    return []
+
+
+def remember_landing(zone, xyz):
+    if not zone or xyz is None:
+        return
+    with contextlib.suppress(Exception):
+        cell = teleport_governor.limit("landing_cell")
+        x, y = round(xyz.x / cell) * cell, round(xyz.y / cell) * cell
+        if (round(x), round(y)) not in {(round(a), round(b)) for a, b in landings_in(zone)}:
+            _landing_store().add_spot(zone, round(x), round(y))
 
 
 def remember_refusal(zone, xyz):
@@ -960,6 +1006,10 @@ class _Hands:
     def refused_spot(zone, xyz):
         remember_refusal(zone, xyz)
 
+    @staticmethod
+    def landed_spot(zone, xyz):
+        remember_landing(zone, xyz)
+
     async def read(self, target):
         client = self.client
         try:
@@ -982,6 +1032,15 @@ class _Hands:
         with contextlib.suppress(Exception):
             facts.refusals_near = refusals_near(zone, target)
         with contextlib.suppress(Exception):
+            # Teleport mode jumps beside them (teleport_governor.beside_refusals).
+            reach = teleport_governor.limit("refused_near") + teleport_governor.limit("refused_last_steps")
+            facts.refused_spots = tuple((x, y) for z, x, y in _refusal_spots()
+                                        if z == zone and ((x - target.x) ** 2 + (y - target.y) ** 2) ** 0.5 < reach)
+        with contextlib.suppress(Exception):
+            # A point planned for another zone (teleport_governor's off_graph).
+            _zone, vertices = await _zone_vertices(client)
+            facts.target_off_graph = _off_graph(vertices, target) or 0.0
+        with contextlib.suppress(Exception):
             import zone_volumes
             near = teleport_governor.limit("door_clearance")
             facts.door_at_target = any(zone_volumes.is_door_name(name) and travel.flat(XYZ(cx, cy, cz), target) <= near
@@ -992,6 +1051,7 @@ class _Hands:
         found = teleport_governor.ZoneMap()
         with contextlib.suppress(Exception):
             _zone, found.vertices = await _zone_vertices(self.client)
+            found.landed = landings_in(_zone)
         with contextlib.suppress(Exception):
             found.graph = await travel.graph_for(self.client)
         return found
@@ -1081,13 +1141,31 @@ async def _teleport_recorded(self, xyz, yaw=None, **kwargs):
     # mid-teleport lost the client three times at the same door (Ravenwood's exit,
     # 2026-11-24): with walk_last_stretch on, he lands short of it and walks in.
     purpose = "door" if walk_last_stretch else "move"
+    before = await _where(self)
     done = await teleport_governor.go(_Hands(self), xyz, yaw, purpose=purpose, kwargs=kwargs)
+    if done != "skipped":   # a move the rulebook let go (not one it held back or skipped) that left him in place
+        with contextlib.suppress(Exception):
+            DEAD_MOVES.note(before, await _where(self), (xyz.x, xyz.y), time.time())
     if done in ("jumped", "walked in"):
         with contextlib.suppress(Exception):
             trail("teleport_done", at=_short(await self.body.position()))
     if after_teleport_pause and done != "walked":
         await asyncio.sleep(after_teleport_pause)
     return None
+
+
+# Teleports in a row that left him where he stood: one of the signs that nothing works any more
+# (last_resort.py; the engine reads it).
+DEAD_MOVES = last_resort.DeadMoves()
+
+
+async def _where(client):
+    """(zone, x, y), or None when it cannot be read."""
+    try:
+        here = await client.body.position()
+        return await client.zone_name(), here.x, here.y
+    except Exception:  # noqa: BLE001
+        return None
 
 
 async def hop_over(client, xyz):

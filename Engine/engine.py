@@ -73,6 +73,7 @@ import quest_book  # noqa: E402
 import home_world  # noqa: E402
 import state_store  # noqa: E402
 import stuck_doctor  # noqa: E402
+import last_resort  # noqa: E402
 import zone_volumes  # noqa: E402
 import places  # noqa: E402
 import auto_equip  # noqa: E402
@@ -702,8 +703,9 @@ async def go_to_dorm(client, health, why="health_go_to_dorm"):
     await click_window_by_path(client, DORM_BUTTON, True)
     for _ in range(40):
         await asyncio.sleep(0.5)
-        if await client.zone_name() not in (zone, None) and not await client.is_loading():
-            await note_home(client, why)
+        if await client.zone_name() not in (zone, None, "") and not await client.is_loading():
+            if zone:   # a change from no zone is a login, not the home teleport (2026-11-28 21:21Z)
+                await note_home(client, why)
             break
 
 
@@ -717,9 +719,10 @@ async def go_to_hub(client, health):
     for _ in range(40):
         await asyncio.sleep(0.5)
         now = await client.zone_name()
-        if now not in (zone, None) and not await client.is_loading():
-            recovery["hub_zone"] = now
-            PLACES.learn_hub(worlds.world_of(now), now)
+        if now not in (zone, None, "") and not await client.is_loading():
+            if zone:   # as go_to_dorm: from no zone it was a login
+                recovery["hub_zone"] = now
+                PLACES.learn_hub(worlds.world_of(now), now)
             emit("hub_reached", zone=now)
             break
 
@@ -740,8 +743,150 @@ async def go_to_safety(client, health, from_the_hub_too=False):
         recovery["dorm_tried"] = time.time()
 
 
+# --- the last ways out (last_resort.py) ------------------------------------------------
+# The user, 2026-11-28, after 15 minutes in the void beside the dorm: "you gotta fix this thing"
+# "if you notice this and nothing is working".
+LAST_RESORT = {"history": [], "off_map_since": None, "checked": 0.0, "told": 0.0, "task": None}
+LAST_RESORT_SECONDS = {"hub": 30, "dorm": 30, "relog": 150}   # Deimos's logout_and_in has no time limit of its own
+
+
+def last_resort_running() -> bool:
+    task = LAST_RESORT["task"]
+    return task is not None and not task.done()
+
+
+async def stranded_reason(client, clock):
+    """Why nothing works any more (last_resort.reason), or None."""
+    off_for = 0.0
+    _zone, off = await mac_adapter.off_map_distance(client)
+    if off is not None and off > last_resort.OFF_MAP:
+        if LAST_RESORT["off_map_since"] is None:
+            LAST_RESORT["off_map_since"] = clock
+        off_for = clock - LAST_RESORT["off_map_since"]
+    else:
+        LAST_RESORT["off_map_since"] = None
+    dead = mac_adapter.DEAD_MOVES
+    return last_resort.reason(off_for, dead.count, dead.seconds(clock), state.get("home_exit_streak", 0))
+
+
+async def check_stranded(client):
+    """Every 5 s while questing drives him: when nothing works any more, the last ways out."""
+    clock = time.time()
+    if clock - LAST_RESORT["checked"] < 5 or last_resort_running():
+        return
+    LAST_RESORT["checked"] = clock
+    if (state.get("phase") != "running" or not flags["questing"] or state.get("side_task") or team_up["joining"]
+            or not await is_free(client)):
+        LAST_RESORT["off_map_since"] = None
+        return
+    zone = await client.zone_name()
+    if not zone or in_team_up_instance(zone):   # the team waits on him there
+        return
+    found = await stranded_reason(client, clock)
+    if found is not None:
+        sign, why = found
+        LAST_RESORT["task"] = lifecycle.spawn(contained(take_last_resort(client, why, sign)), name="last resort",
+                                              session_level=True)
+
+
+async def _back_in_world(client, seconds):
+    """Wait, at most `seconds`, until he is in the world: a zone, no loading screen, no Play
+    button (the character screen). True when he is. On 2026-11-28 (21:21Z) a relog was judged
+    9 s after it began, with no zone yet, and the next way out took the login for its own."""
+    deadline = time.time() + seconds
+    while True:
+        with contextlib.suppress(Exception):
+            if (await client.zone_name() and not await client.is_loading()
+                    and not await is_visible_by_path(client, play_button_path)):
+                return True
+        if time.time() >= deadline:
+            return False
+        await asyncio.sleep(1)
+
+
+async def _where_now(client):
+    """((zone, x, y), distance from the zone's map), or (None, None) when unreadable."""
+    with contextlib.suppress(Exception):
+        zone, off = await mac_adapter.off_map_distance(client)
+        here = await client.body.position()
+        return (zone, here.x, here.y), off
+    return None, None
+
+
+async def _last_resort_rung(client, rung):
+    health = None
+    with contextlib.suppress(Exception):
+        health = await client.stats.current_hitpoints()
+    if rung == "hub":
+        await go_to_hub(client, health)
+    elif rung == "dorm":
+        await go_to_dorm(client, health, why="last_resort_dorm")
+    else:
+        await deimos_utils.logout_and_in(client)
+
+
+def replan_after_way_out():
+    """Nothing planned before a way out is kept: the zone trips tried, the counts of failed home
+    exits and dead moves, the rulebook's failed targets. The first teleport after it waits out
+    the cool-down (no chain of jumps right after)."""
+    state.pop("travel_tried", None)
+    state["home_exit_fails"] = state["home_exit_streak"] = state["dorm_fails"] = 0
+    mac_adapter.DEAD_MOVES.reset()
+    LAST_RESORT["off_map_since"] = None
+    teleport_governor.LEDGER.after_way_out(time.time())
+
+
+async def take_last_resort(client, why, sign="off_map"):
+    """The last ways out for `sign`, in order, until one gets him onto a zone's map (last_resort.py).
+    Questing is held and its loops restart first, so nothing planned before moves him
+    meanwhile; when the hold ends, questing plans from where he is."""
+    clock = time.time()
+    zone = await client.zone_name()
+    world = worlds.world_of(zone)
+    rungs = last_resort.left_to_try(LAST_RESORT["history"],
+                                    last_resort.ladder(sign, at_home(zone), bool(PLACES.home_in(world)) or not world), clock)
+    if not rungs:
+        emit("last_resort_exhausted", why=why, zone=zone)
+        if clock - LAST_RESORT["told"] > last_resort.RETRY_WINDOW:
+            LAST_RESORT["told"] = clock
+            notify(f"Your wizard is stuck ({why}) and the last ways out did not get him free. He may need a hand.")
+        return False
+    hold = hold_questing("last_resort", detail=why, task=asyncio.current_task())
+    try:
+        state["restart_loops"] = {"reason": f"nothing works: {why}"}
+        record_incident("stuck", f"Nothing works: {why}; trying {last_resort.WORDS[rungs[0]]}", cause="stranded",
+                        sign=sign, action=rungs[0], zone=zone or "", lines=mac_adapter.last_actions())
+        notify(f"Your wizard is stuck: {why}. Trying {last_resort.WORDS[rungs[0]]}.")
+        await asyncio.sleep(3)   # the loops stop first
+        for rung in rungs:
+            await _back_in_world(client, LAST_RESORT_SECONDS["relog"])
+            before, _off = await _where_now(client)
+            emit("last_resort", rung=rung, why=why, sign=sign, zone=before[0] if before else None,
+                 at=[round(v) for v in before[1:]] if before else None)
+            mac_adapter.trail("last_resort", rung=rung, why=why)
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(_last_resort_rung(client, rung), LAST_RESORT_SECONDS[rung])
+            await _back_in_world(client, LAST_RESORT_SECONDS["relog"] if rung == "relog" else 20)
+            await asyncio.sleep(2)
+            after, off = await _where_now(client)
+            ok = last_resort.worked(before, after, off, rung)
+            LAST_RESORT["history"].append((time.time(), rung, ok))
+            emit("last_resort_done", rung=rung, worked=ok, zone=after[0] if after else None,
+                 off_map=None if off is None else round(off))
+            mac_adapter.trail("last_resort_done", rung=rung, worked=ok)
+            if ok:
+                replan_after_way_out()
+                return True
+        notify(f"Your wizard is still stuck ({why}) after {', '.join(last_resort.WORDS[r] for r in rungs)}. "
+               "He may need a hand.")
+        return False
+    finally:
+        release_questing(hold, why="last resort over")
+
+
 _auto_quest_solo = Quester.auto_quest_solo
 WALK_IN_TRANSIT = os.environ.get("ENGINE_WALK_IN_TRANSIT", "1") == "1"
+TRANSIT_BY_DOORS = os.environ.get("ENGINE_TRANSIT_BY_DOORS", "1") == "1"   # Teleport mode: door to door (travel_to_quest_zone)
 # Passing through a zone: "jump" lands short of each door and walks in; "walk" follows the nav
 # graph. It follows the travel mode (travel.py) unless ENGINE_TRANSIT says otherwise.
 
@@ -795,7 +940,7 @@ async def leave_dorm(client) -> bool:
         return False
     home = await client.zone_name()
     if not at_home(home):
-        state["home_exit_fails"] = 0
+        state["home_exit_fails"] = state["home_exit_streak"] = 0
         return False
     dorm_fails = state.get("dorm_fails", 0)
     if time.time() - state.get("dorm_seen", 0) > 120:
@@ -832,12 +977,14 @@ async def leave_dorm(client) -> bool:
     if door is not None:
         arrived = await spell_training.Game(client).through_door(door["spot"], home, start)
     if left_home(arrived):
-        state["dorm_fails"] = state["home_exit_fails"] = 0
+        state["dorm_fails"] = state["home_exit_fails"] = state["home_exit_streak"] = 0
         PLACES.learn_home_exit(home, arrived)
         return True
     state["dorm_fails"] = dorm_fails + 1
     # Not reset by the home teleport above: the stall check counts these (stuck_policy.home_exit_reason).
     state["home_exit_fails"] = state.get("home_exit_fails", 0) + 1
+    # Not reset by the stall check either: the last ways out count these (last_resort.py).
+    state["home_exit_streak"] = state.get("home_exit_streak", 0) + 1
     emit("leaving_dorm_failed", failures=state["dorm_fails"], in_a_row=state["home_exit_fails"], zone=home,
          why="no door out of home is known" if door is None else "still at home")
     if door is None and not state.get("home_exit_told"):
@@ -880,6 +1027,11 @@ async def guarded_auto_quest_solo(self, *args_, **kwargs):
         return
     objective = await read_objective(self.client) or ""
     if WALK_IN_TRANSIT and " in " in objective and not in_objective_zone(await self.client.zone_name(), objective):
+        if TRANSIT_BY_DOORS and travel.mode() == "jump" and await is_free(self.client):
+            # Teleport mode: one jump per zone on the way, door to door, not one per point of
+            # the arrow's path (travel_to_quest_zone).
+            if await travel_to_quest_zone(self.client, objective, arrow=True):
+                return
         # Only passing through this zone: walk to its doors instead of jumping onto them.
         # Team Up's wrapper may sit on the client: put it back afterwards, not drop it.
         previous_teleport = self.client.__dict__.get("teleport")
@@ -963,6 +1115,33 @@ async def visit_known_collectibles(quester, client, walker):
 
 class CollectibleTaken(Exception):
     """Ends a zone search early: the item was found by name and picked up."""
+
+
+class SearchLeftZone(Exception):
+    """Ends a zone search: he is no longer in the zone it was planned for."""
+
+
+def search_guard(client, zone, teleport):
+    """`teleport` for the length of a zone search of `zone`. Once he is in another zone (a door,
+    the dorm teleport, a recall), the next move ends the search instead of going to a point
+    planned for `zone`. On 2026-11-28 (20:25Z) a search point of Unicorn Way lay in its door to
+    the Commons; the search went on there with Unicorn Way's points, then in the dorm, and
+    jumped him 27,000 units out into the void. Questing plans again from where he is."""
+    async def guarded(xyz, *args, **kwargs):
+        now = await client.zone_name()
+        if now and now != zone:
+            raise SearchLeftZone(now)
+        result = await teleport(xyz, *args, **kwargs)
+        now = await client.zone_name()
+        if now and now != zone:
+            raise SearchLeftZone(now)
+        return result
+    return guarded
+
+
+def search_left(zone, exc):
+    mac_adapter.trail("search_left_zone", zone=zone, now=str(exc))
+    emit("zone_search_left_zone", zone=zone, now=str(exc))
 
 
 async def collect_by_name(quester, client, walker):
@@ -1274,13 +1453,26 @@ def walking_teleport(client):
             # The landing short of a door can fail: twice on 2026-11-25 at the Commons' gate to
             # the Shopping District he ended up against a wall and stayed there. Then the rest
             # of the way is walked along the graph.
-            try:
-                stranded = (await client.zone_name() == zone and not await client.is_loading()
-                            and not await client.in_battle() and (await client.body.position()).distance(xyz) > 600)
-            except Exception:
-                stranded = False
-            if not stranded:
+            left = await _stranded(client, zone, xyz)
+            if left is None:
                 return
+            if travel.mode() == "jump":
+                # Teleport mode: wait, then jump again (the rulebook holds it through the
+                # cool-down after a pulled-back landing), and walk only a last stretch. Walking
+                # the rest went 2,400 units through Triton Avenue and into a duel 2 s after it
+                # (2026-11-28 19:46Z); the user wants no walking unless it is necessary.
+                mac_adapter.trail("transit_jumps_again", zone=zone, to=f"({xyz.x:.0f},{xyz.y:.0f})", left=round(left))
+                mac_adapter.walk_last_stretch = True
+                try:
+                    await type(client).teleport(client, xyz)
+                finally:
+                    mac_adapter.walk_last_stretch = False
+                left = await _stranded(client, zone, xyz)
+                if left is None:
+                    return
+                if left > teleport_governor.limit("refused_last_steps"):
+                    mac_adapter.trail("transit_left_short", zone=zone, to=f"({xyz.x:.0f},{xyz.y:.0f})", left=round(left))
+                    return
             mac_adapter.trail("transit_walks_the_rest", zone=zone, to=f"({xyz.x:.0f},{xyz.y:.0f})")
         try:
             if zone not in walkers:
@@ -1315,19 +1507,39 @@ def walking_teleport(client):
     return walk
 
 
-async def travel_to_quest_zone(client, objective):
+async def _stranded(client, zone, xyz):
+    """How far from `xyz` he was left after a transit jump, or None when he is not stranded:
+    through the door, loading, in a duel, or within 600 units of it."""
+    try:
+        if await client.zone_name() != zone or await client.is_loading() or await client.in_battle():
+            return None
+        left = (await client.body.position()).distance(xyz)
+    except Exception:
+        return None
+    return left if left > 600 else None
+
+
+async def travel_to_quest_zone(client, objective, arrow=False):
     """A collect quest has no arrow, so nothing in Deimos's questing leads to its zone.
 
     wizsprinter's navigator (the one behind Deimos's zone commands) knows the way between
     zones; it is asked for the zone the objective names ("... in Triton Avenue"), looked up
     among the zones of the world he is in. A zone in another world is never asked for: the
     navigator would walk to the Spiral door and use it.
+
+    `arrow`: a step the quest arrow leads, in Teleport mode, only passing through this zone.
+    The arrow's path is a point every few thousand units, and each was a jump of its own, held
+    by the rulebook and then walked into: five of them in Ravenwood took 2 min 52 s (2026-11-28
+    09:08-09:10Z). The navigator jumps once per zone, to the door on the way. An unknown or
+    walled place, or a zone off its map, is left to the arrow. True when he changed zones.
     """
     place = objective.split(" in ")[-1].split("(")[0].split("<")[0].strip()
     if not place or time.time() - state.get("travel_tried", {}).get(place, 0) < 300:
-        return
+        return False
     zone = await client.zone_name()
     if zone not in known_travel_zones(zone):
+        if arrow:
+            return False
         # From a zone its map does not list (the library, a cave) the navigator presses the
         # go-home key over and over, straight through the loading screen, and the zone
         # change never completes (2026-11-24, twice). Start from the dorm instead (the
@@ -1339,6 +1551,9 @@ async def travel_to_quest_zone(client, objective):
         return
     state.setdefault("travel_tried", {})[place] = time.time()
     target = worlds.zone_for_place(display_zones(), worlds.world_of(zone), place)
+    if arrow and (target is None or target == zone or target in _load_json(WALLED_ZONES, [])):
+        state["travel_tried"].pop(place, None)
+        return False
     if target is None:
         emit("travel_to_quest_zone_unknown", place=place, zone=zone)
         state["travel_unknown"] = {"place": place, "at": time.time()}
@@ -1350,7 +1565,8 @@ async def travel_to_quest_zone(client, objective):
         emit("travel_to_walled_zone_skipped", place=place, target=target)
         await _side_quest_instead(client, after_wall=True)
         return
-    emit("travel_to_quest_zone", place=place, start=zone, target=target)
+    # Both kinds go door to door with the navigator: a step the arrow leads, and one with no arrow.
+    emit("travel_to_quest_zone", place=place, start=zone, target=target, by="doors", step="arrow" if arrow else "no arrow")
     from wizwalker.extensions.wizsprinter.wiz_navigator import toZone
     result = None
     previous_teleport = client.__dict__.get("teleport")  # Team Up's wrapper, if installed
@@ -1404,6 +1620,7 @@ async def travel_to_quest_zone(client, objective):
         # Try again soon rather than after the usual five minutes.
         state["travel_tried"][place] = time.time() - 270
     emit("travel_to_quest_zone_done", place=place, result=result, zone=await client.zone_name())
+    return await client.zone_name() != zone
 
 
 def arrowless_target(objective):
@@ -1602,22 +1819,34 @@ async def guarded_auto_collect_rewrite(self, client):
         # again, onto ground points only and with a pause after each jump.
         mac_adapter.after_teleport_pause = teleport_governor.limit("search_pause")
         started = time.time()
+        previous_teleport = client.__dict__.get("teleport")
+        client.teleport = search_guard(client, zone, client.teleport)
         try:
             return await _auto_collect_rewrite(self, client)
+        except SearchLeftZone as exc:
+            search_left(zone, exc)
+            return
         finally:
             mac_adapter.after_teleport_pause = 0.0
+            if previous_teleport is None:
+                client.__dict__.pop("teleport", None)
+            else:
+                client.teleport = previous_teleport
             emit("zone_search_done", on_foot=False, seconds=round(time.time() - started))
     walker = await NavWalker.for_zone(client)
     walker.on_arrival = lambda: collect_by_name(self, client, walker)
     # Another wrapper may already sit on this client (Team Up installs one); it is put
     # back afterwards rather than dropped along with the walker.
     previous_teleport = client.__dict__.get("teleport")
-    client.teleport = walker.walk_to
+    client.teleport = search_guard(client, zone, walker.walk_to)
     try:
         await collect_by_name(self, client, walker)  # it may already be in sight
         await visit_known_collectibles(self, client, walker)
         return await _auto_collect_rewrite(self, client)
     except CollectibleTaken:
+        return
+    except SearchLeftZone as exc:
+        search_left(zone, exc)
         return
     finally:
         if previous_teleport is None:
@@ -1644,12 +1873,21 @@ async def surface_zone_chunks(self):
     """
     from src.teleport_math import parse_nav_data
     cells = await _get_zone_chunks(self)
-    wad = await self.load_wad(await self.client.zone_name())
+    zone = await self.client.zone_name()
+    wad = await self.load_wad(zone)
     vertices, _ = parse_nav_data(await wad.get_file("zone.nav"))
+    # Not in a zone door: a point there is a trip through it (teleport_governor's door_clearance).
+    # On 2026-11-28 (20:25Z) one in Unicorn Way's door took him to the Commons mid-search.
+    doors, clear, by_doors = [], teleport_governor.limit("door_clearance"), 0
+    with contextlib.suppress(Exception):
+        doors = [(cx, cy) for name, (cx, cy, _cz) in zone_volumes.volumes(zone).items() if zone_volumes.is_door_name(name)]
     points = []
     for cell in cells:
         near = min(vertices, key=lambda v: (v.x - cell.x) ** 2 + (v.y - cell.y) ** 2, default=None)
         if near is None or ((near.x - cell.x) ** 2 + (near.y - cell.y) ** 2) ** 0.5 > 3200:
+            continue
+        if any(((near.x - dx) ** 2 + (near.y - dy) ** 2) ** 0.5 <= clear for dx, dy in doors):
+            by_doors += 1
             continue
         if all(near.distance(other) > 800 for other in points):
             points.append(near)
@@ -1659,7 +1897,7 @@ async def surface_zone_chunks(self):
         points.remove(nearest)
         ordered.append(nearest)
         here = nearest
-    emit("zone_search_points", cells=len(cells), on_ground=len(ordered))
+    emit("zone_search_points", cells=len(cells), on_ground=len(ordered), by_doors=by_doors)
     return [XYZ(point.x, point.y, point.z + 550) for point in ordered]  # Deimos subtracts 550 again
 
 
@@ -3073,6 +3311,9 @@ async def watch_for_stall(client, now):
     if team_up["waiting"]:  # standing still at the sigil for up to five minutes is expected
         state["progress_at"] = state["quest_progress_at"] = state["objective_since"] = clock
         return
+    if last_resort_running():   # the last ways out are under way: no second recovery beside them
+        state["progress_at"] = state["quest_progress_at"] = state["objective_since"] = clock
+        return
     place = await client.body.position()
     round_number = None
     if now.get("battle"):
@@ -3347,7 +3588,7 @@ async def watchdog(client):
                 # navigation points sit 450 units above the floor, so the wizard standing at
                 # the door read as "under the map", was lifted out of the room, and the trip
                 # to the professor and this rescue then moved him against each other (2026-11-24).
-                if await is_free(client) and not state.get("side_task"):
+                if await is_free(client) and not state.get("side_task") and not last_resort_running():
                     lifted = await mac_adapter.rescue_if_underground(client)
                     if lifted is not None:
                         emit("lifted_from_under_the_map", to_height=round(lifted.z, 1))
@@ -3398,6 +3639,8 @@ async def watchdog(client):
         else:
             with contextlib.suppress(Exception):
                 await watch_for_stall(client, now)
+            with contextlib.suppress(Exception):
+                await check_stranded(client)
         with contextlib.suppress(Exception):
             await act_on_screen(client)
         changed = {k: v for k, v in now.items() if last.get(k) != v}

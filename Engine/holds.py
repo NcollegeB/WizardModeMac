@@ -42,6 +42,8 @@ KINDS = {
     "membership_wall": ("stopped at a membership wall", None, (SWITCH, START)),
     "spiral_door": ("the next quest step is in another world", None, (SWITCH, START)),
     "objective_changed": ("the objective changed (test run)", None, (SWITCH, START)),
+    # The last ways out (last_resort.py): Go To Hub, the dorm button, logging out and in (150 s).
+    "last_resort": ("getting him unstuck", 300, (SWITCH, START)),
 }
 DEFAULT_LIMIT = 360
 
