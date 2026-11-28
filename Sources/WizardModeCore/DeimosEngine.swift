@@ -24,11 +24,11 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     /// Which world "Side quests in this world only" means: "" for the world he is in, or a world's
     /// key from the engine's `worlds.json` ("Krokotopia"), which he is taken to and kept in.
     public var stayWorld: String
-    /// Not in Deimos: learn the school's free spells from its trainers, wherever the game places them, when the level allows.
+    /// Not in Deimos, on by default: learn the school's free spells from its trainers, wherever the game places them, when the level allows.
     public var spellTraining: Bool
     /// While on, spell training goes to the trainer and reports what it would learn, but buys nothing.
     public var spellTrainingDryRun: Bool
-    /// Not in Deimos: wear the best hat, robe, boots, wand, athame, amulet and ring the wizard already owns.
+    /// Not in Deimos, on by default: wear the best hat, robe, boots, wand, athame, amulet and ring the wizard already owns.
     public var autoEquip: Bool
     /// While on, auto equip only reports what it would put on and never opens the backpack.
     public var autoEquipDryRun: Bool
@@ -45,12 +45,27 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     public static let combatModes = ["auto"]
     public static let travelModes = ["jump", "hops", "walk"]
     public static let defaultTravelMode = "hops"
+    /// Which defaults saved switches were written under. 2 (2026-11-28): "Learn school spells" and
+    /// "Wear best gear" on by default (the user: "keep learn school spells, and wear best gear on by
+    /// default"). Until then the window saved every switch whenever one changed, so an off saved
+    /// before cannot be told from the old default: `upgradedSaved` turns the two on once, and from
+    /// then on the user's own choice is kept.
+    public static let defaultsVersion = 2
+
+    /// Saved switches written under defaults `version`, as the current defaults read them.
+    public func upgradedSaved(from version: Int) -> EngineFlags {
+        guard version < 2 else { return self }
+        var flags = self
+        flags.spellTraining = true
+        flags.autoEquip = true
+        return flags
+    }
 
     public init(questing: Bool = true, combat: Bool = true, dialogue: Bool = true, sideQuests: Bool = true,
                 potions: Bool = true, healthGuard: Bool = true, restartFrozenGame: Bool = false,
                 teamUpAfterLoss: Bool = false, teamUpAlways: Bool = true, stayInWorld: Bool = false, stayWorld: String = "",
-                spellTraining: Bool = false, spellTrainingDryRun: Bool = false,
-                autoEquip: Bool = false, autoEquipDryRun: Bool = false, smartCombat: Bool = true, combatMode: String = "auto",
+                spellTraining: Bool = true, spellTrainingDryRun: Bool = false,
+                autoEquip: Bool = true, autoEquipDryRun: Bool = false, smartCombat: Bool = true, combatMode: String = "auto",
                 travelMode: String = EngineFlags.defaultTravelMode) {
         self.questing = questing; self.combat = combat; self.dialogue = dialogue; self.sideQuests = sideQuests
         self.potions = potions; self.healthGuard = healthGuard; self.restartFrozenGame = restartFrozenGame
@@ -77,10 +92,10 @@ public struct EngineFlags: Codable, Equatable, Sendable {
         teamUpAlways = try values.decodeIfPresent(Bool.self, forKey: .teamUpAlways) ?? true
         stayInWorld = try values.decodeIfPresent(Bool.self, forKey: .stayInWorld) ?? false
         stayWorld = try values.decodeIfPresent(String.self, forKey: .stayWorld) ?? ""
-        spellTraining = try values.decodeIfPresent(Bool.self, forKey: .spellTraining) ?? false
+        spellTraining = try values.decodeIfPresent(Bool.self, forKey: .spellTraining) ?? true
         // The dry-run switches left the app (user, 2026-11-26: not needed in a final product).
         spellTrainingDryRun = try values.decodeIfPresent(Bool.self, forKey: .spellTrainingDryRun) ?? false
-        autoEquip = try values.decodeIfPresent(Bool.self, forKey: .autoEquip) ?? false
+        autoEquip = try values.decodeIfPresent(Bool.self, forKey: .autoEquip) ?? true
         autoEquipDryRun = try values.decodeIfPresent(Bool.self, forKey: .autoEquipDryRun) ?? false
         smartCombat = try values.decodeIfPresent(Bool.self, forKey: .smartCombat) ?? true
         let mode = try values.decodeIfPresent(String.self, forKey: .combatMode) ?? "auto"
