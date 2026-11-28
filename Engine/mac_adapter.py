@@ -982,6 +982,11 @@ class _Hands:
         with contextlib.suppress(Exception):
             facts.refusals_near = refusals_near(zone, target)
         with contextlib.suppress(Exception):
+            # Teleport mode jumps beside them (teleport_governor.beside_refusals).
+            reach = teleport_governor.limit("refused_near") + teleport_governor.limit("refused_last_steps")
+            facts.refused_spots = tuple((x, y) for z, x, y in _refusal_spots()
+                                        if z == zone and ((x - target.x) ** 2 + (y - target.y) ** 2) ** 0.5 < reach)
+        with contextlib.suppress(Exception):
             import zone_volumes
             near = teleport_governor.limit("door_clearance")
             facts.door_at_target = any(zone_volumes.is_door_name(name) and travel.flat(XYZ(cx, cy, cz), target) <= near

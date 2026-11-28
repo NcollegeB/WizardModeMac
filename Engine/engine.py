@@ -742,6 +742,7 @@ async def go_to_safety(client, health, from_the_hub_too=False):
 
 _auto_quest_solo = Quester.auto_quest_solo
 WALK_IN_TRANSIT = os.environ.get("ENGINE_WALK_IN_TRANSIT", "1") == "1"
+TRANSIT_BY_DOORS = os.environ.get("ENGINE_TRANSIT_BY_DOORS", "1") == "1"   # Teleport mode: door to door (travel_to_quest_zone)
 # Passing through a zone: "jump" lands short of each door and walks in; "walk" follows the nav
 # graph. It follows the travel mode (travel.py) unless ENGINE_TRANSIT says otherwise.
 
@@ -880,6 +881,11 @@ async def guarded_auto_quest_solo(self, *args_, **kwargs):
         return
     objective = await read_objective(self.client) or ""
     if WALK_IN_TRANSIT and " in " in objective and not in_objective_zone(await self.client.zone_name(), objective):
+        if TRANSIT_BY_DOORS and travel.mode() == "jump" and await is_free(self.client):
+            # Teleport mode: one jump per zone on the way, door to door, not one per point of
+            # the arrow's path (travel_to_quest_zone).
+            if await travel_to_quest_zone(self.client, objective, arrow=True):
+                return
         # Only passing through this zone: walk to its doors instead of jumping onto them.
         # Team Up's wrapper may sit on the client: put it back afterwards, not drop it.
         previous_teleport = self.client.__dict__.get("teleport")
@@ -1274,13 +1280,26 @@ def walking_teleport(client):
             # The landing short of a door can fail: twice on 2026-11-25 at the Commons' gate to
             # the Shopping District he ended up against a wall and stayed there. Then the rest
             # of the way is walked along the graph.
-            try:
-                stranded = (await client.zone_name() == zone and not await client.is_loading()
-                            and not await client.in_battle() and (await client.body.position()).distance(xyz) > 600)
-            except Exception:
-                stranded = False
-            if not stranded:
+            left = await _stranded(client, zone, xyz)
+            if left is None:
                 return
+            if travel.mode() == "jump":
+                # Teleport mode: wait, then jump again (the rulebook holds it through the
+                # cool-down after a pulled-back landing), and walk only a last stretch. Walking
+                # the rest went 2,400 units through Triton Avenue and into a duel 2 s after it
+                # (2026-11-28 19:46Z); the user wants no walking unless it is necessary.
+                mac_adapter.trail("transit_jumps_again", zone=zone, to=f"({xyz.x:.0f},{xyz.y:.0f})", left=round(left))
+                mac_adapter.walk_last_stretch = True
+                try:
+                    await type(client).teleport(client, xyz)
+                finally:
+                    mac_adapter.walk_last_stretch = False
+                left = await _stranded(client, zone, xyz)
+                if left is None:
+                    return
+                if left > teleport_governor.limit("refused_last_steps"):
+                    mac_adapter.trail("transit_left_short", zone=zone, to=f"({xyz.x:.0f},{xyz.y:.0f})", left=round(left))
+                    return
             mac_adapter.trail("transit_walks_the_rest", zone=zone, to=f"({xyz.x:.0f},{xyz.y:.0f})")
         try:
             if zone not in walkers:
@@ -1315,19 +1334,39 @@ def walking_teleport(client):
     return walk
 
 
-async def travel_to_quest_zone(client, objective):
+async def _stranded(client, zone, xyz):
+    """How far from `xyz` he was left after a transit jump, or None when he is not stranded:
+    through the door, loading, in a duel, or within 600 units of it."""
+    try:
+        if await client.zone_name() != zone or await client.is_loading() or await client.in_battle():
+            return None
+        left = (await client.body.position()).distance(xyz)
+    except Exception:
+        return None
+    return left if left > 600 else None
+
+
+async def travel_to_quest_zone(client, objective, arrow=False):
     """A collect quest has no arrow, so nothing in Deimos's questing leads to its zone.
 
     wizsprinter's navigator (the one behind Deimos's zone commands) knows the way between
     zones; it is asked for the zone the objective names ("... in Triton Avenue"), looked up
     among the zones of the world he is in. A zone in another world is never asked for: the
     navigator would walk to the Spiral door and use it.
+
+    `arrow`: a step the quest arrow leads, in Teleport mode, only passing through this zone.
+    The arrow's path is a point every few thousand units, and each was a jump of its own, held
+    by the rulebook and then walked into: five of them in Ravenwood took 2 min 52 s (2026-11-28
+    09:08-09:10Z). The navigator jumps once per zone, to the door on the way. An unknown or
+    walled place, or a zone off its map, is left to the arrow. True when he changed zones.
     """
     place = objective.split(" in ")[-1].split("(")[0].split("<")[0].strip()
     if not place or time.time() - state.get("travel_tried", {}).get(place, 0) < 300:
-        return
+        return False
     zone = await client.zone_name()
     if zone not in known_travel_zones(zone):
+        if arrow:
+            return False
         # From a zone its map does not list (the library, a cave) the navigator presses the
         # go-home key over and over, straight through the loading screen, and the zone
         # change never completes (2026-11-24, twice). Start from the dorm instead (the
@@ -1339,6 +1378,9 @@ async def travel_to_quest_zone(client, objective):
         return
     state.setdefault("travel_tried", {})[place] = time.time()
     target = worlds.zone_for_place(display_zones(), worlds.world_of(zone), place)
+    if arrow and (target is None or target == zone or target in _load_json(WALLED_ZONES, [])):
+        state["travel_tried"].pop(place, None)
+        return False
     if target is None:
         emit("travel_to_quest_zone_unknown", place=place, zone=zone)
         state["travel_unknown"] = {"place": place, "at": time.time()}
@@ -1350,7 +1392,7 @@ async def travel_to_quest_zone(client, objective):
         emit("travel_to_walled_zone_skipped", place=place, target=target)
         await _side_quest_instead(client, after_wall=True)
         return
-    emit("travel_to_quest_zone", place=place, start=zone, target=target)
+    emit("travel_to_quest_zone", place=place, start=zone, target=target, **({"by": "doors"} if arrow else {}))
     from wizwalker.extensions.wizsprinter.wiz_navigator import toZone
     result = None
     previous_teleport = client.__dict__.get("teleport")  # Team Up's wrapper, if installed
@@ -1404,6 +1446,7 @@ async def travel_to_quest_zone(client, objective):
         # Try again soon rather than after the usual five minutes.
         state["travel_tried"][place] = time.time() - 270
     emit("travel_to_quest_zone_done", place=place, result=result, zone=await client.zone_name())
+    return await client.zone_name() != zone
 
 
 def arrowless_target(objective):

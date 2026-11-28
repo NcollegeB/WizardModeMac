@@ -7,6 +7,7 @@ so a minute of moves runs in milliseconds.
 Run: python3 -m unittest discover -s Tests/EngineTests
 """
 import ast
+import math
 import os
 import re
 import sys
@@ -74,6 +75,9 @@ class World:
                          scene_quiet=float("inf") if self.scene_at is None else self.t - self.scene_at,
                          duel_quiet=float("inf") if self.duel_ended is None else self.t - self.duel_ended,
                          refusals_near=gov.count_near(self.spots, self.zone, target),
+                         refused_spots=tuple((x, y) for z, x, y in self.spots if z == self.zone
+                                             and math.hypot(x - target.x, y - target.y)
+                                             < gov.limit("refused_near") + gov.limit("refused_last_steps")),
                          loading_ended=self.loading_ended,
                          door_at_target=any(gov.flat(d, target) <= gov.limit("door_clearance") for d in self.doors))
 
@@ -522,8 +526,11 @@ class Choosing(unittest.TestCase):
 
     def test_the_cool_down(self):
         self.ledger.refused(P(9000, 0), self.now - 11)
-        step = self.choose(P(5000, 0), mode="jump")
+        step = self.choose(P(5000, 0), mode="hops")
         self.assertEqual((step.kind, step.avoid_doors), (gov.WALK, True))
+        # Teleport mode waits it out, then jumps (the user, 2026-11-28: no walking unless necessary).
+        step = self.choose(P(5000, 0), mode="jump")
+        self.assertEqual((step.kind, round(step.seconds)), (gov.WAIT, 19))
         self.assertEqual(self.choose(P(200, 0)).kind, gov.STEP, "short steps are walked anyway")
         waits = self.choose(P(0, 0, 400))
         self.assertEqual((waits.kind, round(waits.seconds)), (gov.WAIT, 19), "a lift cannot be walked: it waits")
@@ -534,6 +541,29 @@ class Choosing(unittest.TestCase):
         self.assertEqual(self.choose(P(5000, 0), attempt=arrived).kind, gov.DONE)
         self.now += 20
         self.assertEqual(self.choose(P(0, 0, 400)).kind, gov.JUMP, "over")
+
+    def test_teleport_mode_jumps_beside_refused_places(self):
+        # 2026-11-28 19:31Z: walking around them went 11,600 units through Triton Avenue and
+        # into a duel 7 s later. Teleport mode jumps beside them and walks the last steps.
+        def jump_mode(target, spots, purpose="move"):
+            return self.choose(target, purpose=purpose, mode="jump", refusals_near=len(spots), refused_spots=spots,
+                               attempt=gov.Attempt(zone=STREET, zone_map=line_map()))
+        spots = ((5000.0, 400.0), (5300.0, -300.0))
+        step = jump_mode(P(5000, 0), spots)
+        self.assertEqual(step.kind, gov.LAND)
+        self.assertTrue(gov.clear_of(step.point, spots))
+        self.assertLessEqual(gov.flat(step.point, P(5000, 0)), gov.limit("refused_last_steps"))
+        self.assertEqual(jump_mode(P(5000, 0), ((3800.0, 0.0), (6200.0, 0.0))).kind, gov.JUMP, "a target clear of them")
+        everywhere = tuple((float(x), 0.0) for x in range(3000, 7001, 500))
+        self.assertEqual(jump_mode(P(5000, 0), everywhere).kind, gov.JUMP, "no clear point near: the jump, by the rules")
+        # A door's landing keeps clear of them (otherwise it would be the point at 4,500).
+        near_door = ((4500.0, 0.0), (4600.0, 100.0))
+        step = jump_mode(P(5000, 0), near_door, purpose="door")
+        self.assertEqual(step.kind, gov.LAND)
+        self.assertTrue(gov.clear_of(step.point, near_door))
+        self.assertLessEqual(gov.flat(step.point, P(5000, 0)), gov.limit("landing_farthest"))
+        # Short hops mode still walks around them.
+        self.assertEqual(self.choose(P(5000, 0), mode="hops", refusals_near=2, refused_spots=spots).kind, gov.WALK)
 
     def test_the_door_approach(self):
         attempt = gov.Attempt(zone=STREET)
@@ -605,9 +635,20 @@ class Moving(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("teleport_done", w.kinds())
         self.assertEqual(len(w.jumps), 1)
         w.t += 4
-        self.assertEqual(await w.go(P(9000, 0), mode="jump"), "walked")
+        self.assertEqual(await w.go(P(9000, 0), mode="hops"), "walked")
         self.assertEqual(len(w.jumps), 1, "no teleport inside the cool-down")
         self.assertEqual(len(w.walks), 1)
+
+    async def test_after_a_refused_jump_teleport_mode_waits_then_jumps(self):
+        # The user, 2026-11-28: no walking in Teleport mode unless it is necessary.
+        w = settled(World())
+        w.outcomes = ["refuse"]
+        self.assertEqual(await w.go(P(9000, 0), mode="jump"), "refused")
+        refused_at = w.t
+        w.t += 4
+        self.assertEqual(await w.go(P(9000, 0), mode="jump"), "jumped")
+        self.assertEqual(w.walks, [])
+        self.assertGreaterEqual(w.jumps[1][0] - refused_at, gov.limit("cool_down"), "after the cool-down")
 
     async def test_a_pulled_back_jump_is_seen_at_the_next_move(self):
         w = settled(World())
@@ -758,17 +799,30 @@ class TonightsDrops(unittest.IsolatedAsyncioTestCase):
     async def test_0803_a_known_refused_spot(self):
         # Triton Avenue's far west: refused there twice before; the jump was refused 4 s
         # before the client was lost.
+        spots = [(STREET, 12000, 300), (STREET, 12600, -200)]
+
+        def clear(jumps):
+            return all(math.hypot(end.x - x, end.y - y) >= gov.limit("refused_clear") for *_, end in jumps for _, x, y in spots)
         w = settled(World())
-        w.spots = [(STREET, 12000, 300), (STREET, 12600, -200)]
-        await w.go(P(12500, 0), mode="jump")
-        self.assertEqual(w.jumps, [], "walked there instead")
+        w.spots = list(spots)
+        await w.go(P(12500, 0), mode="hops")
+        self.assertEqual(w.jumps, [], "Short hops mode walks there instead")
         self.assertEqual(len(w.walks), 1)
-        # And with walking impossible, the jump is not made either.
+        # Teleport mode jumps beside them and walks only the last steps (the user, 2026-11-28:
+        # walking around them took him 11,600 units through Triton Avenue, into a duel).
         w = settled(World())
-        w.spots = [(STREET, 12000, 300), (STREET, 12600, -200)]
+        w.spots = list(spots)
+        self.assertEqual(await w.go(P(12500, 0), mode="jump"), "walked")
+        self.assertTrue(w.jumps and clear(w.jumps), "never onto the refused places")
+        self.assertEqual(len(w.walks), 1)
+        self.assertLessEqual(w.walks[0][1], gov.limit("refused_last_steps"), "only the last steps")
+        self.assertIn("teleport_beside", w.kinds())
+        # And with walking impossible, no jump goes onto them either.
+        w = settled(World())
+        w.spots = list(spots)
         w.walking_works, w.walk_outcome = False, "no way there"
         self.assertEqual(await w.go(P(12500, 0), mode="jump"), "done")
-        self.assertEqual(w.jumps, [])
+        self.assertTrue(clear(w.jumps))
 
     async def test_0945_a_jump_two_seconds_after_a_dialogue(self):
         # After Harold Argleston's dialogue and the goal popup, a jump 2 s later was refused.
@@ -1004,7 +1058,7 @@ class OneHourSoakOfPR41(unittest.IsolatedAsyncioTestCase):
         moves = [t for t, *_ in w.walks + w.steps + w.jumps if t > refused_at]
         self.assertTrue(moves, "it moves him in the end")
         self.assertGreaterEqual(min(moves) - refused_at, gov.limit("refusal_settle"))
-        self.assertIn("settling: a jump was refused", [d.get("reason") for _, kind, d in w.lines if kind == "teleport_held"])
+        self.assertTrue(any("a jump was refused" in d.get("reason", "") for _, kind, d in w.lines if kind == "teleport_held"))
 
 
 class FifthSoakOfPR41(unittest.IsolatedAsyncioTestCase):

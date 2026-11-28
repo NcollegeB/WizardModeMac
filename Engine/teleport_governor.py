@@ -47,6 +47,17 @@ than any chain. So:
   skipped (the user, 2026-11-28). Short hops mode still walks a hold longer than `travel_walk`;
 - no teleport for `duel_quiet` seconds after a duel ends.
 
+The 30-minute Teleport test of 42eb565 (2026-11-28 19:25-19:48Z), which walked a hold where the
+game showed no mob, walked 16 times in 23 minutes; the user wants no walking in Teleport mode
+unless it is necessary. That build's walking was taken out again, and the two older rules that
+walked in Teleport mode no longer do:
+
+- after a refused or pulled-back jump it waits out the cool-down, then jumps;
+- near places where the game refused jumps before it jumps beside them, at least
+  `refused_clear` from each and at most `refused_last_steps` from the target, and walks only
+  that last stretch. It used to walk the whole way around: 8 of the 16 walks, one of 11,600
+  units through Triton Avenue that ended in a duel 7 s later.
+
 How it fits together. mac_adapter installs one wrapper as `Client.teleport`. Every call (Deimos's
 questing, wisps, zone trips, the engine's own moves) ends up in go(), which reads the facts
 through `hands` (mac_adapter's binding to the game), asks choose() for the next step, carries
@@ -122,6 +133,13 @@ LIMITS = {
                                      "room is smaller than refused_near and has no paths, so twelve refusals at the dorm's "
                                      "door kept him home for two hours (2026-11-27 08:11Z)."),
     "refused_walk_from": Limit(600.0, "units", "...for moves longer than this; shorter ones are not worth a walk around."),
+    "refused_clear": Limit(600.0, "units", "Teleport mode does not walk around them: it jumps to a point of the zone's route at "
+                           "least this far from every remembered refusal (for a door, the landing short of it)..."),
+    "refused_last_steps": Limit(1200.0, "units", "...and at most this far from the target, and walks only the rest. Walking "
+                                "around refusals made 8 of the 16 walks in 23 minutes of the Teleport test of 2026-11-28 "
+                                "(19:25-19:48Z), one of 11,600 units through Triton Avenue into a duel 7 s later (19:31:57Z), and "
+                                "the user wants no walking in Teleport mode unless it is necessary. With no such point he jumps "
+                                "to the target itself, by the other rules."),
     "target_cell": Limit(200.0, "units", "Size of the grid a target is filed under for refusal counts."),
     "target_failures": Limit(2.0, "failures", "A target refused, pulled back or out of reach this many times..."),
     "target_block_seconds": Limit(120.0, "seconds", "...is left alone for this long. Jumping at the Nightside gate again every "
@@ -427,6 +445,7 @@ class Facts:
     refusals_near: int = 0             # remembered refusals near the target
     loading_ended: float = 0.0         # when the last loading screen ended (0: none seen)
     door_at_target: bool = False       # the target lies in a zone door (its volume, from the zone's files)
+    refused_spots: tuple = ()          # (x, y) of the remembered refusals of this zone near the target
 
 
 @dataclass
@@ -502,11 +521,35 @@ def plan_hop(here, target, zone_map, most, been=()):
     return min(closer, key=lambda v: flat(v, target)) if closer else None
 
 
-def landing_point(here, door, zone_map, point=None):
+def clear_of(xyz, spots) -> bool:
+    """At least refused_clear from every remembered refusal (x, y)."""
+    return all(math.hypot(xyz.x - x, xyz.y - y) >= limit("refused_clear") for x, y in spots)
+
+
+def beside_refusals(target, spots, zone_map):
+    """Teleport mode, a target near remembered refusals: the zone's route point nearest to it
+    that is clear of them (clear_of), within refused_last_steps and landing_rise of it, or None."""
+    best = None
+    for v in (zone_map.vertices if zone_map else []):
+        away = flat(v, target)
+        if away <= limit("refused_last_steps") and abs(v.z - target.z) < limit("landing_rise") and clear_of(v, spots):
+            if best is None or away < best[0]:
+                best = (away, v)
+    return best[1] if best is not None else None
+
+
+def landing_point(here, door, zone_map, point=None, avoid=()):
     """Where to land before walking into a door: the zone's walkable point nearest to
     door_stop_short away from the door (landing_nearest to landing_farthest from it, within
     landing_rise in height), else the point door_stop_short short of it on the straight line.
-    `point` builds a point (wizwalker's XYZ); by default the door's own type."""
+    `point` builds a point (wizwalker's XYZ); by default the door's own type. With `avoid`
+    (remembered refusals, x and y), a point clear of them comes first (clear_of)."""
+    if avoid:
+        clear = ZoneMap([v for v in (zone_map.vertices if zone_map else []) if clear_of(v, avoid)])
+        if clear.vertices:
+            found = landing_point(here, door, clear, point)
+            if clear_of(found, avoid):
+                return found
     make = point or type(door)
     best = None
     for v in (zone_map.vertices if zone_map else []):
@@ -574,11 +617,12 @@ def _choose(facts, target, purpose, mode, ledger, now, attempt) -> Step:
             return Step(STEP, "indoors")
 
     # Just after a refused or pulled-back jump: walk, or wait until the cool-down is over.
+    # Teleport mode waits, then jumps (the user, 2026-11-28: no walking unless necessary).
     cooling = ledger.cooling(now)
     if cooling > 0:
         if attempt.walk in WALK_ENDED:
             return Step(DONE, "walked")
-        if attempt.walk is None and not lift and not facts.indoors and not facts.walking:
+        if mode != "jump" and attempt.walk is None and not lift and not facts.indoors and not facts.walking:
             return Step(WALK, "cool-down", avoid_doors=True)
         return Step(WAIT, ledger.cool_why or "cool-down", cooling)
 
@@ -595,8 +639,27 @@ def _choose(facts, target, purpose, mode, ledger, now, attempt) -> Step:
     # dorm's door from the night before turned each try to leave into a walk that could not start
     # ("off the graph"), and he stayed home for two hours. Indoors a move teleports, under the
     # cool-down and the other rules.
-    if (facts.refusals_near >= limit("refusals_before_walking") and distance > limit("refused_walk_from")
-            and not facts.indoors):
+    near_refusals = (facts.refusals_near >= limit("refusals_before_walking") and distance > limit("refused_walk_from")
+                     and not facts.indoors)
+    if near_refusals and mode == "jump":
+        # Teleport mode jumps beside them and walks only the last steps (refused_last_steps);
+        # a door's landing keeps clear of them (below). A target clear of them, or one with no
+        # clear point near it, is jumped to by the rules.
+        if purpose == "move" and not clear_of(target, facts.refused_spots):
+            if attempt.landed is not None:
+                if attempt.landed != "landed":
+                    return Step(DONE, attempt.landed)
+                if attempt.walk in WALK_ENDED:
+                    return Step(DONE, "walked")
+                if attempt.walk is None and not facts.walking:
+                    return Step(WALK, "the last steps, beside where the game refused a jump", avoid_doors=True)
+                return Step(DONE, "walked as far as walking goes")
+            if attempt.zone_map is None:
+                return Step(MAP)
+            beside = beside_refusals(target, facts.refused_spots, attempt.zone_map)
+            if beside is not None:
+                return Step(LAND, "the game refused a jump near here before", point=beside)
+    elif near_refusals:
         if attempt.walk is None:
             return Step(WALK, "the game refused a jump near here before", avoid_doors=True)
         if attempt.walk != "door in the way":
@@ -607,7 +670,8 @@ def _choose(facts, target, purpose, mode, ledger, now, attempt) -> Step:
     if purpose == "door":
         if attempt.zone_map is None:
             return Step(MAP)
-        return Step(LAND, point=landing_point(here, target, attempt.zone_map))
+        return Step(LAND, point=landing_point(here, target, attempt.zone_map,
+                                              avoid=facts.refused_spots if mode == "jump" and near_refusals else ()))
 
     # A teleport.
     if attempt.walk in WALK_ENDED:
@@ -808,7 +872,10 @@ async def go(hands, target, yaw=None, purpose="move", mode=None, ledger=None, kw
             if attempt.walk in WALK_ENDED:
                 result = "walked"
         elif step.kind == LAND:
-            attempt.landed = await _land(hands, ledger, step.point, target, mode, kwargs)
+            if step.reason:   # Teleport mode, beside remembered refusals: a jump there, then the last steps
+                hands.trail("teleport_beside", reason=step.reason, to=_short(target), at=_short(step.point),
+                            left=round(flat(step.point, target)))
+            attempt.landed = await _land(hands, ledger, step.point, target, mode, kwargs, door_kind=purpose == "door")
         elif step.kind == WALK_IN:
             outcome = await hands.walk_in(target)
             if outcome == "kept out":
@@ -899,28 +966,30 @@ async def _teleport(hands, ledger, facts, point, yaw, kwargs, kind):
     return "made"
 
 
-async def _land(hands, ledger, landing, door, mode, kwargs) -> str:
-    """The jump that lands short of a door, made as a move of its own. "landed", or why not."""
+async def _land(hands, ledger, landing, door, mode, kwargs, door_kind=True) -> str:
+    """The jump that lands short of a door (or, in Teleport mode, beside remembered refusals
+    near a target), made as a move of its own. "landed", or why not."""
+    skipped = "walk_in_skipped" if door_kind else "beside_skipped"
     done = await go(hands, landing, purpose="landing", mode=mode, ledger=ledger, kwargs=kwargs)
     if done == "walked":
         facts = await hands.read(door)
         if facts is not None and flat(facts.here, landing) <= limit("landing_missed"):
             return "landed"
-        hands.trail("walk_in_skipped", reason="the walk did not get there", to=_short(door))
+        hands.trail(skipped, reason="the walk did not get there", to=_short(door))
         return "walked short"
     if done == "refused":
-        hands.trail("walk_in_skipped", reason="the landing was refused", to=_short(door))
+        hands.trail(skipped, reason="the landing was refused", to=_short(door))
         ledger.failed(door, hands.now())
         return "missed"
     if done != "jumped":
-        hands.trail("walk_in_skipped", reason=f"the landing was {done}", to=_short(door))
+        hands.trail(skipped, reason=f"the landing was {done}", to=_short(door))
         return done
     await hands.sleep(limit("landing_settle"))
     facts = await hands.read(door)
     if facts is None or facts.duel or facts.loading:
         return "skipped"
     if flat(facts.here, landing) > limit("landing_missed"):
-        hands.trail("walk_in_skipped", reason="the jump did not land", to=_short(door))
+        hands.trail(skipped, reason="the jump did not land", to=_short(door))
         outcome = ledger.check_jump(facts.here, facts.zone, hands.now())
         if outcome == "pulled back":
             hands.trail("teleport_snapped_back", to=_short(landing))

@@ -12,6 +12,7 @@ is left to its tests.
 """
 import asyncio
 import contextlib
+import importlib
 import json
 import os
 import shutil
@@ -221,6 +222,95 @@ class SideQuestHunt(Scenario):
         self.assertEqual([e["why"] for e in self.events("questing_released")][:1], ["questing switched off"])
         self.switch(True, stamp + 1)
         self.assertIs(self.client_.questing_status, True)
+
+
+class TeleportModeTransit(Scenario):
+    """Teleport mode passes through zones door to door and does not walk the rest of the way
+    after a failed landing (the user, 2026-11-28: no walking unless it is necessary)."""
+
+    def standing(self, zone, at):
+        client = self.client()
+
+        async def zone_name():
+            return zone
+
+        async def no():
+            return False
+
+        async def position():
+            return at
+        client.zone_name, client.is_loading, client.in_battle = zone_name, no, no
+        client.body = mock.Mock(position=position)
+        return client
+
+    def test_a_failed_landing_is_jumped_again_not_walked_far(self):
+        engine = self.engine
+        client = self.standing("World/Street", fakes.XYZ(0, 0, 0))   # each jump leaves him where he was
+        jumps = []
+
+        async def teleport(_client, xyz, *args, **kwargs):
+            jumps.append(xyz)
+        with mock.patch.object(type(client), "teleport", teleport), \
+                mock.patch.object(engine.travel, "mode", lambda: "jump"), \
+                mock.patch.object(engine.NavWalker, "for_zone", side_effect=AssertionError("walked the rest")):
+            self.run_async(engine.walking_teleport(client)(fakes.XYZ(5000, 0, 0)))
+        self.assertEqual(len(jumps), 2, "the landing once more, then left short")
+        self.assertIn("transit_left_short", "\n".join(self.mac_adapter.last_actions()))
+
+    def test_passing_through_goes_door_to_door(self):
+        engine = self.engine
+        client = self.standing("World/Hub_Street", fakes.XYZ(0, 0, 0))
+        quester = mock.Mock(client=client)
+        trip = mock.AsyncMock(return_value=True)
+        arrow = mock.AsyncMock()
+
+        async def no(*_args, **_kwargs):
+            return False
+
+        async def yes(*_args, **_kwargs):
+            return True
+
+        async def objective(_client):
+            return "Talk to the Smith in Golem Court"
+        patches = [mock.patch.object(engine, name, value) for name, value in (
+            ("at_home", lambda zone: False), ("health_guard", no), ("in_team_up_instance", lambda zone: False),
+            ("read_objective", objective), ("in_objective_zone", lambda zone, objective: False), ("is_free", yes),
+            ("travel_to_quest_zone", trip), ("_auto_quest_solo", arrow))]
+        patches += [mock.patch.object(engine.spell_training, "step", no), mock.patch.object(engine.deck_update, "step", no),
+                    mock.patch.object(engine.auto_equip, "step", no)]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        with mock.patch.object(engine.travel, "mode", lambda: "jump"):
+            self.run_async(engine.guarded_auto_quest_solo(quester))
+        trip.assert_awaited_once_with(client, "Talk to the Smith in Golem Court", arrow=True)
+        arrow.assert_not_awaited()
+        trip.reset_mock()
+        trip.return_value = False   # an unknown place: the arrow leads, as before
+        with mock.patch.object(engine.travel, "mode", lambda: "jump"):
+            self.run_async(engine.guarded_auto_quest_solo(quester))
+        arrow.assert_awaited_once()
+        trip.reset_mock()
+        arrow.reset_mock()
+        with mock.patch.object(engine.travel, "mode", lambda: "hops"):
+            self.run_async(engine.guarded_auto_quest_solo(quester))
+        trip.assert_not_awaited()
+        arrow.assert_awaited_once()
+
+    def test_an_unknown_place_is_left_to_the_arrow(self):
+        engine = self.engine
+        client = self.standing("World/Hub_Street", fakes.XYZ(0, 0, 0))
+        navigator = importlib.import_module("wizwalker.extensions.wizsprinter.wiz_navigator")
+        to_zone = mock.AsyncMock()
+        with mock.patch.object(engine, "known_travel_zones", lambda zone: {"World/Hub_Street", "World/Golem_Court"}), \
+                mock.patch.object(engine, "display_zones", lambda: []), \
+                mock.patch.object(engine.worlds, "zone_for_place", lambda *args: None), \
+                mock.patch.object(navigator, "toZone", to_zone, create=True), \
+                mock.patch.dict(engine.state, {"travel_tried": {}}):
+            self.assertFalse(self.run_async(engine.travel_to_quest_zone(client, "Talk to Someone in Nowhere", arrow=True)))
+            self.assertNotIn("travel_unknown", engine.state)
+            self.assertEqual(engine.state["travel_tried"], {}, "the place may be tried again at once")
+        to_zone.assert_not_awaited()
 
 
 if __name__ == "__main__":
