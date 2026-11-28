@@ -1088,6 +1088,16 @@ def remember_collectible(zone, wanted, where):
         COLLECTIBLES.write(known)
 
 
+def forget_collectible(zone, wanted, where):
+    """A remembered spot where the item turned out not to be: not visited again."""
+    known = known_collectibles()
+    spots = known.get(f"{zone}|{wanted}", [])
+    kept = [s for s in spots if abs(s[0] - where.x) + abs(s[1] - where.y) > 200]
+    if len(kept) != len(spots):
+        known[f"{zone}|{wanted}"] = kept
+        COLLECTIBLES.write(known)
+
+
 async def visit_known_collectibles(quester, client, walker):
     """Go straight to places where this quest's item has been seen before.
 
@@ -1115,6 +1125,11 @@ async def visit_known_collectibles(quester, client, walker):
 
 class CollectibleTaken(Exception):
     """Ends a zone search early: the item was found by name and picked up."""
+
+
+class CollectStepHopeless(CollectibleTaken):
+    """Ends a zone search early too: this step's pickups keep failing where they were checked
+    (COLLECT_GIVE_UP_FAILED), so the next round drops it (_collect_step_hopeless)."""
 
 
 class SearchLeftZone(Exception):
@@ -1162,6 +1177,79 @@ def item_named(wanted, names):
     return any(form in _letters(name) for name in names if name for form in forms)
 
 
+COLLECT_SKIP = ("player", "wisp", "duelcircle", "basic positional", "basic ambient", "teleportpad")
+COLLECT_NEAR = 200.0        # the item counts as still there within this of where it was seen
+COLLECT_REACH = 250.0       # nearer than this he does not jump to it
+COLLECT_TRIES = 3           # presses of X with the prompt up, per item
+COLLECT_LOOKS = 5           # looks at the item per visit: a look without the prompt is no try
+COLLECT_BESIDE = 80.0       # this near (flat) and still no prompt: the game offers him nothing here
+
+
+async def entity_names(client, entity):
+    """[object name, display name] of an entity, as far as they can be read."""
+    names = []
+    with contextlib.suppress(Exception):
+        template = await entity.object_template()
+        names.append(str(await template.object_name()))
+        with contextlib.suppress(Exception):
+            names.append(await client.cache_handler.get_langcode_name(await template.display_name()))
+    return names
+
+
+def collectible_names(wanted, names) -> bool:
+    text = " ".join(n for n in names if n).lower()
+    return bool(text) and not any(word in text for word in COLLECT_SKIP) and item_named(wanted, names)
+
+
+async def item_still_there(client, wanted, where):
+    """Where the item is now when one by that name is within COLLECT_NEAR of where it was
+    seen, else None: gone (picked, despawned) or never a real one ("Are you verifying that when
+    he gets to the location that one is there.", the user, 2026-11-28)."""
+    for entity in await client.get_base_entity_list():
+        if not collectible_names(wanted, await entity_names(client, entity)):
+            continue
+        with contextlib.suppress(Exception):
+            at = await entity.location()
+            if travel.flat(at, where) <= COLLECT_NEAR:
+                return at
+    return None
+
+
+async def pickup_prompt(client):
+    """Whether the game shows the interact prompt (X), looked for for about two seconds ("and
+    the pickup button is actually there.", the user, 2026-11-28)."""
+    from src.paths import npc_range_path
+    for _ in range(20):
+        if await is_visible_by_path(client, npc_range_path):
+            return True
+        await asyncio.sleep(0.1)
+    return False
+
+
+def pet_named(names) -> bool:
+    """The game's own object name marks a pet's thing ("WC_PetDirtMound-Cyclops3"): one part
+    of it starts with "Pet" and a capital, so "Carpet" or "Petal" do not count."""
+    return any(re.search(r"(?:^|[_\-])Pet[A-Z]", str(name or "")) for name in names[:1])
+
+
+async def pet_windows(client, most=40):
+    """Windows whose name holds "pet", with whether each shows: what the game offers for
+    playing as the pet, logged so the way to switch can be read off a run."""
+    found, pending = [], []
+    with contextlib.suppress(Exception):
+        pending = [(w, (), 0) for w in await client.root_window.children()]
+    while pending and len(found) < most:
+        window, path, depth = pending.pop()
+        with contextlib.suppress(Exception):
+            name = await window.name()
+            here = path + (name,)
+            if "pet" in name.lower():
+                found.append({"path": "/".join(here), "shows": bool(await window.is_visible())})
+            if depth < 8:
+                pending.extend((c, here, depth + 1) for c in await window.children())
+    return found
+
+
 class SearchTally:
     """What collect_by_name keeps between the points of a search that jumps (a NavWalker
     keeps the same for a search on foot): tries per spot, and whether a pickup is under way."""
@@ -1183,39 +1271,34 @@ async def collect_by_name(quester, client, walker):
     wanted = (await quester.get_collect_quest_object_name() or "").strip().lower()
     if len(wanted) < 3:
         return
-    skip = ("player", "wisp", "duelcircle", "basic positional", "basic ambient", "teleportpad")
     for entity in await client.get_base_entity_list():
-        names = []
-        with contextlib.suppress(Exception):
-            template = await entity.object_template()
-            names.append(str(await template.object_name()))
-            with contextlib.suppress(Exception):
-                names.append(await client.cache_handler.get_langcode_name(await template.display_name()))
-        text = " ".join(n for n in names if n).lower()
-        if not text or any(word in text for word in skip):
-            continue
-        if item_named(wanted, names):
+        names = await entity_names(client, entity)
+        if collectible_names(wanted, names):
             where = await entity.location()
+            zone = await client.zone_name()
             emit("collectible_found", wanted=wanted, names=names, at=str(where))
-            remember_collectible(await client.zone_name(), wanted, where)
             spot = (round(where.x / 100), round(where.y / 100))
             walker.tried[spot] = walker.tried.get(spot, 0) + 1
             if walker.tried[spot] > 3:
                 continue
             # Deimos's collect_entity refuses when a mob is anywhere near ("not safe") and
             # these cogs lie beside duel circles, so it never tried. Walk up and press X; a
-            # duel on the way is fought by the combat loop and the walk resumes.
+            # duel on the way is fought by the combat loop and the walk resumes. Each step is
+            # checked (the user, 2026-11-28: "VERIFICATION"): the item is still there once he
+            # is beside it, the game shows the prompt before X is pressed (else he steps up to
+            # it and looks again, which is no try), and the objective moved afterwards.
             before = await read_objective(client)
             walker.collecting = True
-            taken = False
+            taken, pressed, missing, refused = False, 0, False, False
             try:
-                from src.paths import npc_range_path
-                for attempt in range(3):
+                for _look in range(COLLECT_LOOKS):
+                    if pressed >= COLLECT_TRIES:
+                        break
                     waited = time.time()
                     while not await is_free(client) and time.time() - waited < 300:
                         await asyncio.sleep(0.5)
                     here = await client.body.position()
-                    if here.distance(where) > 250:
+                    if here.distance(where) > COLLECT_REACH:
                         # One jump straight to it. Walking there proved unreliable (ledges,
                         # long graph edges); a single jump is the small risk worth taking.
                         await asyncio.sleep(3)  # not straight out of a duel: that jump was pulled back
@@ -1235,13 +1318,46 @@ async def collect_by_name(quester, client, walker):
                             state.setdefault("travel_tried", {}).clear()
                             await go_to_safety(client, await client.stats.current_hitpoints(), from_the_hub_too=True)
                             raise CollectibleTaken()
-                    for _ in range(20):
-                        if await is_visible_by_path(client, npc_range_path):
+                    here = await client.body.position()
+                    now_at = await item_still_there(client, wanted, where)
+                    if now_at is None:
+                        # Not there: a wrong match, or one gone. Not a failed pickup; the spot is
+                        # left alone from now on and forgotten.
+                        missing = True
+                        emit("collectible_not_there", wanted=wanted, names=names, at=str(where), here=str(here),
+                             away=round(here.distance(where)))
+                        walker.tried[spot] = 99
+                        forget_collectible(zone, wanted, where)
+                        break
+                    where = now_at
+                    if not await pickup_prompt(client):
+                        # No prompt: step up to it and look again. Not a pickup try.
+                        emit("collectible_no_prompt", wanted=wanted, at=str(where), away=round(here.distance(where)))
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(client.goto(where.x, where.y), 10)
+                        if not await pickup_prompt(client):
+                            close = travel.flat(await client.body.position(), where)
+                            if close > COLLECT_BESIDE:
+                                continue
+                            # Right beside it and the game still offers nothing: he cannot take
+                            # it as he is (2026-11-28: he stood 4 to 31 units from a dirt mound
+                            # for a minute with no prompt, and the user saw no mound at all;
+                            # those show only to a wizard playing as his pet). A failed pickup
+                            # that was checked, so it counts against the step.
+                            refused = True
+                            pet = pet_named(names)
+                            emit("collectible_no_prompt_beside", wanted=wanted, names=names, at=str(where),
+                                 away=round(close), pet=pet)
+                            if pet and state.get("pet_windows_logged") != step_key(before):
+                                state["pet_windows_logged"] = step_key(before)   # also the notice's hint
+                                with contextlib.suppress(Exception):
+                                    emit("pet_windows", windows=await pet_windows(client))
+                            walker.tried[spot] = 99
                             break
-                        await asyncio.sleep(0.1)
-                    if await is_visible_by_path(client, npc_range_path):
-                        for _ in range(5):
-                            await client.send_key(Keycode.X, 0.1)
+                    remember_collectible(zone, wanted, where)   # there, with its prompt: worth coming back to
+                    pressed += 1
+                    for _ in range(5):
+                        await client.send_key(Keycode.X, 0.1)
                     await asyncio.sleep(2)
                     waited = time.time()
                     while not await is_free(client) and time.time() - waited < 300:
@@ -1252,9 +1368,14 @@ async def collect_by_name(quester, client, walker):
                         break
             finally:
                 walker.collecting = False
-            emit("collectible_tried", taken=taken, objective=(await read_objective(client) or "")[:60])
+            if not missing:
+                emit("collectible_tried", taken=taken, pressed=pressed, refused=refused, names=names,
+                     at=str(where), objective=(await read_objective(client) or "")[:60])
+                note_pickup(objective_key=before, taken=taken, pressed=pressed, refused=refused)
             if taken:
                 raise CollectibleTaken()
+            if _collect_tally(before)["failed"] >= COLLECT_GIVE_UP_FAILED:
+                raise CollectStepHopeless()
 
 
 class NavWalker:
@@ -1804,6 +1925,82 @@ async def _search_keeps_restarting(client, objective) -> bool:
     return True
 
 
+# A collect step he cannot do is dropped (a side quest's, for another side quest; given-up steps
+# are kept a day, never for good) once this many pickups with the prompt up did not count, or
+# this many searches of the zone took nothing. The user, 2026-11-28, on "Collect Dirt Mound in
+# Cyclops Lane": "seems like it can't do it or something" "its still been stuck on it".
+COLLECT_GIVE_UP_FAILED = 3
+COLLECT_GIVE_UP_SEARCHES = 2
+
+
+def _collect_tally(objective):
+    tally = state.setdefault("collect_tally", {"key": None, "failed": 0, "empty": 0})
+    key = step_key(objective or "")
+    if tally["key"] != key:
+        tally.update(key=key, failed=0, empty=0)
+    return tally
+
+
+def note_pickup(objective_key, taken, pressed, refused=False):
+    """One item tried by name (collect_by_name): counted against its step when X was pressed
+    with the prompt up and the objective did not move, or when he stood beside it and the game
+    showed no prompt at all (`refused`)."""
+    tally = _collect_tally(objective_key)
+    if taken:
+        tally.update(failed=0, empty=0)
+    elif pressed or refused:
+        tally["failed"] += 1
+
+
+async def note_search_done(client, objective):
+    """A zone search ended: one that left the step where it was counts against it. `objective`
+    is the lowered text the search began with; the step moved when the tracker shows another."""
+    with contextlib.suppress(Exception):
+        now = (await read_objective(client) or "").lower()
+        if not now:
+            return
+        tally = _collect_tally(objective)
+        if now != objective:
+            tally.update(failed=0, empty=0)
+        else:
+            tally["empty"] += 1
+
+
+async def _collect_step_hopeless(client, objective) -> bool:
+    """True once this collect step is past COLLECT_GIVE_UP_FAILED or COLLECT_GIVE_UP_SEARCHES:
+    a side quest's step is then dropped for another side quest (stuck_doctor's way out, as for
+    a search that keeps coming straight back). A main quest's step cannot be dropped: the user
+    is told once and the searches go on."""
+    tally = _collect_tally(objective)
+    if tally["failed"] >= COLLECT_GIVE_UP_FAILED:
+        why = f"{tally['failed']} checked pickups did not count (prompt pressed with no effect, or none shown beside it)"
+    elif tally["empty"] >= COLLECT_GIVE_UP_SEARCHES:
+        why = f"{tally['empty']} searches of the zone picked nothing up"
+    else:
+        return False
+    key = tally["key"]
+    if state.get("collect_given_up") == key:
+        return bool(state.get("collect_given_up_side"))
+    facts = {}
+    with contextlib.suppress(Exception):
+        facts = await tracked_quest_facts(client)
+    mainline = facts.get("mainline")
+    side = mainline is False or (mainline is None and bool(flags.get("stayInWorld")))
+    state["collect_given_up"], state["collect_given_up_side"] = key, side
+    if state.get("pet_windows_logged") == key:
+        why += "; the game names it a pet's thing, which may need playing as the pet (not done yet)"
+    words = why + ("; dropping it for another side quest" if side else "; it is a main quest step, so he keeps looking")
+    emit("collect_step_given_up", objective=objective[:100], failed=tally["failed"], empty=tally["empty"], side=side)
+    record_incident("stuck", "Stuck: " + words, cause="collect_hopeless", action="switch_side_quest" if side else "none",
+                    zone=await client.zone_name() or "", objective=objective[:120], lines=mac_adapter.last_actions())
+    notify(f"Your wizard could not do \u201c{objective.split('<')[0].strip()[:80]}\u201d: {words}.")
+    if side and not state.get("doctor_task"):
+        state["doctor_task"] = lifecycle.spawn(contained(doctor_action(
+            client, {"cause": "collect_hopeless", "action": "switch_side_quest", "words": words}, objective)),
+            name="collect step given up", session_level=True)
+    return side
+
+
 async def guarded_auto_collect_rewrite(self, client):
     objective = (await read_objective(client) or "").lower()
     plain_defeat = objective.startswith(phrases.DEFEAT + " ") and f" {phrases.COLLECT} " not in objective
@@ -1831,7 +2028,7 @@ async def guarded_auto_collect_rewrite(self, client):
             await travel_to_quest_zone(client, objective)
         await asyncio.sleep(2)
         return
-    if await _search_keeps_restarting(client, objective):
+    if await _search_keeps_restarting(client, objective) or await _collect_step_hopeless(client, objective):
         await asyncio.sleep(5)
         return
     emit("zone_search", objective=objective, zone=zone)
@@ -1866,6 +2063,7 @@ async def guarded_auto_collect_rewrite(self, client):
             search_left(zone, exc)
             return
         finally:
+            await note_search_done(client, objective)
             mac_adapter.after_teleport_pause = 0.0
             if previous_teleport is None:
                 client.__dict__.pop("teleport", None)
@@ -1888,6 +2086,7 @@ async def guarded_auto_collect_rewrite(self, client):
         search_left(zone, exc)
         return
     finally:
+        await note_search_done(client, objective)
         if previous_teleport is None:
             client.__dict__.pop("teleport", None)
         else:

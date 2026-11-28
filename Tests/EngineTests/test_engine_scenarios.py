@@ -723,5 +723,183 @@ class StallClockAndDuels(Scenario):
         self.assertLess(self.circling(), 10)
 
 
+class VerifiedPickup(InZone):
+    """The user, 2026-11-28, watching "Collect Dirt Mound in Cyclops Lane" fail: "Are you
+    verifying that when he gets to the location that one is there." "and the pickup button is
+    actually there." "VERIFICATION." A pickup is tried only with the item beside him and the
+    game's prompt up; a spot where it is not is skipped and forgotten, and a step whose
+    verified pickups do not count is dropped for another side quest."""
+
+    OBJECTIVE = "Collect Dirt Mound in Street"
+
+    def setUp(self):
+        super().setUp()
+        engine = self.engine
+        self.items = []            # (object name, XYZ) the game lists
+        self.prompt = [False]      # the interact prompt shows
+        self.objective = [self.OBJECTIVE]
+        self.pressed, self.walked_up = [], []
+        client = self.standing()
+        test = self
+
+        class Item:
+            def __init__(self, name, at):
+                self.name, self.at = name, at
+
+            async def object_template(self):
+                return mock.Mock(object_name=mock.AsyncMock(return_value=self.name),
+                                 display_name=mock.AsyncMock(return_value=""))
+
+            async def location(self):
+                return self.at
+
+        async def entities():
+            return [Item(name, at) for name, at in test.items]
+
+        async def send_key(key, seconds=0.1):
+            test.pressed.append(key)
+
+        async def goto(x, y):
+            test.walked_up.append((x, y))
+            test.where["at"] = fakes.XYZ(x, y, 0)
+            test.prompt[0] = True
+
+        client.get_base_entity_list, client.send_key, client.goto = entities, send_key, goto
+        client.cache_handler = mock.Mock(get_langcode_name=mock.AsyncMock(return_value=""))
+        self.watched = client
+
+        async def objective(_client):
+            return test.objective[0]
+
+        async def free(_client):
+            return True
+
+        async def visible(_client, _path):
+            return test.prompt[0]
+        known = {}
+        for patcher in (mock.patch.object(engine, "read_objective", objective),
+                        mock.patch.object(engine, "is_free", free),
+                        mock.patch.object(engine, "is_visible_by_path", visible),
+                        mock.patch.object(engine, "COLLECTIBLES",
+                                          mock.Mock(read=lambda default=None: known, write=lambda value: None)),
+                        mock.patch.dict(engine.state, {"collect_tally": {"key": None, "failed": 0, "empty": 0},
+                                                       "collect_given_up": None, "doctor_task": None,
+                                                       "pet_windows_logged": None})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.known = known
+        self.quester = mock.Mock(get_collect_quest_object_name=mock.AsyncMock(return_value="Dirt Mound"))
+
+    def collect(self):
+        tally = self.engine.SearchTally()
+        with contextlib.suppress(self.engine.CollectibleTaken):
+            self.run_async(self.engine.collect_by_name(self.quester, self.watched, tally))
+        return tally
+
+    def test_a_spot_where_it_is_not_is_skipped_and_forgotten(self):
+        engine = self.engine
+        self.items = [("WC_PetDirtMound", fakes.XYZ(100, 0, 0))]
+        self.known[f"{STREET}|dirt mound"] = [[100.0, 0.0, 0.0]]
+
+        async def gone(*args):
+            return None
+        with mock.patch.object(engine, "item_still_there", gone):
+            self.collect()
+        self.assertEqual(self.pressed, [], "no X where nothing is")
+        self.assertEqual([e["away"] for e in self.events("collectible_not_there")], [100])
+        self.assertEqual(self.events("collectible_tried"), [], "not counted as a failed pickup")
+        self.assertEqual(self.known[f"{STREET}|dirt mound"], [], "the spot is forgotten")
+
+    def test_no_prompt_he_steps_up_to_it_before_pressing(self):
+        self.items = [("WC_PetDirtMound", fakes.XYZ(150, 0, 0))]
+        self.objective_after_x = "Talk to Someone"
+
+        async def send_key(key, seconds=0.1):
+            self.pressed.append(key)
+            self.objective[0] = self.objective_after_x
+        self.watched.send_key = send_key
+        self.collect()
+        self.assertEqual(self.walked_up, [(150, 0)], "stepped up to it when no prompt showed")
+        self.assertEqual(len(self.events("collectible_no_prompt")), 1)
+        self.assertTrue(self.pressed, "X once the prompt showed")
+        self.assertEqual(self.events("collectible_tried")[-1]["taken"], True)
+
+    def test_x_is_never_pressed_without_the_prompt(self):
+        self.items = [("WC_PetDirtMound", fakes.XYZ(150, 0, 0))]
+
+        async def goto(x, y):
+            self.walked_up.append((x, y))   # the prompt never shows
+        self.watched.goto = goto
+        self.collect()
+        self.assertEqual(self.pressed, [])
+        self.assertEqual(self.events("collectible_tried")[-1]["pressed"], 0)
+        self.assertEqual(self.engine.state["collect_tally"]["failed"], 0, "no verified try, nothing counted")
+
+    def test_beside_it_with_no_prompt_is_a_checked_failure(self):
+        """2026-11-28 22:49-22:50Z: 4 to 31 units from WC_PetDirtMound-Cyclops3, no prompt, no
+        key pressed, and the user saw no mound: it shows only to a wizard playing as his pet."""
+        self.items = [("WC_PetDirtMound-Cyclops3", fakes.XYZ(30, 0, 0))]
+
+        async def goto(x, y):
+            self.walked_up.append((x, y))
+            self.where["at"] = fakes.XYZ(x - 10, y, 0)   # beside it; the prompt never shows
+        self.watched.goto = goto
+        tally = self.collect()
+        self.assertEqual(self.pressed, [], "nothing to press")
+        beside = self.events("collectible_no_prompt_beside")
+        self.assertEqual([(e["away"], e["pet"]) for e in beside], [(10, True)])
+        self.assertEqual(self.events("collectible_tried")[-1]["refused"], True)
+        self.assertEqual(self.engine.state["collect_tally"]["failed"], 1, "counted against the step")
+        self.assertEqual(len(self.events("pet_windows")), 1, "what the game offers for playing as the pet")
+        self.assertEqual(self.walked_up, [(30, 0)], "one step up, then no more looks at that one")
+        self.assertEqual(max(tally.tried.values()), 99, "that spot is not tried again in this search")
+        self.collect()
+        self.assertEqual(len(self.events("pet_windows")), 1, "logged once per step")
+
+    def test_pet_named_reads_the_game_object_name(self):
+        named = self.engine.pet_named
+        self.assertTrue(named(["WC_PetDirtMound-Cyclops3", "Dirt Mound"]))
+        self.assertTrue(named(["PetBone"]))
+        self.assertFalse(named(["WC_Carpet-1"]))
+        self.assertFalse(named(["WC_Petal_Flower"]))
+        self.assertFalse(named(["Dirt Mound", "WC_PetDirtMound"]), "the object name comes first")
+
+    def test_verified_pickups_that_do_not_count_drop_a_side_quest_step(self):
+        engine = self.engine
+        self.prompt[0] = True
+        spawned = []
+
+        async def facts(_client):
+            return {"mainline": False}
+        with mock.patch.object(engine, "tracked_quest_facts", facts), \
+                mock.patch.object(engine, "doctor_action", mock.Mock(return_value=None)) as doctor, \
+                mock.patch.object(engine.lifecycle, "spawn", lambda coro, **kw: spawned.append(coro) or coro.close()):
+            for x in (100, 2000, 4000):
+                self.items = [("WC_PetDirtMound", fakes.XYZ(x, 0, 0))]
+                self.where["at"] = fakes.XYZ(x, 0, 0)
+                self.collect()
+            self.assertEqual(engine.state["collect_tally"]["failed"], engine.COLLECT_GIVE_UP_FAILED)
+            self.assertEqual(len(self.pressed), 3 * engine.COLLECT_TRIES * 5, "three presses of X, five keys each, per item")
+            with self.assertRaises(engine.CollectStepHopeless):
+                self.run_async(engine.collect_by_name(self.quester, self.watched, engine.SearchTally()))
+            hopeless = self.run_async(engine._collect_step_hopeless(self.watched, self.OBJECTIVE.lower()))
+        self.assertTrue(hopeless)
+        self.assertEqual(self.events("collect_step_given_up")[-1]["side"], True)
+        self.assertEqual(len(spawned), 1, "the side quest is switched (stuck_doctor's way out)")
+        doctor.assert_called_once()
+        self.assertEqual(doctor.call_args.args[1]["action"], "switch_side_quest")
+
+    def test_a_main_quest_step_is_kept_and_the_user_told(self):
+        engine = self.engine
+        engine.state["collect_tally"].update(key=engine.step_key(self.OBJECTIVE), failed=3)
+
+        async def facts(_client):
+            return {"mainline": True}
+        with mock.patch.object(engine, "tracked_quest_facts", facts):
+            hopeless = self.run_async(engine._collect_step_hopeless(self.watched, self.OBJECTIVE.lower()))
+        self.assertFalse(hopeless, "the searches go on")
+        self.assertEqual(self.events("collect_step_given_up")[-1]["side"], False)
+
+
 if __name__ == "__main__":
     unittest.main()
