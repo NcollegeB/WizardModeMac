@@ -4105,7 +4105,13 @@ async def _side_quest_instead(client=None, after_wall=False, why=None, keep=Fals
                 # and one the Quest Helper refuses cannot be followed
                 for name in refused:   # cannot be followed: kept
                     WALLED_QUESTS.learn(name, "the Quest Helper would not follow it")
-                for name in [e["name"] for e in read if e.get("active") and not e["main"]]:
+                tracked = [e["name"] for e in read if e.get("active") and not e["main"]]
+                # The book does not always mark the tracked quest (2026-11-28: five drops after
+                # stalls left no trace, and the wizard went round the same five quests for
+                # 10 hours): the one the engine itself picked last is dropped too.
+                if state.get("side_quest_picked") and state["side_quest_picked"] not in tracked:
+                    tracked.append(state["side_quest_picked"])
+                for name in tracked:
                     if name in refused:
                         continue
                     if keep:   # a quest the engine cannot play (fishing...) stays set aside
@@ -4132,6 +4138,7 @@ async def _side_quest_instead(client=None, after_wall=False, why=None, keep=Fals
                         WALLED_QUESTS.learn(picked["name"], "tracking it did not change the quest he follows")
                     return False
                 state["side_quest_switched"] = time.time()
+                state["side_quest_picked"] = None if picked.get("finder") else picked["name"]
                 why = (why[:1].upper() + why[1:] if why else "That quest leads behind the membership paywall" if after_wall
                        else "The main quest leads to another world")
                 # Which quest replaces it and how it was found, in one line (user, 2026-11-27:
