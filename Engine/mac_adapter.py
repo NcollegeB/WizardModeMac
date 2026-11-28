@@ -777,7 +777,6 @@ def set_trail_file(path):
         _trail_file["handle"] = state_store.open_log(path)
     # The places the game refused a jump are learned data, shared by every wizard (state_store.py).
     _refusals["store"] = state_store.open_store(os.path.dirname(os.path.abspath(path))).handle("teleport-refusals")
-    _fights["store"] = state_store.open_store(os.path.dirname(os.path.abspath(path))).handle("fight-zones")
 
 
 # Where the game refused or undid a teleport, kept between runs (zone, x, y). A refused jump
@@ -819,42 +818,6 @@ def near_refusal(zone, xyz) -> bool:
     pattern: a single snap-back in The Commons made every trip there walk, straight back
     through the Nightside portal, 2026-11-26 09:10Z)."""
     return refusals_near(zone, xyz) >= teleport_governor.limit("refusals_before_walking")
-
-
-# Zones where a duel began (learned by engine.combat_loop, shared by every wizard): mobs are
-# about there. Teleport mode walks a hold on teleports only where no mob is (Facts.mob_free):
-# walking took him past mobs into fights a jump would have skipped (the user, 2026-11-28), and
-# waiting out every hold made trips across zones take 4.5 to 5.5 minutes (soak of c04c837).
-_fights = {"store": None}
-_mob_check = {"zone": None, "at": 0.0, "free": False}
-MOB_CHECK_EVERY = 5.0    # seconds a look at the game's mobs holds, in the same zone
-
-
-def _fight_store():
-    if _fights.get("store") is None:
-        _fights["store"] = state_store.Store(None).handle("fight-zones")
-    return _fights["store"]
-
-
-async def mob_free(client, zone) -> bool:
-    """No mob can pull him into a duel here: he has never been in a duel in this zone, and the
-    game lists no mob in it (Deimos's get_mobs, looked at again after MOB_CHECK_EVERY)."""
-    if not zone:
-        return False
-    try:
-        if _fight_store().has(zone):
-            return False
-    except Exception:
-        return False
-    now = time.monotonic()
-    if _mob_check["zone"] == zone and now - _mob_check["at"] < MOB_CHECK_EVERY:
-        return _mob_check["free"]
-    free = False
-    with contextlib.suppress(Exception):
-        from src.sprinty_client import SprintyClient
-        free = not await SprintyClient(client).get_mobs()
-    _mob_check.update(zone=zone, at=now, free=free)
-    return free
 
 
 def trail(kind, **data):
@@ -1018,9 +981,6 @@ class _Hands:
             facts.loading_ended = world_state.loading_ended_at()
         with contextlib.suppress(Exception):
             facts.refusals_near = refusals_near(zone, target)
-        if not (facts.loading or facts.duel or facts.indoors):
-            with contextlib.suppress(Exception):
-                facts.mob_free = await mob_free(client, zone)
         with contextlib.suppress(Exception):
             import zone_volumes
             near = teleport_governor.limit("door_clearance")

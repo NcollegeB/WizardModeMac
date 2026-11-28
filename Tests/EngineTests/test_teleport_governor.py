@@ -51,7 +51,6 @@ class World:
         self.doors = []                 # centres of the zone's door volumes
         self.spots = []                 # remembered refusals: (zone, x, y)
         self.outcomes = []              # scripted jump outcomes, in order
-        self.mob_free = False           # no mob here to pull him into a duel (mac_adapter.mob_free)
         self.walking_works = True
         self.walk_outcome = "arrived"   # what a walk along the graph comes to when it does not work
         self.jumps, self.walks, self.steps, self.lines, self.walked_in = [], [], [], [], []
@@ -75,7 +74,7 @@ class World:
                          scene_quiet=float("inf") if self.scene_at is None else self.t - self.scene_at,
                          duel_quiet=float("inf") if self.duel_ended is None else self.t - self.duel_ended,
                          refusals_near=gov.count_near(self.spots, self.zone, target),
-                         loading_ended=self.loading_ended, mob_free=self.mob_free,
+                         loading_ended=self.loading_ended,
                          door_at_target=any(gov.flat(d, target) <= gov.limit("door_clearance") for d in self.doors))
 
     async def zone_map(self):
@@ -417,29 +416,6 @@ class Choosing(unittest.TestCase):
         self.assertEqual(held("jump"), gov.WAIT)
         self.now += 31
         self.assertEqual(held("jump"), gov.JUMP)
-
-    def test_teleport_mode_walks_a_hold_where_no_mob_is(self):
-        # The soak of c04c837 (2026-11-28): trips across zones of 4.5 to 5.5 minutes, nearly
-        # all of it holds, 2.5 minutes of them at Ravenwood's waypoints where no mob is.
-        def held(**kwargs):
-            return self.choose(P(8000, 0), mode="jump", attempt=gov.Attempt(zone=STREET, zone_map=line_map()), **kwargs).kind
-        self.ledger.zone_since = self.now - 1                       # the zone's first 20 s
-        self.assertEqual((held(mob_free=True), held()), (gov.WALK, gov.WAIT))
-        self.ledger.zone_since = 0.0
-        self.ledger.take_slot(self.now - 10, 100)                   # two teleports in 30 s
-        self.ledger.take_slot(self.now - 4, 100)
-        self.assertEqual((held(mob_free=True), held()), (gov.WALK, gov.WAIT))
-        self.ledger = gov.Ledger()
-        self.ledger.see_zone(STREET, 0.0)
-        self.ledger.take_slot(self.now - 30, 11500)                 # the long-jump minute, the travel budget
-        self.assertEqual((held(mob_free=True), held()), (gov.WALK, gov.WAIT))
-        # A walk that could not go there (a door in the way) waits after all, and a short hold
-        # is waited out anyway.
-        attempt = gov.Attempt(zone=STREET, zone_map=line_map(), walk="door in the way")
-        self.assertEqual(self.choose(P(8000, 0), mode="jump", attempt=attempt, mob_free=True).kind, gov.WAIT)
-        self.now += 31
-        self.assertEqual(held(mob_free=True), gov.JUMP, "nothing holds the jump: it jumps")
-        self.assertEqual(held(mob_free=True, duel_quiet=1.0), gov.WAIT, "4 s to wait: not worth a walk")
 
     def test_the_end_of_a_duel(self):
         step = self.choose(P(4164, 0), mode="jump", duel_quiet=0.0)
@@ -1108,66 +1084,6 @@ class FifthSoakOfPR41(unittest.IsolatedAsyncioTestCase):
         await w.go(P(12236, 0), mode="hops")
         self.assertGreaterEqual(w.jumps[0][0] - w.duel_ended, gov.limit("duel_quiet"))
         self.assertLessEqual(len(w.jumps), 2, "two hops, then walked")
-
-
-class SoakOfC04c837(unittest.IsolatedAsyncioTestCase):
-    """The 30-minute Teleport soak of c04c837 (2026-11-28 08:51-09:21Z): no client lost in 19
-    jumps, but three trips across zones took 4 min 35 s, 5 min 24 s and 4 min 35 s without
-    quest progress, nearly all of it holds. Where no mob is, Teleport mode now walks them."""
-
-    async def ravenwood(self, mob_free):
-        # 09:08:00-09:10:52Z: five of the navigator's waypoints through the hub, each made as a
-        # door (land short, walk in), held 12 to 45 s each by the zone's first 20 s, the gap,
-        # the budget and the long-jump minute: 2 min 52 s for 12,700 units.
-        w = settled(World(zone_map=line_map(length=20000, spacing=480)))
-        w.loading_ended = w.t
-        w.ledger.see_zone(w.zone, w.t, w.loading_ended)
-        w.mob_free = mob_free
-        start, x = w.t, 0
-        for length in (4399, 965, 2630, 2577, 2170):
-            x += length
-            self.assertEqual(await w.go(P(x, 0), purpose="door", mode="jump"), "walked in")
-        return w, w.t - start
-
-    async def test_0908_ravenwood_waypoints(self):
-        w, took = await self.ravenwood(mob_free=False)
-        self.assertGreater(took, 120, "where mobs may be, every hold is waited out")
-        self.assertEqual(w.walks, [])
-        w, took = await self.ravenwood(mob_free=True)
-        self.assertLess(took, 45)
-        self.assertGreater(len(w.walks), 0)
-        self.assertTrue(all(d.get("no_mobs") for _, kind, d in w.lines if kind == "hops_walked"))
-        self.assertLessEqual(most_in_window([t for t, *_ in w.jumps], 30), gov.limit("budget"))
-        self.assertGreaterEqual(min(t for t, *_ in w.walked_in) - w.loading_ended, gov.limit("zone_settle"),
-                                "a door still waits the zone's 20 s")
-
-    async def test_0855_olde_town_landing(self):
-        # 08:55:09Z: a landing 8,418 units short of the next door, 20 s after the loading
-        # screen and 30 s after a long jump: held 20 s, then 34 s more for the long-jump minute.
-        def olde_town(mob_free):
-            w = settled(World(zone_map=line_map(length=20000, spacing=480)))
-            w.ledger.take_slot(w.t - 25, 9963)
-            w.loading_ended = w.t
-            w.ledger.see_zone(w.zone, w.t, w.loading_ended)
-            w.mob_free = mob_free
-            return w
-        w = olde_town(False)
-        start = w.t
-        self.assertEqual(await w.go(P(8868, 0), purpose="door", mode="jump"), "walked in")
-        self.assertGreaterEqual(w.t - start, 30)
-        w = olde_town(True)
-        start = w.t
-        self.assertEqual(await w.go(P(8868, 0), purpose="door", mode="jump"), "walked in")
-        self.assertLess(w.t - start, 25)
-        self.assertEqual(w.jumps, [], "walked, no jump")
-
-    async def test_in_a_zone_with_mobs_nothing_changes(self):
-        # Firecat Alley (08:56:09Z): 16,225 units, two jumps a minute apart, no walk.
-        w = settled(World(zone_map=line_map(length=20000, spacing=480)))
-        w.loading_ended = w.t
-        w.ledger.see_zone(w.zone, w.t, w.loading_ended)
-        self.assertEqual(await w.go(P(16225, 0), mode="jump"), "jumped")
-        self.assertEqual((len(w.jumps), w.walks), (2, []))
 
 
 if __name__ == "__main__":
