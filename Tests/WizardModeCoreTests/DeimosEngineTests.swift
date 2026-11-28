@@ -89,7 +89,7 @@ final class DeimosEngineTests: XCTestCase {
         let object = try JSONSerialization.jsonObject(with: Data(contentsOf: engine.controlFile)) as? [String: Any]
         XCTAssertEqual(object?.filter { !["combatMode", "travelMode", "stayWorld"].contains($0.key) } as? [String: Bool],
                        ["questing": true, "combat": false, "dialogue": true, "sideQuests": false, "potions": true, "healthGuard": true,
-                        "restartFrozenGame": false, "teamUpAfterLoss": false, "teamUpAlways": true, "stayInWorld": false, "spellTraining": false, "spellTrainingDryRun": false,
+                        "restartFrozenGame": false, "teamUpAfterLoss": false, "teamUpAlways": true, "stayInWorld": false, "member": false, "spellTraining": false, "spellTrainingDryRun": false,
                         "autoEquip": false, "autoEquipDryRun": false, "smartCombat": true])
         XCTAssertEqual(object?["combatMode"] as? String, "auto")
         XCTAssertEqual(object?["travelMode"] as? String, EngineFlags.defaultTravelMode)

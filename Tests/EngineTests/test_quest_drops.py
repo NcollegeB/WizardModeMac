@@ -1,0 +1,57 @@
+"""Side quests dropped in a run, and the Membership toggle (user, 2026-11-28).
+
+17 of the user's Wizard City side quests had been kept off for good after stalls and trips, so
+the Quest Finder was chosen over quests in the book. A drop now lasts the run, in the world
+chosen at the time; only quests the engine cannot follow or play stay set aside."""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fakes  # noqa: E402
+
+
+class Drops(fakes.EngineTestCase):
+    def setUp(self):
+        super().setUp()
+        self.engine.state.pop("dropped_quests", None)
+        self.addCleanup(self.engine.settings.update, stayWorld=self.engine.settings["stayWorld"])
+
+    def test_a_drop_lasts_the_run_in_that_world_only(self):
+        engine = self.engine
+        engine.settings["stayWorld"] = "WizardCity"
+        engine.drop_quest("Trouble Underfoot", "its step stalled 2 times")
+        self.assertIn("Trouble Underfoot", engine.walled_quests())
+        engine.settings["stayWorld"] = "Krokotopia"
+        self.assertNotIn("Trouble Underfoot", engine.walled_quests(), "another world chosen: it is back")
+        engine.settings["stayWorld"] = "WizardCity"
+        self.assertIn("Trouble Underfoot", engine.walled_quests())
+
+    def test_a_drop_is_not_written_to_the_lasting_store(self):
+        self.engine.drop_quest("Say Cheese!", "it led behind the membership wall")
+        self.assertNotIn("Say Cheese!", self.engine.WALLED_QUESTS.keys())
+
+
+class Membership(fakes.EngineTestCase):
+    def setUp(self):
+        super().setUp()
+        self.engine.WALLED_ZONES.learn("WizardCity/WC_Streets/Interiors/WC_Colossus", "a membership wall")
+        self.addCleanup(self.engine.flags.update, member=self.engine.flags["member"])
+        self.addCleanup(self.engine.state.pop, "member_mismatch", None)
+
+    def test_members_skip_no_zone(self):
+        engine = self.engine
+        engine.flags["member"] = False
+        self.assertIn("WizardCity/WC_Streets/Interiors/WC_Colossus", engine.walled_zones())
+        engine.flags["member"] = True
+        self.assertEqual(engine.walled_zones(), [])
+
+    def test_the_game_asking_for_a_membership_wins(self):
+        engine = self.engine
+        engine.flags["member"] = True
+        engine.state["member_mismatch"] = True
+        self.assertIn("WizardCity/WC_Streets/Interiors/WC_Colossus", engine.walled_zones())
+
+
+if __name__ == "__main__":
+    unittest.main()

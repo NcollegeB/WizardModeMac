@@ -492,6 +492,11 @@ struct EnginePanel: View {
                         }
                         .disabled(!session.flags.dialogue || !session.flags.sideQuests).padding(.leading, 38)
                         .help("Does the quests the quest book lists under one world, and switches off a main quest that leads to another. A world picked from the list is where he is taken (the dorm, then the Spiral door) and kept. When none is left, the game's Quest Finder points him to a new one.")
+                        Toggle(isOn: $session.flags.member) {
+                            Text("Account has a membership").font(Theme.body(12.5, .semibold)).foregroundStyle(Theme.ink)
+                        }
+                        .padding(.leading, 38)
+                        .help("On: no area is skipped as behind the membership paywall. Off: at a paywall he presses No Thanks, tells you, and does another quest. If the game asks for a membership anyway, he goes back to skipping and tells you.")
                     }
                     Card(title: "Health", systemImage: nil) {
                         Toggle(isOn: $session.flags.potions) {

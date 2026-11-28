@@ -32,7 +32,7 @@ final class OptionRoundTripTests: XCTestCase {
         let engine = DeimosEngine(layout: .checkout(root), runDirectory: root.appendingPathComponent("run"))
         for start in [EngineFlags(), EngineFlags(questing: false, combat: false, dialogue: false, sideQuests: false, potions: false,
                                                  healthGuard: false, restartFrozenGame: true, teamUpAfterLoss: true, teamUpAlways: false,
-                                                 stayInWorld: true, spellTraining: true, autoEquip: true, smartCombat: false, travelMode: "walk")] {
+                                                 stayInWorld: true, member: true, spellTraining: true, autoEquip: true, smartCombat: false, travelMode: "walk")] {
             let base = try json(start)
             var covered: [String] = []
             for key in base.keys.sorted() {
