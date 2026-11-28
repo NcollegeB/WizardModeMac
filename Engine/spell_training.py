@@ -989,6 +989,15 @@ class Game:
             else:
                 await self.client.teleport(XYZ(float(front[0]), float(front[1]), float(front[2])))
                 await _sleep(1.0)
+                if await self.zone() == zone_before and not await self.near(front):
+                    # The move to the front of the door did not get him there (the rulebook held or
+                    # walked it): a walk "past the door" from anywhere else goes through the walls.
+                    # On 2026-11-27 it took him out of the dorm's walls to (-13336,20899) and
+                    # (-22239,35504). The caller tries again.
+                    with contextlib.suppress(Exception):
+                        import mac_adapter
+                        mac_adapter.trail("walk_through_door_skipped", zone=zone_before, reason="not in front of the door")
+                    return zone_before
                 if await self.zone() == zone_before:
                     dx, dy = spot[0] - front[0], spot[1] - front[1]
                     length = (dx * dx + dy * dy) ** 0.5 or 1.0
@@ -1002,6 +1011,14 @@ class Game:
                 await _sleep(2)  # let the new zone settle before anything else moves the wizard
                 break
         return here
+
+    async def near(self, point) -> bool:
+        """He stands where a teleport to `point` lands (the rulebook's landing_missed)."""
+        import teleport_governor
+        with contextlib.suppress(Exception):
+            here = await self.client.body.position()
+            return ((here.x - point[0]) ** 2 + (here.y - point[1]) ** 2) ** 0.5 <= teleport_governor.limit("landing_missed")
+        return True   # unreadable: walk on, as before
 
     async def visible_windows(self) -> list:
         """Names of the visible top-level windows, to see what is in the way when a click does nothing."""

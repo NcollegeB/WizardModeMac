@@ -55,7 +55,7 @@ class ControlAndStatus(fakes.EngineTestCase):
         self.assertIs(client.use_potions, False)
         self.assertIs(client.buy_potions, False)
         self.assertEqual(engine.settings["travelMode"], other_mode)
-        self.assertEqual(self.mac_adapter.MAX_TELEPORT_HOP, engine.travel.hop_limit())
+        self.assertEqual(engine.travel.mode(), other_mode, "the rulebook reads the mode at every move")
         self.assertEqual([e["mode"] for e in self.events("travel_mode")], [other_mode])
         self.assertEqual(len(self.events("flags")), 1)
 

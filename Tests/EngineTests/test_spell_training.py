@@ -13,6 +13,7 @@ import sys
 import tempfile
 import types
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "Engine"))
 import door_map  # noqa: E402
@@ -962,6 +963,60 @@ class InstalledGameTests(unittest.TestCase):
     def test_ravenwood_to_the_commons_uses_the_doors_own_volume(self):
         route = self.doors.route(RAVENWOOD, COMMONS)
         self.assertEqual(route[0]["spot"][:2], [21.6, -2170.2], "the spot walked live, not the navigator's raw gate")
+
+
+
+class ThroughDoor(unittest.IsolatedAsyncioTestCase):
+    """Game.through_door with a stand-in client: positions, the zone, and what it was asked to do."""
+
+    class Client:
+        def __init__(self, at, moves):
+            self.at, self.moves, self.went = at, moves, []
+
+        async def zone_name(self):
+            return "World/Interiors/Home"
+
+        async def is_loading(self):
+            return False
+
+        async def teleport(self, xyz):
+            self.went.append(("teleport", round(xyz.x), round(xyz.y)))
+            if self.moves:
+                self.at = (xyz.x, xyz.y, xyz.z)
+
+        async def goto(self, x, y):
+            self.went.append(("goto", round(x), round(y)))
+
+        @property
+        def body(self):
+            client = self
+
+            class Body:
+                async def position(self):
+                    return types.SimpleNamespace(x=client.at[0], y=client.at[1], z=client.at[2])
+            return Body()
+
+    async def through(self, client):
+        xyz = lambda x, y, z: types.SimpleNamespace(x=x, y=y, z=z)  # noqa: E731
+        sleep = spell_training._sleep
+        spell_training._sleep = lambda _s: asyncio.sleep(0)
+        try:
+            with unittest.mock.patch.dict(sys.modules, {"wizwalker": types.SimpleNamespace(XYZ=xyz)}):
+                return await spell_training.Game(client).through_door((30, 4, 0), "World/Interiors/Home", front=(30, 300, 0))
+        finally:
+            spell_training._sleep = sleep
+
+    async def test_no_walk_past_the_door_from_anywhere_but_its_front(self):
+        # 2026-11-27: the move to the door's front did not happen, and the walk "past the door"
+        # took him through the dorm's walls to (-13336,20899).
+        client = self.Client((-13336, 20899, 0), moves=False)
+        self.assertEqual(await self.through(client), "World/Interiors/Home")
+        self.assertEqual([kind for kind, *_ in client.went], ["teleport"])
+
+    async def test_from_the_front_he_walks_through(self):
+        client = self.Client((500, 500, 0), moves=True)
+        await self.through(client)
+        self.assertIn("goto", [kind for kind, *_ in client.went])
 
 
 if __name__ == "__main__":
