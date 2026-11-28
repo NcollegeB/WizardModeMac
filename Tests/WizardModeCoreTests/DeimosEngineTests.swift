@@ -170,7 +170,9 @@ final class DeimosEngineTests: XCTestCase {
                                   gameApp: URL(fileURLWithPath: "/Applications/Wizard101.app"))
         let arguments = engine.arguments(flags: EngineFlags(questing: true, combat: true, dialogue: false, sideQuests: true))
         XCTAssertEqual(Array(arguments.prefix(2)), [layout.runner.path, layout.script.path])
-        XCTAssertEqual(arguments.suffix(4), ["--max-minutes", "0", "--questing", "--combat"])
+        // Learning school spells and wearing the best gear are on by default, and live.
+        XCTAssertEqual(arguments.suffix(8), ["--max-minutes", "0", "--questing", "--combat",
+                                             "--spell-training", "--spell-training-live", "--auto-equip", "--auto-equip-live"])
         for (flag, file) in [("--events", engine.eventsFile), ("--stop", engine.stopFile), ("--control", engine.controlFile), ("--status", engine.statusFile), ("--screen-report", engine.screenReportFile)] {
             let index = try XCTUnwrap(arguments.firstIndex(of: flag))
             XCTAssertEqual(arguments[index + 1], file.path)
