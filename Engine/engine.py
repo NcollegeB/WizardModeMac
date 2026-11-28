@@ -111,7 +111,7 @@ from src.utils import (  # noqa: E402
     click_window_by_path, exit_menus, get_window_from_path, is_free, is_visible_by_path,
     override_wiz_install_using_handle,
 )
-from src.paths import potion_shop_base_path  # noqa: E402
+from src.paths import potion_buy_path, potion_fill_all_path, potion_shop_base_path, potion_usage_path  # noqa: E402
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--events", required=True)
@@ -1921,17 +1921,99 @@ _refill_potions = deimos_utils.refill_potions
 # (read from Deimos's own code, places.zones_in, so the route and this check always agree).
 POTION_HUB = next(iter(places.zones_in(_refill_potions)), None)
 
+# What a potion costs. The user, 2026-11-28: "can it not just check to see if gold > price of
+# potions". Deimos never looks: it walks to the vendor with whatever gold he has (13 gold on
+# 2026-11-27, 39 the next morning) and presses Buy until something stops it. The price is not in
+# the game's data files (Root.wad has the vendor's PotionShopBehavior and the shop's strings, no
+# amount); the vendor's window shows it, in costNumber, for the fill picked with Fill One or Fill
+# All (the window's controls, as potion_trip_gave_up listed them on 2026-11-27: fillonepotion,
+# fillallpotions, costNumber, buyAction, exit). So it is read there at every visit and kept for
+# the wizard's level (the learned store "potion-price"). Before a trip his gold (game memory) is
+# held against it, and with less than one potion's price no trip is made; at the vendor each
+# Buy is held against the price on the window the same way. The price goes with his level: one
+# read at a lower level stands until the next visit reads the new one.
+POTION_PRICE = LEARNED.handle("potion-price")
+POTION_FILL_ONE_PATH = potion_shop_base_path + ["fillonepotion"]
+POTION_COST_PATH = potion_shop_base_path + ["costNumber"]
+
+
+class PotionsUnaffordable(Exception):
+    """At the vendor, his gold was less than the price on the window: nothing was bought."""
+
+
+class PotionsNotBought(Exception):
+    """The window showed a price he could pay (or none at all), and Buy brought no potion."""
+
+
+def shown_amount(text) -> int | None:
+    """The amount in a shop label: "<center>1,250</center>" -> 1250. None when it shows none."""
+    found = re.search(r"\d[\d,]*", re.sub(r"<[^>]*>", "", str(text or "")))
+    return int(found.group().replace(",", "")) if found else None
+
+
+def known_potion_price(level) -> int | None:
+    """The least one potion costs at `level`, from the vendor's window. None: never seen yet."""
+    record = POTION_PRICE.read(None)
+    try:
+        price, seen_at = int(record["price"]), int(record["level"])
+    except (TypeError, KeyError, ValueError):
+        return None
+    if price <= 0 or level is None or seen_at > level:
+        return None
+    return price
+
+
+def learn_potion_price(level, price, source):
+    """Keep what one potion costs at `level`. Each visit writes it again, so it stays fresh."""
+    if level is None or price is None or price <= 0:
+        return
+    old = POTION_PRICE.read(None) or {}
+    POTION_PRICE.write({"level": int(level), "price": int(price)})
+    if (old.get("level"), old.get("price")) != (int(level), int(price)):
+        emit("potion_price_seen", level=int(level), price=int(price), source=source)
+
+
+def tell_potions_unaffordable(gold, price, level, where, bought=0):
+    """Log that he could not pay for a potion. The check runs on every questing pass, so the
+    log says it once while he stays short of the same price, and again once he has been able
+    to pay or the price has changed."""
+    if where == "before the trip" and state.get("potions_short") == (level, price):
+        return
+    state["potions_short"] = (level, price)
+    emit("potion_buy_skipped", gold=gold, price=price, level=level, where=where, bought=bought)
+
+
+async def potion_shortfall(client):
+    """(gold, price, level) when his gold is less than the price of one potion last seen at his
+    level or below, else None (he can pay, or no price has been seen yet)."""
+    level = await client.stats.reference_level()
+    price = known_potion_price(level)
+    if price is None:
+        return None
+    gold = await client.stats.current_gold()
+    return (gold, price, level) if gold < price else None
+
 
 async def bounded_refill_potions(client, mark=False, recall=True, original_zone=None):
     if time.time() < state.get("potions_retry_at", 0):
         return
-    # A trip that failed for lack of gold is not repeated until there is clearly more gold.
-    # The amount is kept in a file so a restart of the engine does not forget it.
+    price_known = False
     with contextlib.suppress(Exception):
-        short_at = POTION_MEMORY.read({}).get("gold")
-        if short_at is not None and await client.stats.current_gold() < short_at + POTION_GOLD_STEP:
-            state["potions_retry_at"] = time.time() + 60
+        short = await potion_shortfall(client)
+        if short is not None:
+            tell_potions_unaffordable(*short, where="before the trip")
             return
+        price_known = known_potion_price(await client.stats.reference_level()) is not None
+        if price_known:
+            state["potions_short"] = None
+    # With no price seen yet: a trip that failed for lack of gold is not repeated until there is
+    # clearly more gold. The amount is kept in a file so a restart of the engine does not forget it.
+    if not price_known:
+        with contextlib.suppress(Exception):
+            short_at = POTION_MEMORY.read({}).get("gold")
+            if short_at is not None and await client.stats.current_gold() < short_at + POTION_GOLD_STEP:
+                state["potions_retry_at"] = time.time() + 60
+                return
     before = await client.stats.potion_charge()
     started_in = await client.zone_name()
     if started_in == POTION_HUB:
@@ -1945,13 +2027,23 @@ async def bounded_refill_potions(client, mark=False, recall=True, original_zone=
         emit("potion_trip_done", potions=await client.stats.potion_charge())
         POTION_MEMORY.write(None)
         return
-    except (asyncio.TimeoutError, KeyboardInterrupt) as exc:
+    except PotionsUnaffordable:
+        # Nothing bought, the price was on the window and he is back where the trip began (or
+        # tried). potion_shortfall keeps him from going again until his gold reaches the price;
+        # if the price could not be kept (his level unread), the wait after a failed trip does.
+        POTION_MEMORY.write(None)
+        with contextlib.suppress(Exception):
+            if known_potion_price(await client.stats.reference_level()) is not None:
+                return
+        state["potions_retry_at"] = time.time() + POTION_RETRY_SECONDS
+        return
+    except (asyncio.TimeoutError, KeyboardInterrupt, PotionsNotBought) as exc:
         # buy_potions turns every failure, a cancellation included, into KeyboardInterrupt.
         if asyncio.current_task().cancelling():
             raise asyncio.CancelledError() from None
-        failure = type(exc).__name__
+        failure, detail = type(exc).__name__, str(exc)[:160]
     state["potions_retry_at"] = time.time() + POTION_RETRY_SECONDS
-    seen = {"failure": failure}
+    seen = {"failure": failure, **({"error": detail} if detail else {})}
     with contextlib.suppress(Exception):
         seen.update(potions=await client.stats.potion_charge(), max=await client.stats.potion_max(),
                     gold=await client.stats.current_gold(), zone=await client.zone_name(),
@@ -1988,11 +2080,127 @@ async def recall_to_mark(client, wanted):
 
 
 POTION_BUY_SECONDS = 30  # at the vendor; the walk there is covered by the trip limit
-_buy_potions = deimos_utils.buy_potions
+
+
+async def open_potion_shop(client):
+    """The vendor's window, opened with X as Deimos does (the trip's limit bounds the presses)."""
+    while not await is_visible_by_path(client, potion_shop_base_path):
+        await client.send_key(Keycode.X, 0.1)
+    await asyncio.sleep(0.5)
+
+
+async def close_potion_shop(client):
+    while await is_visible_by_path(client, potion_shop_base_path):
+        await click_window_by_path(client, potion_exit_path, True)
+        await asyncio.sleep(0.125)
+
+
+async def shown_cost(client, fill_path):
+    """Pick a fill (Fill One or Fill All) and read what the window says it costs. None: unread."""
+    await click_window_by_path(client, fill_path, True)
+    await asyncio.sleep(0.25)
+    window = await get_window_from_path(client.root_window, POTION_COST_PATH)
+    return shown_amount(await window.maybe_text()) if window else None
+
+
+async def pick_potion_fill(client, gold, missing, level):
+    """Pick the fill he can pay for, in the open shop: (fill path or None, the price shown).
+
+    Fill All when his gold covers it, else Fill One when it covers one potion, else None. The
+    price of one potion seen on the way is kept for his level. A price the window does not
+    show is no reason to stop: the fill is tried as Deimos does, and the potion count tells."""
+    cost_all = await shown_cost(client, potion_fill_all_path)
+    if missing <= 1:
+        learn_potion_price(level, cost_all, "shop")
+    if cost_all is None or gold >= cost_all:
+        return potion_fill_all_path, cost_all
+    cost_one = cost_all if missing <= 1 else await shown_cost(client, POTION_FILL_ONE_PATH)
+    learn_potion_price(level, cost_one, "shop")
+    if cost_one is None or gold >= cost_one:
+        return POTION_FILL_ONE_PATH, cost_one
+    return None, cost_one
+
+
+async def checked_buy_potions(client, recall=True, original_zone=None):
+    """Deimos's buy_potions (fill the bottle, drink one there, fill it again, then Recall), with
+    his gold held against the price on the vendor's window before every Buy.
+
+    He buys what he can pay for, all the missing potions or one at a time, and stops when he
+    cannot pay for the next one. Deimos pressed Fill All and Buy until the count went up, which
+    without the gold it never does (2026-11-27 18:04: two potions bought, one drunk, and Buy
+    pressed for the rest of the trip's two minutes with 13 gold). Having bought none he still
+    recalls, then raises PotionsUnaffordable."""
+    await asyncio.sleep(1.0)
+    maximum = await client.stats.potion_max()
+    level = await client.stats.reference_level()
+    bought, short = 0.0, None
+    for round_ in range(2):
+        while short is None and await client.stats.potion_charge() < maximum:
+            charge, gold = await client.stats.potion_charge(), await client.stats.current_gold()
+            await open_potion_shop(client)
+            fill, cost = await pick_potion_fill(client, gold, maximum - charge, level)
+            if fill is None:
+                await close_potion_shop(client)
+                short = (gold, cost)
+                tell_potions_unaffordable(gold, cost, level, where="at the vendor", bought=round(bought, 2))
+                break
+            await click_window_by_path(client, potion_buy_path, True)
+            await asyncio.sleep(0.25)
+            await close_potion_shop(client)
+            after = await client.stats.potion_charge()
+            if after <= charge:
+                if not bought:
+                    raise PotionsNotBought(f"{gold} gold, {cost} shown, {charge} potions before and after")
+                short = (gold, cost)   # he keeps the ones bought before; Buy brought no more
+                break
+            bought += after - charge
+            spent = gold - await client.stats.current_gold()   # what each potion cost him
+            if spent > 0 and float(after - charge).is_integer():
+                learn_potion_price(level, spent // int(after - charge), "spent")
+            await asyncio.sleep(0.5)
+        if round_ == 1 or await client.stats.potion_charge() < 1:
+            break
+        # As Deimos does: drink one at the vendor, then fill the bottle again. One he could not
+        # buy back is drunk only if he needs it (health or mana short of where the guard lets go).
+        price = known_potion_price(level)
+        refill = short is None and (price is None or await client.stats.current_gold() >= price)
+        if refill or not vitals_restored(*await vitals(client)):
+            await click_window_by_path(client, potion_usage_path, True)
+            await asyncio.sleep(3.0)
+        if not refill:
+            break
+    if recall:
+        await recall_after_buying(client, original_zone)
+    if not bought and short is not None:
+        raise PotionsUnaffordable(*short)
+
+
+async def recall_after_buying(client, original_zone, tries=3):
+    """The end of Deimos's buy_potions: Recall (Page Up) to the mark the trip set, unless the
+    trip never left `original_zone`. Deimos presses until the zone changes; here `tries` times."""
+    zone = await client.zone_name()
+    if original_zone == zone:
+        return
+    for _ in range(tries):
+        await client.send_key(Keycode.PAGE_UP, 0.1)
+        await client.send_key(Keycode.PAGE_UP, 0.1)
+        try:
+            await deimos_utils.safe_wait_for_zone_change(client, name=zone, handle_hooks_if_needed=True)
+            return
+        except Exception:  # noqa: BLE001  (Deimos retries on LoadingScreenNotFound)
+            continue
+    emit("potion_trip_recall_failed", zone=zone, wanted=original_zone)
 
 
 async def bounded_buy_potions(client, recall=True, original_zone=None):
-    await asyncio.wait_for(_buy_potions(client, recall, original_zone=original_zone), POTION_BUY_SECONDS)
+    try:
+        await asyncio.wait_for(checked_buy_potions(client, recall, original_zone=original_zone), POTION_BUY_SECONDS)
+    except (PotionsUnaffordable, PotionsNotBought, asyncio.TimeoutError, asyncio.CancelledError):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        # As Deimos's buy_potions does with any failure at the vendor: the trip ends, and
+        # bounded_refill_potions logs it as one that gave up.
+        raise PotionsNotBought(f"{type(exc).__name__}: {exc}") from exc
 
 
 deimos_utils.buy_potions = bounded_buy_potions

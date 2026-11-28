@@ -110,6 +110,8 @@ STORES = {spec.name: spec for spec in (
          "the world a dialogue took him out of, until he is back"),
     Spec("potion-backoff", "wizard", "record", 1 * DAY, None, "potion-backoff.json",
          "the gold he had when a potion trip failed for lack of it"),
+    Spec("potion-price", "wizard", "record", 7 * DAY, None, None,
+         "what one potion cost at the vendor's window, and at which level"),
     Spec("places", "wizard", "record", None, None, "places.json",
          "his home and its way out, the hubs and the wisps seen in each zone (places.py)"),
     # The game's map, the same for every wizard.
