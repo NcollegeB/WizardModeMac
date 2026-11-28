@@ -40,10 +40,11 @@ third or later teleport in 30 s. Spacing did not help: hops 3.3 s apart lost 5 o
 6.2 s apart 3 of 97. What helps is fewer teleports, and walking (about 550 units/s) is faster
 than any chain. So:
 
-- the budget is `budget` = 2 teleports in 30 s, and any hold longer than `travel_walk` (the zone
-  clock, the gap after a long jump, the budget, the travel budget) is walked where walking can go;
-- in Teleport mode a move that one jump cannot make now is walked first; hops follow only
-  where the walk did not get there;
+- the budget is `budget` = 2 teleports in 30 s;
+- Teleport mode makes one jump per move, never a chain: a hold is waited out, then he jumps
+  (beyond jump_reach, to the farthest point of the route in reach, then on). A first version
+  walked instead of waiting, and walking took him past mobs into fights a jump would have
+  skipped (the user, 2026-11-28). Short hops mode still walks a hold longer than `travel_walk`;
 - no teleport for `duel_quiet` seconds after a duel ends.
 
 How it fits together. mac_adapter installs one wrapper as `Client.teleport`. Every call (Deimos's
@@ -77,8 +78,7 @@ LIMITS = {
     "jump_reach": Limit(10000.0, "units", "Teleport mode's one jump. Measured on the live client 2026-11-22: about 12,000 is "
                         "accepted and 16,000 or more is silently undone; a 12,000-unit jump then lost the client in Triton "
                         "Avenue (2026-11-25, PR #25), so there is no slack above this any more."),
-    "hop_reach": Limit(1500.0, "units", "Every hop of a chain, in every mode (Teleport mode chains only where a walk did not "
-                       "get there). probe_travel.py in the Commons, 2026-11-25: 131 "
+    "hop_reach": Limit(1500.0, "units", "Every hop of a chain (Short hops and Walk mode; Teleport mode makes one jump). probe_travel.py in the Commons, 2026-11-25: 131 "
                        "hops of 1,500, 3 s apart, no client lost. Chains of longer hops lost it again and again: two ~9,900 "
                        "3 s apart (2026-11-26 01:30Z, 07:43Z), five ~4,900 4.3 s apart (08:03Z), and in the soak of PR #41 "
                        "a 4,950 hop then a jump 5 s later (18:08Z) and three ~4,900 hops 4.3 s apart (18:18Z)."),
@@ -144,27 +144,27 @@ LIMITS = {
                              "body'). In the second Teleport-mode soak of PR #41 (2026-11-26): a 2,985-unit jump 4 s after a "
                              "4,176 one, refused 9 s later, client lost (21:20Z); a 399 jump 3 s after a 3,815 one, then a hop, "
                              "client lost (20:23Z)."),
-    "long_jump_every": Limit(60.0, "seconds", "At most one long jump in this time; meanwhile a move is walked in Teleport mode "
-                             "and goes in short hops in Short hops mode, and a last jump goes at most hop_reach (21:20Z in the second soak: 2,985 4 s after 4,176). Every "
+    "long_jump_every": Limit(60.0, "seconds", "At most one long jump in this time; meanwhile Teleport mode waits for it, a move "
+                             "in Short hops mode goes in short hops, and a last jump goes at most hop_reach (21:20Z in the second soak: 2,985 4 s after 4,176). Every "
                              "client lost in the Teleport-mode soak of PR #41 (2026-11-26, 6 in 3 h) came after two or more "
                              "jumps of 3,600 to 9,900 units within 30 s: 8,367 and 8,524 26 s apart (17:26Z), 6,367, 8,348 "
                              "and 8,524 within 60 s (17:42Z), 8,582 then a 4,950 hop 17 s later (18:08Z), eight of 3,600 to "
                              "8,500 in 70 s (18:18Z). So did 10:46Z: 4,800-unit jumps every 8.6 s."),
-    "budget": Limit(2.0, "teleports", "At most this many teleports in any budget_window; a longer wait than travel_walk "
-                    "is walked. Of the 37 client losses traced on 2026-11-26/27, 31 came within 10 s of a teleport, and 23 of "
+    "budget": Limit(2.0, "teleports", "At most this many teleports in any budget_window. Of the 37 client losses traced on 2026-11-26/27, 31 came within 10 s of a teleport, and 23 of "
                     "those were the third or later teleport in 30 s (16 the fourth or later): chains of hops at their 3rd to 6th "
                     "hop (2026-11-27 10:46Z, 11:01Z, 11:35Z; 2026-11-26 20:32Z, 20:59Z), seven short teleports in 30 s (07:57Z). "
                     "It was 6, and chains 6.2 s apart still lost 3 clients in 97 hops in one hour (2026-11-27)."),
     "budget_window": Limit(30.0, "seconds", "The window the budget counts over."),
-    "travel_budget": Limit(12000.0, "units", "At most this many units teleported in any travel_window. A move that would go "
-                           "over is walked (in Short hops mode, hops), and a hop that would go over is walked or waits. The jump refused before the loss in the "
+    "travel_budget": Limit(12000.0, "units", "At most this many units teleported in any travel_window. A jump that would go "
+                           "over waits (Teleport mode), a move in Short hops mode goes in hops, and a hop that would go over is walked or waits. The jump refused before the loss in the "
                            "1-hour Teleport soak of PR #41 (2026-11-27 07:08Z, 9,476 units) came straight after nine hops: "
                            "21,600 units in 60 s. The refused jumps before the 17:42Z and 18:08Z losses (2026-11-26) ended about "
                            "23,000 units in 60 s and 20,400 in 22 s. Two hops and a 9,230 jump, 11,700 units in 14 s, landed "
                            "(2026-11-27 07:07Z)."),
     "travel_window": Limit(60.0, "seconds", "The window the travel budget counts over."),
-    "travel_walk": Limit(6.0, "seconds", "A hold on teleports longer than this (the zone clock, the gap after a long jump, "
-                         "the budget, the travel budget) is walked instead, along the zone's paths. Walking covered about 550 "
+    "travel_walk": Limit(6.0, "seconds", "In Short hops mode a hold on teleports longer than this (the zone clock, the gap "
+                         "after a long jump, the budget, the travel budget) is walked instead, along the zone's paths; Teleport "
+                         "mode waits it out (walking took him into fights a jump would have skipped, 2026-11-28). Walking covered about 550 "
                          "units/s in the second soak's trail (2026-11-26 20:26Z, Triton Avenue), faster than any chain of hops "
                          "(about 220 units/s at hop_gap), and the probe of 2026-11-25 lost no client in 55 walked routes. In the "
                          "first 20 s of a zone a walk gets farther than waiting and then jumping: the first jump in a zone, 25 "
@@ -472,7 +472,6 @@ SKIP, WAIT, BLOCKED, DONE, STEP, WALK, MAP, LAND, WALK_IN, HOP, JUMP, TOO_FAR = 
     "skip", "wait", "blocked", "done", "step", "walk", "map", "land", "walk in", "hop", "jump", "too far")
 MOVES = (STEP, WALK, LAND, WALK_IN, HOP, JUMP)   # the steps that move him
 TRAVELLED = "the last minute's teleports went far enough"
-ONE_JUMP = "one jump cannot go there now"
 WALK_ENDED = ("arrived", "interrupted", "scene")   # a walk outcome after which nothing is left to do
 PURPOSES = ("move", "door", "landing", "hop over")
 
@@ -617,8 +616,10 @@ def _choose(facts, target, purpose, mode, ledger, now, attempt) -> Step:
     if failures >= limit("target_failures"):
         return Step(BLOCKED, "refused there lately", limit("blocked_pause"), count=failures)
     seconds, why = ledger.wait_before_teleport(now)
-    if seconds > limit("travel_walk") and not lift:
-        # A long hold (the zone clock, the gap after a long jump, the budget) is walked.
+    if seconds > limit("travel_walk") and not lift and mode != "jump":
+        # Short hops: a long hold (the zone clock, the gap after a long jump, the budget) is
+        # walked. Teleport mode waits it out and jumps: walking took him past mobs and into
+        # fights a jump would have skipped (the user, 2026-11-28).
         return _walk_or_wait(facts, purpose, attempt, seconds, why)
     if facts.scene:
         attempt.scene_since = now if attempt.scene_since is None else attempt.scene_since
@@ -632,19 +633,15 @@ def _choose(facts, target, purpose, mode, ledger, now, attempt) -> Step:
         seconds, why = limit("duel_quiet") - facts.duel_quiet, "a duel ended only now"
     if seconds > 0:
         return Step(WAIT, why, seconds)
-    # One long jump a minute: until then a move is walked (Teleport mode) or goes in short hops.
+    if mode == "jump":
+        return _one_jump(facts, target, purpose, ledger, now, attempt)
+    # One long jump a minute: until then a move goes in short hops.
     single, final = reach(mode), final_reach(mode)
     long_wait = ledger.long_jump_left(now)
     room = ledger.travel_room(now)
     if long_wait > 0 or distance > room:
         single, final = min(single, limit("hop_reach")), min(final, limit("hop_reach"))
-    if (mode == "jump" and distance > single and attempt.walk is None and purpose in ("move", "landing")
-            and not lift and not facts.indoors and not facts.walking):
-        # Teleport mode makes one jump; what one jump cannot make now is walked, not hopped.
-        return Step(WALK, ONE_JUMP, avoid_doors=True)
-    # A chain: in Teleport mode only where the walk did not get there and one jump never could.
-    chain = distance > single and (mode != "jump" or distance > limit("jump_reach"))
-    if chain and attempt.hops < limit("chain_most") and not attempt.hop_off and not attempt.no_hop:
+    if distance > single and attempt.hops < limit("chain_most") and not attempt.hop_off and not attempt.no_hop:
         if attempt.zone_map is None:
             return Step(MAP)
         if attempt.assessed != attempt.hops:
@@ -677,6 +674,42 @@ def _choose(facts, target, purpose, mode, ledger, now, attempt) -> Step:
     if distance > room:
         return _walk_or_wait(facts, purpose, attempt, ledger.travel_wait(now, distance), TRAVELLED)
     return Step(JUMP, point=target)
+
+
+def _one_jump(facts, target, purpose, ledger, now, attempt):
+    """Teleport mode, once no rule holds a teleport: one jump onto the target, never a chain of
+    short hops (chains lost the client at their 3rd to 5th hop, 2026-11-27). A jump over
+    hop_reach in the long-jump minute, or one the travel budget cannot take, waits for it. A
+    target beyond jump_reach is reached by a jump to the farthest point of the walking route
+    within it, and after the long-jump minute the jump onto the target."""
+    here = facts.here
+    if attempt.hop_off:
+        return Step(DONE, "the jump on the way did not land")
+    point, kind = target, JUMP
+    if flat(here, target) > limit("jump_reach"):
+        if attempt.zone_map is None:
+            return Step(MAP)
+        point, kind = plan_hop(here, target, attempt.zone_map, limit("jump_reach"), attempt.been + [here]), HOP
+        failures = ledger.failures_at(point, now) if point is not None else 0
+        if failures:
+            # The same point on the way did not take him lately: not again (2026-11-26 10:56Z,
+            # the same hop refused six times in 25 s, and the client was lost).
+            return Step(BLOCKED, "the jump on the way failed there lately", limit("blocked_pause"), count=failures)
+        if point is None:
+            if attempt.walk in WALK_ENDED:
+                return Step(DONE, "walked")
+            if attempt.walk is None and purpose in ("move", "landing") and not facts.indoors and not facts.walking:
+                return Step(WALK, "no jump gets closer", avoid_doors=True)
+            return Step(TOO_FAR, f"{round(flat(here, target))} units, more than {round(limit('jump_reach'))}")
+    length = flat(here, point)
+    long_wait = ledger.long_jump_left(now)
+    if length > limit("hop_reach") and long_wait > 0:
+        return Step(WAIT, "a long jump was made only now", long_wait)
+    if length > ledger.travel_room(now):
+        return Step(WAIT, TRAVELLED, ledger.travel_wait(now, length))
+    if kind == HOP:
+        attempt.been.append(here)
+    return Step(kind, point=point)
 
 
 def _walk_or_wait(facts, purpose, attempt, seconds, why):

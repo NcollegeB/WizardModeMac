@@ -5,9 +5,10 @@ teleporting"). Teleporting is what they prefer; walking is there for when telepo
 cost too many clients.
 
 - "jump": one teleport straight onto the target, up to the rulebook's jump_reach; the
-          server undoes longer ones, so they are refused before they are made. What one jump
-          cannot make now (too far, or a rule holds it) is walked, and hops only where the
-          walk did not get there: chains lost the client at their 3rd to 5th hop (2026-11-27).
+          server undoes longer ones, so they are refused before they are made. When a rule
+          holds the jump he waits for it, never a chain of hops (chains lost the client at their
+          3rd to 5th hop, 2026-11-27) and never a walk instead (walks led him into fights,
+          2026-11-28); a goal beyond one jump is reached in jumps a minute apart.
 - "hops": teleports of at most hop_reach along the zone's walking route, never back to a
           place the same move has been, the last one onto the target; what the hops cannot
           get closer to is walked.
