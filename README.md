@@ -12,7 +12,7 @@ WizardModeMac runs the actual Deimos v3.14.1 engine (teleport, quest targeting, 
 | Auto Questing | Verified live in the background with Deimos's teleport: several Unicorn Way objectives in one unattended run. Keeps going past Wizard City (Krokotopia and on) until the game asks for a membership or crowns for an area; never uses the Spiral door itself. |
 | Auto Dialogue | Verified live in the background, including accepting quests from NPCs. |
 | Health | Deimos's wisp and potion logic, plus a guard that rests below 70% health. |
-| Auto equip | Not in Deimos, off by default with a dry run first: wears the best gear the wizard already owns, damage first. Verified live. See [Docs/Auto-Equip.md](Docs/Auto-Equip.md). |
+| Auto equip | Not in Deimos, on by default: wears the best gear the wizard already owns, damage first. Verified live. See [Docs/Auto-Equip.md](Docs/Auto-Equip.md). |
 | App window | A glossy "Aero"-style window: clear OFF/ON buttons for every option (they apply at once), a status panel with zone, quest, health, level and mana, Start and Stop, and a live activity log. |
 | Activity log | Shows what the bot does as it happens: moves and teleports, casts and combat plans, quest steps, health trips, and every key, click and hook it sends to the game. It reads the engine's `run/actions.log` and `run/events.jsonl` (nothing else), folds repeats, filters by kind, searches, and scrolls by itself until you scroll up to read. |
 

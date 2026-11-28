@@ -2,7 +2,7 @@
 
 Not in Deimos. When it is on, the engine keeps the wizard in the best gear he already owns: whenever the backpack's contents or his level change, it compares every hat, robe, pair of boots, wand, athame, amulet and ring he carries with what he wears, and puts on anything that is clearly better.
 
-It is off by default and starts as a dry run that only reports what it would put on. In the app: **Wear the best gear in the backpack**, with **Dry run** under it. From a terminal: `--engine-start autoEquip=on` (dry run) or `autoEquip=on autoEquipDryRun=off`.
+It is on by default (since 2026-11-28; settings saved before then have it turned on once, and an off chosen after that stays off). In the app: **Wear the best gear**. From a terminal, `--engine-start` has it on, and `--engine-start autoEquip=off` leaves it off.
 
 ## What it will and will not do
 
