@@ -480,6 +480,54 @@ class Stranded(Scenario):
         self.assertEqual(len(self.events("last_resort_exhausted")), 1)
         self.assertFalse(engine.quest_holds.active(), "questing is never left held")
 
+    def test_a_relog_is_judged_once_he_is_back_in_the_world(self):
+        # 2026-11-28 21:21Z: judged 9 s in, with no zone yet; the dorm button's wait then took the
+        # login for the home teleport and learned the Commons as his home.
+        engine, where = self.engine, self.where
+        where.update(zone=HUB, at=fakes.XYZ(-84, 1412, 0))
+        client = self.standing()
+        reads = {"left": 0}
+
+        async def zone_name():
+            if reads["left"] > 0:
+                reads["left"] -= 1
+                return ""
+            return where["zone"]
+        client.zone_name = zone_name
+
+        async def relog(_client):
+            reads["left"] = 4   # the character screen and the loading screen
+        go_to_dorm = mock.AsyncMock()
+        with self.map_reads({HUB: 20.0}), mock.patch.object(engine, "at_home", lambda zone: False), \
+                mock.patch.object(engine, "go_to_dorm", go_to_dorm), \
+                mock.patch.object(engine.deimos_utils, "logout_and_in", relog, create=True):
+            self.assertTrue(self.run_async(engine.take_last_resort(client, "8 teleports in a row left him where he stood",
+                                                                   "dead_moves")))
+        self.assertEqual([(rung, ok) for _, rung, ok in engine.LAST_RESORT["history"]], [("relog", True)])
+        go_to_dorm.assert_not_awaited()
+
+    def test_the_dorm_button_learns_no_home_from_a_login(self):
+        engine, where = self.engine, self.where
+        where.update(zone="", at=fakes.XYZ(0, 0, 0))
+        client = self.standing()
+        learned = mock.Mock()
+
+        async def click(*_args, **_kwargs):
+            where.update(zone=HUB)   # the login ends; no home teleport happened
+        with mock.patch.object(engine, "click_window_by_path", click), mock.patch.object(engine, "note_home", learned):
+            self.run_async(engine.go_to_dorm(client, 100, why="last_resort_dorm"))
+        learned.assert_not_called()
+
+    def test_landings_are_remembered_per_zone_on_a_coarse_grid(self):
+        adapter = self.mac_adapter
+        store = self.engine.state_store.Store(None).handle("teleport-landings")
+        with mock.patch.dict(adapter._landings, {"store": store}):
+            adapter.remember_landing(HUB, fakes.XYZ(1234, -567, 0))
+            adapter.remember_landing(HUB, fakes.XYZ(1210, -590, 0))   # the same square
+            adapter.remember_landing(STREET, fakes.XYZ(10, 10, 0))
+            self.assertEqual(adapter.landings_in(HUB), [(1200, -600)])
+            self.assertEqual(adapter.landings_in(STREET), [(0, 0)])
+
     def test_the_rulebook_reads_how_far_the_target_is_from_the_zones_map(self):
         client = self.standing()
         room = [fakes.XYZ(x, y, 0) for x in (-600, 0, 600) for y in (-600, 0, 600)]

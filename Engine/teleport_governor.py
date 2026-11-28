@@ -227,6 +227,12 @@ LIMITS = {
     "pulled_back_from": Limit(600.0, "units", "...and farther than this from where it aimed: the game pulled it back "
                               "(2026-11-26, The Commons' smith: landed back where it started)."),
     "outcome_window": Limit(30.0, "seconds", "A jump is checked for a pull-back at the next move within this long."),
+    "pulled_back_reach": Limit(0.5, "of its length", "After the game pulls back a jump longer than hop_reach, Teleport mode's jumps "
+                               "in that zone go at most this share of its length (never under hop_reach)... In the Teleport test "
+                               "of 2026-11-28 (21:15-21:36Z) every long jump across the Commons toward Cyclops Lane was pulled back, "
+                               "the same jump was made again after each cool-down, and he made no progress for 20 minutes."),
+    "reach_cut_seconds": Limit(600.0, "seconds", "...for this long after the last pull-back there. A jump of hop_reach or less "
+                               "pulled back in that time makes walking necessary: Teleport mode walks during the cool-down."),
     "lost_window": Limit(10.0, "seconds", "A client lost within this long of a teleport is counted against that teleport."),
     # --- zone doors: land short and walk in ----------------------------------------------------
     "door_stop_short": Limit(450.0, "units", "A jump toward a zone door lands about this far short of it and he walks in. Landing "
@@ -236,6 +242,16 @@ LIMITS = {
     "landing_farthest": Limit(900.0, "units", "...and at most this far (a point on the straight line can hang over nothing: near "
                               "the Nightside gate it put him in the clouds off the edge of the Commons, 2026-11-25)..."),
     "landing_rise": Limit(300.0, "units", "...and within this height of the door."),
+    "landing_side": Limit(60.0, "degrees", "...and on his side of it: within this angle of the line from the door back to him, "
+                          "when the zone has no walking route to the door (with one, the landing is a point of that route). "
+                          "On 2026-11-28 (21:17-21:35Z) the point picked for the Cyclops Lane door of the Commons lay 536 units "
+                          "past it, behind the gate: 15 jumps there, from 5,800 and from 4,000 units, were all put back."),
+    "landed_swap": Limit(500.0, "units", "A hop goes to a point he has landed on before instead when one lies this close to "
+                         "the planned one (and no more than half of this farther from the target)."),
+    "landing_cell": Limit(100.0, "units", "Landings are remembered one per square of this size and zone (state_store's "
+                          "teleport-landings), enough to tell the walkable points the game has taken him to."),
+    "landed_near": Limit(150.0, "units", "A point this close to one he has landed on before counts as tried and good: landings "
+                         "and hops prefer such points (the user, 2026-11-28: map the area and hop more precisely)."),
     "landing_settle": Limit(1.0, "seconds", "Wait this long after the landing jump before checking where he is."),
     "landing_missed": Limit(400.0, "units", "A landing farther than this from where it aimed did not land: no walk in."),
     "door_kept_out": Limit(250.0, "units", "Still this far from the door after walking in: the door kept him out."),
@@ -306,6 +322,8 @@ class Ledger:
         self.cool_from, self.cool_why = -1e18, None
         self.failures = {}                   # target cell -> (count, when), in failures_zone
         self.failures_zone = None
+        self.reach_cut = {}                  # zone -> (reach, when): Teleport mode's shorter jumps after pull-backs
+        self.pulled_short = {}               # zone -> when a jump of hop_reach or less was pulled back
         self.expected = None                 # the last jump, to check where it left him
         self.refusals = 0
         self.outcomes = collections.Counter()
@@ -406,13 +424,35 @@ class Ledger:
         if target is not None:
             self.failed(target, now)
 
-    def pulled_back(self, target, now):
+    def pulled_back(self, target, now, length=0.0, zone=None):
+        """The game put him back where a jump of `length` started. In that zone, Teleport mode's
+        jumps are cut short for a while (jump_reach_in); one no longer than hop_reach pulled back
+        makes walking necessary (walk_needed)."""
         self.outcomes["pulled back"] += 1
         self.cool_from, self.cool_why = now, "a jump was pulled back"
         self.failed(target, now)
+        zone = zone or self.zone
+        if not zone or length <= 0:
+            return
+        if length > limit("hop_reach") * 1.05:
+            shorter = min(self.jump_reach_in(zone, now), length) * limit("pulled_back_reach")
+            self.reach_cut[zone] = (max(limit("hop_reach"), shorter), now)
+        else:
+            self.pulled_short[zone] = now
+
+    def jump_reach_in(self, zone, now) -> float:
+        """Teleport mode's longest jump in `zone` now: jump_reach, or less after pull-backs there."""
+        cut = self.reach_cut.get(zone)
+        if cut is None or now - cut[1] >= limit("reach_cut_seconds"):
+            return limit("jump_reach")
+        return cut[0]
+
+    def walk_needed(self, zone, now) -> bool:
+        """Even a jump of hop_reach was pulled back in `zone` lately: only walking gets on."""
+        return now - self.pulled_short.get(zone, -1e18) < limit("reach_cut_seconds")
 
     def expect(self, start, target, zone, now):
-        self.expected = {"start": start, "target": target, "zone": zone, "at": now}
+        self.expected = {"start": start, "target": target, "zone": zone, "at": now, "zone_age": now - self.zone_since}
 
     def check_jump(self, here, zone, now):
         """Where the last jump left him, judged now: "landed", "pulled back" (also starts the
@@ -422,7 +462,7 @@ class Ledger:
         if jump is None or here is None or zone != jump["zone"] or now - jump["at"] > limit("outcome_window"):
             return None
         if flat(here, jump["start"]) <= limit("pulled_back_start") and flat(here, jump["target"]) > limit("pulled_back_from"):
-            self.pulled_back(jump["target"], now)
+            self.pulled_back(jump["target"], now, length=flat(jump["start"], jump["target"]), zone=jump["zone"])
             return "pulled back"
         outcome = "landed" if flat(here, jump["target"]) <= limit("landed_within") else "moved on"
         self.outcomes[outcome] += 1
@@ -471,6 +511,7 @@ class Facts:
 class ZoneMap:
     vertices: list = field(default_factory=list)
     graph: object = None
+    landed: list = field(default_factory=list)   # (x, y) of points of this zone he has landed on before
 
 
 @dataclass
@@ -533,11 +574,22 @@ def plan_hop(here, target, zone_map, most, been=()):
     if zone_map.graph is not None:
         hop = travel.route_hop(zone_map.graph, here, target, most, avoid=lambda v: not fresh(v))
         if hop is not None and flat(here, hop) >= limit("hop_shortest"):
-            return hop
+            return _tried_point_near(hop, here, target, zone_map, most, fresh) or hop
     remaining = flat(here, target)
     closer = [v for v in vertices if flat(here, v) <= most and flat(v, target) < remaining - limit("hop_progress")
               and fresh(v)]
     return min(closer, key=lambda v: flat(v, target)) if closer else None
+
+
+def _tried_point_near(hop, here, target, zone_map, most, fresh):
+    """A point he has landed on before, close to the planned hop and no farther from the target:
+    hops go to places the game has taken him to (the user, 2026-11-28: hop more precisely)."""
+    if not zone_map.landed:
+        return None
+    left = flat(hop, target)
+    tried = [v for v in zone_map.vertices if landed_before(v, zone_map.landed) and flat(v, hop) <= limit("landed_swap")
+             and flat(here, v) <= most and flat(v, target) <= left + limit("landed_swap") / 2 and fresh(v)]
+    return min(tried, key=lambda v: flat(v, target)) if tried else None
 
 
 def clear_of(xyz, spots) -> bool:
@@ -557,28 +609,48 @@ def beside_refusals(target, spots, zone_map):
     return best[1] if best is not None else None
 
 
+def landed_before(v, landed) -> bool:
+    """He has landed within landed_near of v before (the zone's remembered landings)."""
+    return any(math.hypot(v.x - x, v.y - y) <= limit("landed_near") for x, y in landed)
+
+
+def on_his_side(v, here, door) -> bool:
+    """v lies on the side of the door he comes from (landing_side), not past it."""
+    dx, dy, vx, vy = here.x - door.x, here.y - door.y, v.x - door.x, v.y - door.y
+    span, away = math.hypot(dx, dy), math.hypot(vx, vy)
+    if span < 1.0 or away < 1.0:
+        return True
+    return (dx * vx + dy * vy) / (span * away) >= math.cos(math.radians(limit("landing_side")))
+
+
 def landing_point(here, door, zone_map, point=None, avoid=()):
-    """Where to land before walking into a door: the zone's walkable point nearest to
-    door_stop_short away from the door (landing_nearest to landing_farthest from it, within
-    landing_rise in height), else the point door_stop_short short of it on the straight line.
-    `point` builds a point (wizwalker's XYZ); by default the door's own type. With `avoid`
-    (remembered refusals, x and y), a point clear of them comes first (clear_of)."""
-    if avoid:
-        clear = ZoneMap([v for v in (zone_map.vertices if zone_map else []) if clear_of(v, avoid)])
-        if clear.vertices:
-            found = landing_point(here, door, clear, point)
-            if clear_of(found, avoid):
-                return found
+    """Where to land before walking into a door: a walkable point of the zone landing_nearest to
+    landing_farthest from it, within landing_rise in height, nearest to door_stop_short away and
+    on his side of it: a point of the walking route there when the zone has one (travel.approach),
+    else one within landing_side of the line back to him. A point he has landed on before comes
+    first. Else the point door_stop_short short of the door on the straight line. `point` builds
+    a point (wizwalker's XYZ); by default the door's own type. With `avoid` (remembered refusals,
+    x and y), a point clear of them comes first (clear_of)."""
+    vertices = zone_map.vertices if zone_map else []
+    landed = zone_map.landed if zone_map else []
+
+    def fits(v, farthest):
+        return limit("landing_nearest") <= flat(v, door) <= farthest and abs(v.z - door.z) < limit("landing_rise")
+
+    # With refusals in front of the door, a clear point farther back, up to refused_last_steps.
+    farthest = max(limit("landing_farthest"), limit("refused_last_steps")) if avoid else limit("landing_farthest")
+    route = travel.approach(zone_map.graph, here, door, farthest) if zone_map and zone_map.graph is not None else []
+    side = [v for v in vertices if fits(v, farthest) and on_his_side(v, here, door)]
+    pools = []
+    for candidates in (route, side):
+        if avoid:
+            pools.append([v for v in candidates if fits(v, farthest) and clear_of(v, avoid)])
+    for candidates in (route, side):
+        pools.append([v for v in candidates if fits(v, limit("landing_farthest"))])
+    for pool in pools:
+        if pool:
+            return min(pool, key=lambda v: (not landed_before(v, landed), abs(flat(v, door) - limit("door_stop_short"))))
     make = point or type(door)
-    best = None
-    for v in (zone_map.vertices if zone_map else []):
-        away = flat(v, door)
-        if limit("landing_nearest") <= away <= limit("landing_farthest") and abs(v.z - door.z) < limit("landing_rise"):
-            score = abs(away - limit("door_stop_short"))
-            if best is None or score < best[0]:
-                best = (score, v)
-    if best is not None:
-        return best[1]
     span = max(flat(here, door), 1.0)
     part = (span - limit("door_stop_short")) / span
     return make(here.x + (door.x - here.x) * part, here.y + (door.y - here.y) * part, door.z)
@@ -644,7 +716,8 @@ def _choose(facts, target, purpose, mode, ledger, now, attempt) -> Step:
     if cooling > 0:
         if attempt.walk in WALK_ENDED:
             return Step(DONE, "walked")
-        if mode != "jump" and attempt.walk is None and not lift and not facts.indoors and not facts.walking:
+        if ((mode != "jump" or ledger.walk_needed(facts.zone, now)) and attempt.walk is None and not lift
+                and not facts.indoors and not facts.walking):
             return Step(WALK, "cool-down", avoid_doors=True)
         return Step(WAIT, ledger.cool_why or "cool-down", cooling)
 
@@ -772,10 +845,11 @@ def _one_jump(facts, target, purpose, ledger, now, attempt):
     if attempt.hop_off:
         return Step(DONE, "the jump on the way did not land")
     point, kind = target, JUMP
-    if flat(here, target) > limit("jump_reach"):
+    reach = ledger.jump_reach_in(facts.zone, now)   # shorter after pull-backs in this zone
+    if flat(here, target) > reach:
         if attempt.zone_map is None:
             return Step(MAP)
-        point, kind = plan_hop(here, target, attempt.zone_map, limit("jump_reach"), attempt.been + [here]), HOP
+        point, kind = plan_hop(here, target, attempt.zone_map, reach, attempt.been + [here]), HOP
         failures = ledger.failures_at(point, now) if point is not None else 0
         if failures:
             # The same point on the way did not take him lately: not again (2026-11-26 10:56Z,
@@ -786,7 +860,7 @@ def _one_jump(facts, target, purpose, ledger, now, attempt):
                 return Step(DONE, "walked")
             if attempt.walk is None and purpose in ("move", "landing") and not facts.indoors and not facts.walking:
                 return Step(WALK, "no jump gets closer", avoid_doors=True)
-            return Step(TOO_FAR, f"{round(flat(here, target))} units, more than {round(limit('jump_reach'))}")
+            return Step(TOO_FAR, f"{round(flat(here, target))} units, more than {round(reach)}")
     length = flat(here, point)
     long_wait = ledger.long_jump_left(now)
     if length > limit("hop_reach") and long_wait > 0:
@@ -929,6 +1003,8 @@ async def go(hands, target, yaw=None, purpose="move", mode=None, ledger=None, kw
                 hands.trail("teleport_outcome", outcome=outcome, to=_short(step.point))
             if outcome != "landed":
                 _hop_missed(hands, attempt, step.point, target, outcome)
+            else:
+                _note_landed(hands, attempt.zone, step.point)
         facts = fresh
         ledger.see_zone(facts.zone, hands.now(), facts.loading_ended)
 
@@ -953,7 +1029,7 @@ def _hop_outcome(ledger, start, hop, now_at, now):
         ledger.outcomes["landed"] += 1
         return "landed"
     if flat(now_at, start) <= limit("pulled_back_start") and flat(now_at, hop) > limit("pulled_back_from"):
-        ledger.pulled_back(hop, now)
+        ledger.pulled_back(hop, now, length=flat(start, hop))
         return "pulled back"
     ledger.outcomes["moved on"] += 1
     return "landed elsewhere"
@@ -968,7 +1044,35 @@ def _judge_last_jump(hands, ledger, facts):
     hands.trail("teleport_outcome", outcome=outcome, to=_short(jump["target"]))
     if outcome == "pulled back":
         hands.trail("teleport_snapped_back", to=_short(jump["target"]))
+        _trail_pullback(hands, jump, facts.here)
         hands.refused_spot(jump["zone"], jump["target"])
+        _trail_reach(hands, ledger, jump["zone"])
+    elif outcome == "landed":
+        _note_landed(hands, jump["zone"], jump["target"])
+
+
+def _note_landed(hands, zone, xyz):
+    """A jump that landed: the spot is remembered as one the game takes (ZoneMap.landed)."""
+    note = getattr(hands, "landed_spot", None)
+    if note is not None:
+        note(zone, xyz)
+
+
+def _trail_pullback(hands, jump, back_at):
+    """Everything known about a jump the game put back (the user, 2026-11-28: "is there anyway to
+    diagnose and fix that part"): from where, to where, how long, how soon after entering the zone,
+    and where and how many seconds later he was seen back."""
+    hands.trail("teleport_pullback", start=_short(jump["start"]), aimed=_short(jump["target"]),
+                length=round(flat(jump["start"], jump["target"])), back_at=_short(back_at),
+                seconds_after=round(hands.now() - jump["at"], 1), zone_age=round(jump.get("zone_age", -1.0), 1))
+
+
+def _trail_reach(hands, ledger, zone):
+    now = hands.now()
+    if ledger.walk_needed(zone, now):
+        hands.trail("teleport_reach_cut", zone=zone, reach=0, why="even a short jump was pulled back: walking")
+    elif ledger.jump_reach_in(zone, now) < limit("jump_reach"):
+        hands.trail("teleport_reach_cut", zone=zone, reach=round(ledger.jump_reach_in(zone, now)))
 
 
 async def _teleport(hands, ledger, facts, point, yaw, kwargs, kind):
@@ -1014,10 +1118,14 @@ async def _land(hands, ledger, landing, door, mode, kwargs, door_kind=True) -> s
         return "skipped"
     if flat(facts.here, landing) > limit("landing_missed"):
         hands.trail(skipped, reason="the jump did not land", to=_short(door))
+        jump = ledger.expected
         outcome = ledger.check_jump(facts.here, facts.zone, hands.now())
         if outcome == "pulled back":
             hands.trail("teleport_snapped_back", to=_short(landing))
+            _trail_pullback(hands, jump, facts.here)
             hands.refused_spot(facts.zone, landing)
+            _trail_reach(hands, ledger, facts.zone)
         ledger.failed(door, hands.now())
         return "missed"
+    _note_landed(hands, facts.zone, landing)
     return "landed"

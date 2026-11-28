@@ -22,7 +22,8 @@ dorm's bounds on 2026-11-28 the game refused every change of position, the engin
 eight jumps back alike, and the hub button never loaded a zone. For a home exit that keeps
 failing while he stands on the map, the game's own teleports come first.
 One worked when afterwards he stands on his zone's map and the zone or his spot changed
-(worked()). Then the planned routes are dropped and the loops start over, so questing plans
+(worked()); logging out and in worked when he is back in the world on its map, wherever he
+stands (the game puts him back where he logged out). Then the planned routes are dropped and the loops start over, so questing plans
 from where he is. A way out tried in the last RETRY_WINDOW seconds is not tried again: if the
 same sign comes back soon after one worked, the next one is used. When every one was tried
 lately, the user is told and nothing more is tried until the window has passed.
@@ -79,14 +80,14 @@ def left_to_try(history, rungs, now):
     return [rung for rung in rungs if rung not in lately]
 
 
-def worked(before, after, after_off_map):
+def worked(before, after, after_off_map, rung=None):
     """Whether a way out got him somewhere. before/after: (zone, x, y), or None when unreadable;
     after_off_map: his distance from the zone's map afterwards (None: not known)."""
     if after is None or not after[0]:
         return False
     if after_off_map is not None and after_off_map > OFF_MAP:
         return False
-    if before is None or after[0] != before[0]:
+    if rung == "relog" or before is None or after[0] != before[0]:
         return True
     return ((after[1] - before[1]) ** 2 + (after[2] - before[2]) ** 2) ** 0.5 >= MOVED
 

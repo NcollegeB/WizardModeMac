@@ -51,6 +51,7 @@ class World:
         self.loading_ended = 0.0        # when the last loading screen ended (world_state's samples)
         self.doors = []                 # centres of the zone's door volumes
         self.spots = []                 # remembered refusals: (zone, x, y)
+        self.landed = []                # remembered landings: (zone, x, y)
         self.outcomes = []              # scripted jump outcomes, in order
         self.walking_works = True
         self.walk_outcome = "arrived"   # what a walk along the graph comes to when it does not work
@@ -68,6 +69,9 @@ class World:
 
     def refused_spot(self, zone, xyz):
         self.spots.append((zone, xyz.x, xyz.y))
+
+    def landed_spot(self, zone, xyz):
+        self.landed.append((zone, xyz.x, xyz.y))
 
     async def read(self, target):
         return gov.Facts(here=P(self.here.x, self.here.y, self.here.z), zone=self.zone, loading=self.loading,
@@ -557,14 +561,37 @@ class Choosing(unittest.TestCase):
         self.assertEqual(jump_mode(P(5000, 0), ((3800.0, 0.0), (6200.0, 0.0))).kind, gov.JUMP, "a target clear of them")
         everywhere = tuple((float(x), 0.0) for x in range(3000, 7001, 500))
         self.assertEqual(jump_mode(P(5000, 0), everywhere).kind, gov.JUMP, "no clear point near: the jump, by the rules")
-        # A door's landing keeps clear of them (otherwise it would be the point at 4,500).
+        # A door's landing keeps clear of them, on his side of the door (otherwise it would be the
+        # point at 4,500; the one at 5,500 is past the door, where the game put him back on
+        # 2026-11-28), farther back if it must be.
         near_door = ((4500.0, 0.0), (4600.0, 100.0))
-        step = jump_mode(P(5000, 0), near_door, purpose="door")
+        step = self.choose(P(5000, 0), purpose="door", mode="jump", refusals_near=2, refused_spots=near_door,
+                           attempt=gov.Attempt(zone=STREET, zone_map=line_map(spacing=100)))
         self.assertEqual(step.kind, gov.LAND)
         self.assertTrue(gov.clear_of(step.point, near_door))
-        self.assertLessEqual(gov.flat(step.point, P(5000, 0)), gov.limit("landing_farthest"))
+        self.assertLess(step.point.x, 5000, "on his side of the door")
+        self.assertLessEqual(gov.flat(step.point, P(5000, 0)), gov.limit("refused_last_steps"))
         # Short hops mode still walks around them.
         self.assertEqual(self.choose(P(5000, 0), mode="hops", refusals_near=2, refused_spots=spots).kind, gov.WALK)
+
+    def test_the_landing_before_a_door_is_on_his_side_of_it(self):
+        # 2026-11-28 21:17-21:35Z, the Commons: the walkable point nearest 450 units from the
+        # Cyclops Lane door lay 536 units past it, behind the gate, and 15 jumps there were put back.
+        here, door = P(-84, 1412), P(1387, -3637)
+        past, before = P(1438, -4173), P(1200, -3050)   # 538 past the door; 616 before it
+        street = [here, P(400, -300), P(900, -2000), before, door, past]
+        zone_map = gov.ZoneMap(street, travel.Graph(street, [(i, i + 1) for i in range(len(street) - 1)]))
+        self.assertLess(abs(gov.flat(past, door) - 450), abs(gov.flat(before, door) - 450), "the old pick")
+        self.assertEqual(gov.landing_point(here, door, zone_map), before)
+        no_route = gov.ZoneMap(street, None)
+        self.assertEqual(gov.landing_point(here, door, no_route), before, "without a route: by the side he comes from")
+
+    def test_a_landing_he_has_made_before_comes_first(self):
+        street = [P(x, 0) for x in range(0, 5001, 100)]
+        zone_map = gov.ZoneMap(street, travel.Graph(street, [(i, i + 1) for i in range(len(street) - 1)]))
+        self.assertIn(gov.landing_point(P(0, 0), P(5000, 0), zone_map).x, (4500, 4600), "about 450 short of it")
+        zone_map.landed = [(4250.0, 20.0)]
+        self.assertEqual(gov.landing_point(P(0, 0), P(5000, 0), zone_map).x, 4300, "the tried point beats the nearer one")
 
     def test_the_door_approach(self):
         attempt = gov.Attempt(zone=STREET)
@@ -858,10 +885,16 @@ class TonightsDrops(unittest.IsolatedAsyncioTestCase):
         for goal in (16104, 15814, 15529, 16104, 16054):
             await w.go(P(goal, 0), mode="jump")
             w.t += 1
-        self.assertEqual(len(w.jumps), 1, "one jump, then the goal is left alone")
+        # Never the same jump again: after each pull-back the cool-down, then one half as long
+        # (pulled_back_reach), down to hop_reach; one of that length pulled back too, and he walks.
+        lengths = [round(length) for _, length, *_ in w.jumps]
+        self.assertEqual(lengths, [10000, 5000, 2500, 1500])
+        self.assertGreaterEqual(min(gaps(w.jumps)), gov.limit("cool_down"))
+        self.assertIn("teleport_avoided", w.kinds(), "walking is tried once even a short jump was pulled back")
         self.assertIn("hop_refused", w.kinds())
         self.assertGreaterEqual(gov.count_near(w.spots, STREET, P(16000, 0)), 1, "the goal is remembered")
-        self.assertGreaterEqual(w.kinds().count("teleport_blocked"), 3, "and the point on the way is not tried again")
+        self.assertGreaterEqual(w.kinds().count("teleport_blocked"), 2, "and the points on the way are not tried again")
+        self.assertEqual(len({(round(b.x), round(b.y)) for *_, b in w.jumps}), len(w.jumps), "no point jumped to twice")
 
     async def test_1100_a_jump_just_after_walking_out_of_a_house(self):
         # He walked out of a house onto the street; 1.5 s after the loading screen ended a
@@ -1199,6 +1232,57 @@ class LedgerAcrossZones(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await w.go(P(3000, 0), mode="jump"), "jumped", "the targets that failed before are forgotten")
         self.assertGreaterEqual(w.jumps[0][0] - started, gov.limit("cool_down") - 1.0, "it waits out the cool-down")
         self.assertEqual(w.walks, [], "Teleport mode waits, it does not walk")
+
+
+class PulledBackAcrossTheCommons(unittest.IsolatedAsyncioTestCase):
+    """2026-11-28 21:15-21:36Z (Teleport test of c2275e9): every long jump across the Commons
+    toward Cyclops Lane was pulled back, the same jump was made again after each cool-down, and
+    he made no progress for 20 minutes."""
+
+    async def test_after_a_pull_back_the_next_jump_there_is_shorter(self):
+        w = settled(World())
+        w.outcomes = ["pull back"]
+        await w.go(P(9000, 0), mode="jump")
+        await w.go(P(9000, 0), mode="jump")
+        self.assertEqual([round(length) for _, length, *_ in w.jumps], [9000, 4500])
+        self.assertEqual(w.here.x, 4500, "the shorter one landed: he is on his way")
+        self.assertIn("teleport_reach_cut", w.kinds())
+        self.assertEqual(w.walks, [], "a jump that can still be shorter is not walked")
+
+    async def test_the_cut_is_for_that_zone_and_for_a_while(self):
+        ledger = gov.Ledger()
+        ledger.see_zone(STREET, 0.0)
+        ledger.pulled_back(P(9000, 0), 10.0, length=9000.0, zone=STREET)
+        self.assertEqual(ledger.jump_reach_in(STREET, 20.0), 4500)
+        self.assertEqual(ledger.jump_reach_in(ROOM, 20.0), gov.limit("jump_reach"), "other zones keep the full reach")
+        self.assertEqual(ledger.jump_reach_in(STREET, 10.0 + gov.limit("reach_cut_seconds")), gov.limit("jump_reach"))
+        ledger.pulled_back(P(4500, 0), 30.0, length=4500.0, zone=STREET)
+        ledger.pulled_back(P(2250, 0), 40.0, length=2250.0, zone=STREET)
+        self.assertEqual(ledger.jump_reach_in(STREET, 50.0), gov.limit("hop_reach"), "never shorter than a hop")
+        self.assertFalse(ledger.walk_needed(STREET, 50.0))
+        ledger.pulled_back(P(1500, 0), 60.0, length=1500.0, zone=STREET)
+        self.assertTrue(ledger.walk_needed(STREET, 70.0), "even a hop was pulled back: walking is necessary")
+
+    async def test_every_pull_back_is_written_down_in_full_and_landings_are_remembered(self):
+        w = settled(World())
+        w.outcomes = ["pull back", "land"]
+        await w.go(P(9000, 0), mode="jump")
+        w.t += 3
+        await w.go(P(9000, 0), mode="jump")
+        records = [d for _, kind, d in w.lines if kind == "teleport_pullback"]
+        self.assertEqual(len(records), 1)
+        self.assertEqual((records[0]["start"], records[0]["aimed"], records[0]["length"], records[0]["back_at"]),
+                         ("(0,0,0)", "(9000,0,0)", 9000, "(0,0,0)"))
+        self.assertGreater(records[0]["zone_age"], 0)
+        self.assertGreater(records[0]["seconds_after"], 0)
+        await w.go(P(9000, 0), mode="jump")   # judges the 4,500 jump that landed
+        self.assertEqual(w.landed, [(STREET, 4500.0, 0.0)])
+
+    async def test_teleport_mode_walks_once_even_a_hop_is_pulled_back(self):
+        w = settled(World())
+        w.ledger.pulled_back(P(1500, 0), w.t, length=1500.0, zone=STREET)
+        self.assertEqual(await w.go(P(6000, 0), mode="jump"), "walked")
+        self.assertEqual(w.jumps, [])
 
 
 if __name__ == "__main__":

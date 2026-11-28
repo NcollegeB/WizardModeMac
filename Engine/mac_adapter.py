@@ -794,6 +794,7 @@ def set_trail_file(path):
         _trail_file["handle"] = state_store.open_log(path)
     # The places the game refused a jump are learned data, shared by every wizard (state_store.py).
     _refusals["store"] = state_store.open_store(os.path.dirname(os.path.abspath(path))).handle("teleport-refusals")
+    _landings["store"] = state_store.open_store(os.path.dirname(os.path.abspath(path))).handle("teleport-landings")
 
 
 # Where the game refused or undid a teleport, kept between runs (zone, x, y). A refused jump
@@ -816,6 +817,34 @@ def _refusal_spots() -> list:
     with contextlib.suppress(Exception):
         return _refusal_store().spots()
     return []
+
+
+# Where jumps landed, kept between runs (zone, x, y): the zone's walkable points the game has
+# taken him to. Landings before doors and hops prefer them (teleport_governor.ZoneMap.landed).
+_landings = {"store": None, "cache": None}
+
+
+def _landing_store():
+    if _landings.get("store") is None:
+        _landings["store"] = state_store.Store(None).handle("teleport-landings")
+    return _landings["store"]
+
+
+def landings_in(zone) -> list:
+    """[(x, y)] of the remembered landings of this zone."""
+    with contextlib.suppress(Exception):
+        return [(x, y) for z, x, y in _landing_store().spots() if z == zone]
+    return []
+
+
+def remember_landing(zone, xyz):
+    if not zone or xyz is None:
+        return
+    with contextlib.suppress(Exception):
+        cell = teleport_governor.limit("landing_cell")
+        x, y = round(xyz.x / cell) * cell, round(xyz.y / cell) * cell
+        if (round(x), round(y)) not in {(round(a), round(b)) for a, b in landings_in(zone)}:
+            _landing_store().add_spot(zone, round(x), round(y))
 
 
 def remember_refusal(zone, xyz):
@@ -977,6 +1006,10 @@ class _Hands:
     def refused_spot(zone, xyz):
         remember_refusal(zone, xyz)
 
+    @staticmethod
+    def landed_spot(zone, xyz):
+        remember_landing(zone, xyz)
+
     async def read(self, target):
         client = self.client
         try:
@@ -1018,6 +1051,7 @@ class _Hands:
         found = teleport_governor.ZoneMap()
         with contextlib.suppress(Exception):
             _zone, found.vertices = await _zone_vertices(self.client)
+            found.landed = landings_in(_zone)
         with contextlib.suppress(Exception):
             found.graph = await travel.graph_for(self.client)
         return found

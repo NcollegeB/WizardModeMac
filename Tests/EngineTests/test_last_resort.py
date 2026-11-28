@@ -85,6 +85,13 @@ class Worked(unittest.TestCase):
         self.assertFalse(lr.worked((DORM, 0, 0), None, None))
         self.assertFalse(lr.worked((DORM, 0, 0), (None, 0, 0), None))
 
+    def test_logging_out_and_in_worked_when_he_is_back_on_the_map(self):
+        # The game puts him back where he logged out: on the map, that is all it can do.
+        self.assertTrue(lr.worked((HUB, -3197, 504), (HUB, -3197, 504), 20.0, "relog"))
+        self.assertTrue(lr.worked((HUB, -3197, 504), (HUB, -3197, 504), None, "relog"))
+        self.assertFalse(lr.worked((DORM, -22498, 16292), (DORM, -22498, 16292), 27800.0, "relog"), "back in the void")
+        self.assertFalse(lr.worked((HUB, 0, 0), None, None, "relog"), "not back in the world")
+
     def test_unknown_map_counts_the_zone_change(self):
         self.assertTrue(lr.worked((DORM, 0, 0), (HUB, 0, 0), None))
 

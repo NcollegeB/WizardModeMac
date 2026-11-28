@@ -134,6 +134,27 @@ async def graph_for(client):
     return _graphs[zone]
 
 
+def approach(graph, here, door, farthest):
+    """The points of the walking route from `here` to `door` within `farthest` of the door, from
+    the door back toward him: where he comes from, never past the door. On 2026-11-28 (21:17Z)
+    the walkable point nearest 450 units from the Cyclops Lane door of the Commons lay 536 units
+    past it, behind the gate; every jump there was put back by the game. Empty when the zone has
+    no route there."""
+    if not graph.v:
+        return []
+    start, goal = graph.nearest(here, height=True), graph.nearest(door, height=True)
+    path = graph.route(start, goal)
+    if not path:
+        return []
+    out = []
+    for index in reversed(path):
+        point = graph.v[index]
+        if flat(point, door) > farthest:
+            break
+        out.append(point)
+    return out
+
+
 def _segment_distance(ax, ay, bx, by, px, py) -> float:
     dx, dy = bx - ax, by - ay
     length2 = dx * dx + dy * dy

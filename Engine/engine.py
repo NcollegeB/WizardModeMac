@@ -703,8 +703,9 @@ async def go_to_dorm(client, health, why="health_go_to_dorm"):
     await click_window_by_path(client, DORM_BUTTON, True)
     for _ in range(40):
         await asyncio.sleep(0.5)
-        if await client.zone_name() not in (zone, None) and not await client.is_loading():
-            await note_home(client, why)
+        if await client.zone_name() not in (zone, None, "") and not await client.is_loading():
+            if zone:   # a change from no zone is a login, not the home teleport (2026-11-28 21:21Z)
+                await note_home(client, why)
             break
 
 
@@ -718,9 +719,10 @@ async def go_to_hub(client, health):
     for _ in range(40):
         await asyncio.sleep(0.5)
         now = await client.zone_name()
-        if now not in (zone, None) and not await client.is_loading():
-            recovery["hub_zone"] = now
-            PLACES.learn_hub(worlds.world_of(now), now)
+        if now not in (zone, None, "") and not await client.is_loading():
+            if zone:   # as go_to_dorm: from no zone it was a login
+                recovery["hub_zone"] = now
+                PLACES.learn_hub(worlds.world_of(now), now)
             emit("hub_reached", zone=now)
             break
 
@@ -787,6 +789,21 @@ async def check_stranded(client):
                                               session_level=True)
 
 
+async def _back_in_world(client, seconds):
+    """Wait, at most `seconds`, until he is in the world: a zone, no loading screen, no Play
+    button (the character screen). True when he is. On 2026-11-28 (21:21Z) a relog was judged
+    9 s after it began, with no zone yet, and the next way out took the login for its own."""
+    deadline = time.time() + seconds
+    while True:
+        with contextlib.suppress(Exception):
+            if (await client.zone_name() and not await client.is_loading()
+                    and not await is_visible_by_path(client, play_button_path)):
+                return True
+        if time.time() >= deadline:
+            return False
+        await asyncio.sleep(1)
+
+
 async def _where_now(client):
     """((zone, x, y), distance from the zone's map), or (None, None) when unreadable."""
     with contextlib.suppress(Exception):
@@ -842,15 +859,17 @@ async def take_last_resort(client, why, sign="off_map"):
         notify(f"Your wizard is stuck: {why}. Trying {last_resort.WORDS[rungs[0]]}.")
         await asyncio.sleep(3)   # the loops stop first
         for rung in rungs:
+            await _back_in_world(client, LAST_RESORT_SECONDS["relog"])
             before, _off = await _where_now(client)
             emit("last_resort", rung=rung, why=why, sign=sign, zone=before[0] if before else None,
                  at=[round(v) for v in before[1:]] if before else None)
             mac_adapter.trail("last_resort", rung=rung, why=why)
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(_last_resort_rung(client, rung), LAST_RESORT_SECONDS[rung])
+            await _back_in_world(client, LAST_RESORT_SECONDS["relog"] if rung == "relog" else 20)
             await asyncio.sleep(2)
             after, off = await _where_now(client)
-            ok = last_resort.worked(before, after, off)
+            ok = last_resort.worked(before, after, off, rung)
             LAST_RESORT["history"].append((time.time(), rung, ok))
             emit("last_resort_done", rung=rung, worked=ok, zone=after[0] if after else None,
                  off_map=None if off is None else round(off))
@@ -1546,7 +1565,8 @@ async def travel_to_quest_zone(client, objective, arrow=False):
         emit("travel_to_walled_zone_skipped", place=place, target=target)
         await _side_quest_instead(client, after_wall=True)
         return
-    emit("travel_to_quest_zone", place=place, start=zone, target=target, **({"by": "doors"} if arrow else {}))
+    # Both kinds go door to door with the navigator: a step the arrow leads, and one with no arrow.
+    emit("travel_to_quest_zone", place=place, start=zone, target=target, by="doors", step="arrow" if arrow else "no arrow")
     from wizwalker.extensions.wizsprinter.wiz_navigator import toZone
     result = None
     previous_teleport = client.__dict__.get("teleport")  # Team Up's wrapper, if installed
