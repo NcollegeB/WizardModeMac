@@ -1121,12 +1121,13 @@ class SearchLeftZone(Exception):
     """Ends a zone search: he is no longer in the zone it was planned for."""
 
 
-def search_guard(client, zone, teleport):
+def search_guard(client, zone, teleport, arrived=None):
     """`teleport` for the length of a zone search of `zone`. Once he is in another zone (a door,
     the dorm teleport, a recall), the next move ends the search instead of going to a point
     planned for `zone`. On 2026-11-28 (20:25Z) a search point of Unicorn Way lay in its door to
     the Commons; the search went on there with Unicorn Way's points, then in the dorm, and
-    jumped him 27,000 units out into the void. Questing plans again from where he is."""
+    jumped him 27,000 units out into the void. Questing plans again from where he is.
+    `arrived`, when given, runs after each move that left him in `zone` (the pickup by name)."""
     async def guarded(xyz, *args, **kwargs):
         now = await client.zone_name()
         if now and now != zone:
@@ -1135,6 +1136,8 @@ def search_guard(client, zone, teleport):
         now = await client.zone_name()
         if now and now != zone:
             raise SearchLeftZone(now)
+        if arrived is not None:
+            await arrived()
         return result
     return guarded
 
@@ -1144,14 +1147,38 @@ def search_left(zone, exc):
     emit("zone_search_left_zone", zone=zone, now=str(exc))
 
 
+def _letters(text):
+    return "".join(ch for ch in str(text).lower() if ch.isalnum())
+
+
+def item_named(wanted, names):
+    """Whether an object with these names (object name, display name) is the quest's item
+    `wanted` ("Dirt Mound"). Object names run the words together ("WC_PetDirtMound"), so
+    spaces, underscores and dashes are left out of both before comparing."""
+    want = _letters(wanted)
+    if len(want) < 3:
+        return False
+    forms = {want, want[:-1]} if want.endswith("s") and len(want) > 4 else {want}
+    return any(form in _letters(name) for name in names if name for form in forms)
+
+
+class SearchTally:
+    """What collect_by_name keeps between the points of a search that jumps (a NavWalker
+    keeps the same for a search on foot): tries per spot, and whether a pickup is under way."""
+
+    def __init__(self):
+        self.tried, self.collecting = {}, False
+
+
 async def collect_by_name(quester, client, walker):
     """Deimos's matcher misses some collectibles that are right there.
 
     2026-11-24: a cog lay a few hundred units from the wizard, label "COG" on screen, and
     the search walked past it. Its display name could not be looked up, and the fallback
     compares the whole object name ("...TritonCog...") to "cog" with a threshold it just
-    fails. Here an object counts when the quest's item word is part of its object name or
-    its display name.
+    fails. Here an object counts when the quest's item is part of its object name or its
+    display name (item_named). Deimos's own pickup also refuses whenever a mob is near
+    ("not safe"); this one walks or jumps up and presses X, and a duel on the way is fought.
     """
     wanted = (await quester.get_collect_quest_object_name() or "").strip().lower()
     if len(wanted) < 3:
@@ -1167,7 +1194,7 @@ async def collect_by_name(quester, client, walker):
         text = " ".join(n for n in names if n).lower()
         if not text or any(word in text for word in skip):
             continue
-        if wanted in text.replace("_", " ").replace("-", " ") or wanted in text:
+        if item_named(wanted, names):
             where = await entity.location()
             emit("collectible_found", wanted=wanted, names=names, at=str(where))
             remember_collectible(await client.zone_name(), wanted, where)
@@ -1820,9 +1847,21 @@ async def guarded_auto_collect_rewrite(self, client):
         mac_adapter.after_teleport_pause = teleport_governor.limit("search_pause")
         started = time.time()
         previous_teleport = client.__dict__.get("teleport")
-        client.teleport = search_guard(client, zone, client.teleport)
+        # The pickup by name runs at each point too, as on foot. Without it a search that jumps
+        # had only Deimos's matcher and pickup: on 2026-11-28 he reached Cyclops Lane twice on
+        # "Collect Dirt Mound" and nothing was ever found or tried.
+        tally = SearchTally()
+
+        async def pick_up_here():
+            if not tally.collecting:
+                await collect_by_name(self, client, tally)
+        client.teleport = search_guard(client, zone, client.teleport, arrived=pick_up_here)
         try:
+            await collect_by_name(self, client, tally)  # it may already be in sight
+            await visit_known_collectibles(self, client, tally)
             return await _auto_collect_rewrite(self, client)
+        except CollectibleTaken:
+            return
         except SearchLeftZone as exc:
             search_left(zone, exc)
             return
@@ -3303,16 +3342,30 @@ async def restart_loops(client, tasks, why):
     return start_loops(client)
 
 
+STALL_LOOK_MOST = 5.0   # the most one look at the stall clocks counts as paused (the watch looks every second or so)
+
+
+def pause_quest_clocks(keys, gap, clock):
+    """Move these clocks on by `gap` seconds, so that time does not count, without starting them over."""
+    for key in keys:
+        state[key] = min(clock, state.get(key, clock) + gap)
+
+
 async def watch_for_stall(client, now):
     """Decide whether the wizard is stuck and ask the session to restart the loops."""
     if "read_error" in now:
         return
     clock = time.time()
+    looked, state["stall_looked_at"] = state.get("stall_looked_at", clock), clock
+    gap = max(0.0, min(clock - looked, STALL_LOOK_MOST))   # since the last look, at most a few seconds
     if team_up["waiting"]:  # standing still at the sigil for up to five minutes is expected
         state["progress_at"] = state["quest_progress_at"] = state["objective_since"] = clock
         return
     if last_resort_running():   # the last ways out are under way: no second recovery beside them
-        state["progress_at"] = state["quest_progress_at"] = state["objective_since"] = clock
+        # Paused, not started over: on 2026-11-28 six of them on one collect step started the
+        # quest clocks over each time, and 27 minutes without progress were never a stall.
+        state["progress_at"] = clock
+        pause_quest_clocks(("quest_progress_at", "objective_since"), gap, clock)
         return
     place = await client.body.position()
     round_number = None
@@ -3332,11 +3385,15 @@ async def watch_for_stall(client, now):
         state["objective_since"] = clock  # fights and healing do not reset this one
     if objective != state.get("quest_objective"):
         stuck["game_restarts"] = 0
-    if objective != state.get("quest_objective") or now.get("battle") or recovery["active"] or not flags["questing"]:
-        if objective != state.get("quest_objective") or now.get("battle"):
-            stuck.update(text=None, failed=False, count=0)
+        stuck.update(text=None, failed=False, count=0)
+    if objective != state.get("quest_objective") or not flags["questing"]:
         state["quest_objective"] = objective
         state["quest_progress_at"] = clock
+    elif now.get("battle") or recovery["active"]:
+        # A duel or a trip to heal pauses the circling clock; it no longer starts it over, nor the
+        # count of stalls. On 2026-11-28 duels every few minutes on "Collect Dirt Mound in
+        # Cyclops Lane" kept doing both, so the step was never flagged, let alone dropped.
+        pause_quest_clocks(("quest_progress_at",), gap, clock)
     # Watched whenever the user's switch is on, paused or not (holds.py): with the engine's
     # pauses written into the switch, a hunt that hung was never noticed.
     watching = flags["questing"] or (now.get("battle") and flags["combat"])
@@ -3363,7 +3420,7 @@ async def watch_for_stall(client, now):
         # Past its limit: the pause is ended (its task stopped), and the stall is handled below
         # like any other: incident, diagnosis, the way out that fits, restarted loops.
         await end_overdue_holds(late, reason)
-    # A fight resets "count" (above), so the fight loop keeps its own tally on the objective.
+    # The fight loop's own tally on the objective (from when a fight started "count" over).
     if reason.endswith("fights included") and objective == stuck["objective"]:
         stuck["count"] = max(stuck["count"], stuck.get("loop_count", 0))
     stuck["count"] = stuck["count"] + 1 if objective == stuck["objective"] else 1

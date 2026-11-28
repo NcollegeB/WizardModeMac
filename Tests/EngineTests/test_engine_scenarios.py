@@ -316,12 +316,9 @@ class TeleportModeTransit(Scenario):
 STREET, HUB, DORM = "World/Street", "World/Hub", "World/Interiors/Dorm"
 
 
-class Stranded(Scenario):
-    """2026-11-28 20:25-20:40Z: a search point of Unicorn Way lay in its door, the search went on
-    with that zone's points in the Commons and then in the dorm, and seven jumps left him 27,000
-    units out in the void. Nothing got him back: every teleport home was too far or blocked, the
-    dorm button does nothing at home, and the stall check only restarted the loops. The user:
-    "you gotta fix this thing" "if you notice this and nothing is working"."""
+class InZone(Scenario):
+    """He stands at self.where (zone and spot), with the last resort's state and the rulebook's
+    ledger fresh, and asyncio's sleeps short."""
 
     def setUp(self):
         super().setUp()
@@ -355,6 +352,14 @@ class Stranded(Scenario):
         client.body = mock.Mock(position=position)
         return client
 
+
+class Stranded(InZone):
+    """2026-11-28 20:25-20:40Z: a search point of Unicorn Way lay in its door, the search went on
+    with that zone's points in the Commons and then in the dorm, and seven jumps left him 27,000
+    units out in the void. Nothing got him back: every teleport home was too far or blocked, the
+    dorm button does nothing at home, and the stall check only restarted the loops. The user:
+    "you gotta fix this thing" "if you notice this and nothing is working"."""
+
     def map_reads(self, off_by_zone):
         where = self.where
 
@@ -387,6 +392,8 @@ class Stranded(Scenario):
                 mock.patch.object(engine, "display_zones", lambda: []), \
                 mock.patch.object(engine, "_search_keeps_restarting", no), \
                 mock.patch.object(engine, "search_on_foot", lambda: False), \
+                mock.patch.object(engine, "collect_by_name", mock.AsyncMock()), \
+                mock.patch.object(engine, "visit_known_collectibles", mock.AsyncMock()), \
                 mock.patch.object(engine, "_auto_collect_rewrite", search):
             self.run_async(engine.guarded_auto_collect_rewrite(mock.Mock(client=client), client))
         self.assertEqual(jumps, [1000, 2000], "no point planned for the street is jumped to from the hub")
@@ -584,6 +591,136 @@ class Stranded(Scenario):
                 self.run_async(engine.check_stranded(client))
             started.assert_not_called()
             self.assertIsNone(engine.LAST_RESORT["off_map_since"], "with Questing off it watches nothing")
+
+
+class CollectStepInTeleportMode(InZone):
+    """2026-11-28 (21:48-22:09Z): he reached Cyclops Lane twice on "Collect Dirt Mound in Cyclops
+    Lane" in Teleport mode, and nothing was ever found or tried: a search that jumps had only
+    Deimos's matcher and pickup (which refuses whenever a mob is near), and duels every few
+    minutes started the stall clock over, so the step was never flagged or dropped."""
+
+    def test_the_items_object_name_runs_its_words_together(self):
+        named = self.engine.item_named
+        self.assertTrue(named("dirt mound", ["WC_PetDirtMound"]))
+        self.assertTrue(named("Dirt Mound", ["", "Dirt Mound"]), "or its display name")
+        self.assertTrue(named("cog", ["WC_TritonCog_01"]))
+        self.assertTrue(named("lost souls", ["LostSoul-02"]), "one of several")
+        self.assertFalse(named("dirt mound", ["WC_Hub_Fountain", "Fountain"]))
+        self.assertFalse(named("ab", ["ab"]), "too short to tell")
+
+    def search_in_street(self, collect, points=(1000, 2000, 3000)):
+        engine = self.engine
+        client = self.standing()
+        jumps = []
+
+        async def teleport(_client, xyz, *args, **kwargs):
+            jumps.append(xyz.x)
+
+        async def search(_quester, client):
+            for x in points:
+                await client.teleport(fakes.XYZ(x, 0, 0))
+
+        async def objective(_client):
+            return "Collect Dirt Mound in Street (0 of 3)"
+
+        async def no(*_args):
+            return False
+        with mock.patch.object(type(client), "teleport", teleport), \
+                mock.patch.object(engine, "read_objective", objective), \
+                mock.patch.object(engine.worlds, "zone_named_in", lambda *args, **kwargs: True), \
+                mock.patch.object(engine, "display_zones", lambda: []), \
+                mock.patch.object(engine, "_search_keeps_restarting", no), \
+                mock.patch.object(engine, "search_on_foot", lambda: False), \
+                mock.patch.object(engine, "collect_by_name", collect), \
+                mock.patch.object(engine, "visit_known_collectibles", mock.AsyncMock()), \
+                mock.patch.object(engine, "_auto_collect_rewrite", search):
+            self.run_async(engine.guarded_auto_collect_rewrite(mock.Mock(client=client), client))
+        return client, jumps
+
+    def test_a_search_that_jumps_picks_up_by_name_at_each_point(self):
+        seen = []
+
+        async def collect(_quester, _client, tally):
+            seen.append(tally)
+        client, jumps = self.search_in_street(collect)
+        self.assertEqual(jumps, [1000, 2000, 3000])
+        self.assertEqual(len(seen), 4, "once where he stands, then after each jump")
+        self.assertTrue(all(tally is seen[0] for tally in seen), "one tally of tries for the whole search")
+        self.assertNotIn("teleport", client.__dict__, "the client's own teleport is back")
+
+    def test_a_pickup_ends_the_search(self):
+        engine = self.engine
+        calls = []
+
+        async def collect(_quester, _client, _tally):
+            calls.append(1)
+            if len(calls) == 2:
+                raise engine.CollectibleTaken()
+        client, jumps = self.search_in_street(collect)
+        self.assertEqual(jumps, [1000], "no more points once it was picked up")
+        self.assertEqual(self.events("zone_search_done")[-1]["on_foot"], False)
+        self.assertNotIn("teleport", client.__dict__)
+
+
+class StallClockAndDuels(Scenario):
+    """The circling clock (stuck_policy) pauses for a duel instead of starting over, and a duel
+    no longer starts the count of stalls over (2026-11-28, Cyclops Lane: see above)."""
+
+    def setUp(self):
+        super().setUp()
+        engine = self.engine
+        self.clock = [10000.0]
+        client = self.client()
+
+        async def position():
+            return fakes.XYZ(0, 0, 0)
+        client.body = mock.Mock(position=position)
+        self.watched = client
+        for patcher in (mock.patch.object(engine.time, "time", lambda: self.clock[0]),
+                        mock.patch.dict(engine.state, {}, clear=False),
+                        mock.patch.dict(engine.flags, {"questing": True}),
+                        mock.patch.dict(engine.stuck, {"objective": None, "count": 0, "failed": False, "text": None,
+                                                       "at": 0.0, "game_restarts": 0, "loop_count": 0}),
+                        mock.patch.object(engine, "last_resort_running", lambda: False)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for key in ("progress_at", "quest_progress_at", "objective_since", "quest_objective", "progress_mark",
+                    "stall_looked_at", "restart_loops"):
+            engine.state.pop(key, None)
+
+    def look(self, seconds, battle=False, objective="Collect Dirt Mound in Street (0 of 3)"):
+        """Watch every second for `seconds`, he moving a little each time (so not idle)."""
+        engine = self.engine
+        for _ in range(int(seconds)):
+            self.clock[0] += 1.0
+            now = {"zone": STREET, "objective": objective, "battle": battle, "health": self.clock[0]}
+            self.run_async(engine.watch_for_stall(self.watched, now))
+
+    def circling(self):
+        return self.clock[0] - self.engine.state["quest_progress_at"]
+
+    def test_a_duel_pauses_the_circling_clock(self):
+        self.look(600)
+        self.look(120, battle=True)
+        self.assertAlmostEqual(self.circling(), 600, delta=2, msg="the duel's two minutes do not count, the ten before do")
+        self.look(310)
+        self.assertEqual(self.events("stalled")[-1]["reason"], "same objective and no fight")
+
+    def test_a_duel_does_not_start_the_count_of_stalls_over(self):
+        engine = self.engine
+        self.look(910)
+        self.assertEqual(engine.stuck["count"], 1)
+        self.look(60, battle=True)
+        self.assertEqual(engine.stuck["count"], 1, "the same step, still")
+        self.look(910)
+        self.assertEqual(engine.stuck["count"], 2, "the second stall on this step: a side quest step is dropped")
+
+    def test_progress_starts_both_over(self):
+        engine = self.engine
+        self.look(910)
+        self.look(5, objective="Collect Dirt Mound in Street (1 of 3)")
+        self.assertEqual(engine.stuck["count"], 0)
+        self.assertLess(self.circling(), 10)
 
 
 if __name__ == "__main__":

@@ -2,10 +2,12 @@
 
 Three clocks, all reset by the engine:
 - idle: nothing at all changed (zone, objective, fight, health, position, toggles).
-- circling: moving, but the same objective and no fight.
-- looping: the same objective, fights included. Fights reset the circling clock, so a wizard
-  who loses the same fight at a zone entrance, heals in the dorm and comes back (the Electric
-  Eel at the Triton Avenue entrance, 2026-11-24, for hours) was never counted as stuck.
+- circling: moving, but the same objective; time in a fight or on a trip to heal is not counted.
+  Fights used to start this clock over, and the count of stalls too: on 2026-11-28 duels every
+  few minutes on one collect step meant the step was never flagged, so never dropped.
+- looping: the same objective, fights included. Before fights paused the circling clock, a
+  wizard who lost the same fight at a zone entrance, healed in the dorm and came back (the
+  Electric Eel at the Triton Avenue entrance, 2026-11-24, for hours) was never counted as stuck.
 
 Each time he is stuck the loops are restarted (the second time from the dorm, see
 restart_loops). After RESTARTS_BEFORE_FAILED restarts on one objective, the game itself is
@@ -16,7 +18,7 @@ restarting the loops and tells the user he may need a hand.
 
 STALL_SECONDS = 180       # nothing at all changed for this long
 HOME_EXIT_FAILS = 4       # tries in a row to walk out of home that left him home
-CIRCLING_SECONDS = 900    # moving, but the same objective and no fight for this long
+CIRCLING_SECONDS = 900    # moving, but the same objective for this long, fights not counted
 LOOPING_SECONDS = 1500    # the same objective for this long, fights included
 RESTARTS_BEFORE_FAILED = 3
 GAME_RESTARTS_PER_OBJECTIVE = 2
