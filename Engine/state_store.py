@@ -117,6 +117,8 @@ STORES = {spec.name: spec for spec in (
          "places where the game refused or undid a jump"),
     Spec("collectibles", SHARED, "record", None, 2000, "collectibles.json",
          "where quest items were seen, by zone and item"),
+    Spec("fight-zones", SHARED, "verdicts", 14 * DAY, 500, None,
+         "zones where a duel began: Teleport mode waits out a hold there instead of walking past mobs"),
 )}
 
 # The engine's logs: (bytes before a new part is started, older parts kept). The app's log view

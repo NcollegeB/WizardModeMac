@@ -922,6 +922,7 @@ def search_on_foot() -> bool:
 
 
 COLLECTIBLES = LEARNED.handle("collectibles")
+FIGHT_ZONES = LEARNED.handle("fight-zones")      # zones where a duel began (mac_adapter reads them too)
 
 
 def known_collectibles():
@@ -2629,6 +2630,10 @@ async def combat_loop(client):
         if await client.in_battle():
             logger.debug(f"Client {client.title} in combat, handling combat.")
             before = {"zone": await client.zone_name(), "objective": state.get("quest_objective")}
+            with contextlib.suppress(Exception):
+                # Mobs are about here: Teleport mode waits out a hold in this zone from now on,
+                # instead of walking (teleport_governor, Facts.mob_free).
+                FIGHT_ZONES.learn(before["zone"], "a duel began here")
             emit("combat_start", health=await client.stats.current_hitpoints(), position=str(await client.body.position()))
             battle = make_battle(client)
             report = asyncio.create_task(report_combat_reads(client))

@@ -47,6 +47,12 @@ than any chain. So:
   skipped (the user, 2026-11-28). Short hops mode still walks a hold longer than `travel_walk`;
 - no teleport for `duel_quiet` seconds after a duel ends.
 
+The 30-minute Teleport soak on c04c837 (2026-11-28 08:51-09:21Z) lost none in 19 jumps, but three
+trips across zones took 4.5 to 5.5 minutes, nearly all of it waiting on these holds (Ravenwood's
+waypoints alone held him 2.5 minutes). So Teleport mode walks a hold after all, where no mob can
+pull him into a duel (`Facts.mob_free`): the game shows no mob in the zone, and he has never been
+in a duel there (the learned `fight-zones`). Everywhere else it still waits.
+
 How it fits together. mac_adapter installs one wrapper as `Client.teleport`. Every call (Deimos's
 questing, wisps, zone trips, the engine's own moves) ends up in go(), which reads the facts
 through `hands` (mac_adapter's binding to the game), asks choose() for the next step, carries
@@ -164,7 +170,9 @@ LIMITS = {
     "travel_window": Limit(60.0, "seconds", "The window the travel budget counts over."),
     "travel_walk": Limit(6.0, "seconds", "In Short hops mode a hold on teleports longer than this (the zone clock, the gap "
                          "after a long jump, the budget, the travel budget) is walked instead, along the zone's paths; Teleport "
-                         "mode waits it out (walking took him into fights a jump would have skipped, 2026-11-28). Walking covered about 550 "
+                         "mode waits it out (walking took him into fights a jump would have skipped, 2026-11-28) except in a "
+                         "zone with no mobs (Facts.mob_free), where the holds made trips of 4.5 to 5.5 minutes in the soak "
+                         "of c04c837 (2026-11-28 09:08-09:11Z: 2.5 minutes of holds at Ravenwood's waypoints). Walking covered about 550 "
                          "units/s in the second soak's trail (2026-11-26 20:26Z, Triton Avenue), faster than any chain of hops "
                          "(about 220 units/s at hop_gap), and the probe of 2026-11-25 lost no client in 55 walked routes. In the "
                          "first 20 s of a zone a walk gets farther than waiting and then jumping: the first jump in a zone, 25 "
@@ -427,6 +435,7 @@ class Facts:
     refusals_near: int = 0             # remembered refusals near the target
     loading_ended: float = 0.0         # when the last loading screen ended (0: none seen)
     door_at_target: bool = False       # the target lies in a zone door (its volume, from the zone's files)
+    mob_free: bool = False             # no mob can pull him into a duel here: none shown, and no duel ever began here
 
 
 @dataclass
@@ -616,10 +625,11 @@ def _choose(facts, target, purpose, mode, ledger, now, attempt) -> Step:
     if failures >= limit("target_failures"):
         return Step(BLOCKED, "refused there lately", limit("blocked_pause"), count=failures)
     seconds, why = ledger.wait_before_teleport(now)
-    if seconds > limit("travel_walk") and not lift and mode != "jump":
+    if seconds > limit("travel_walk") and not lift and (mode != "jump" or facts.mob_free):
         # Short hops: a long hold (the zone clock, the gap after a long jump, the budget) is
         # walked. Teleport mode waits it out and jumps: walking took him past mobs and into
-        # fights a jump would have skipped (the user, 2026-11-28).
+        # fights a jump would have skipped (the user, 2026-11-28). Where there are no mobs to
+        # walk past, it walks too.
         return _walk_or_wait(facts, purpose, attempt, seconds, why)
     if facts.scene:
         attempt.scene_since = now if attempt.scene_since is None else attempt.scene_since
@@ -704,12 +714,19 @@ def _one_jump(facts, target, purpose, ledger, now, attempt):
     length = flat(here, point)
     long_wait = ledger.long_jump_left(now)
     if length > limit("hop_reach") and long_wait > 0:
-        return Step(WAIT, "a long jump was made only now", long_wait)
+        return _hold(facts, purpose, attempt, long_wait, "a long jump was made only now")
     if length > ledger.travel_room(now):
-        return Step(WAIT, TRAVELLED, ledger.travel_wait(now, length))
+        return _hold(facts, purpose, attempt, ledger.travel_wait(now, length), TRAVELLED)
     if kind == HOP:
         attempt.been.append(here)
     return Step(kind, point=point)
+
+
+def _hold(facts, purpose, attempt, seconds, why):
+    """Teleport mode: a hold is waited out, or walked where no mob is about (Facts.mob_free)."""
+    if facts.mob_free:
+        return _walk_or_wait(facts, purpose, attempt, seconds, why)
+    return Step(WAIT, why, seconds)
 
 
 def _walk_or_wait(facts, purpose, attempt, seconds, why):
@@ -802,7 +819,7 @@ async def go(hands, target, yaw=None, purpose="move", mode=None, ledger=None, kw
                             seconds=round(ledger.cooling(now), 1))
             elif step.reason != "walk mode":   # walked instead of hops, a jump or a hold
                 hands.trail("hops_walked", reason=step.reason, hops=attempt.hops, left=round(flat(facts.here, target)),
-                            to=_short(target))
+                            to=_short(target), **({"no_mobs": True} if how == "jump" and facts.mob_free else {}))
             attempt.walk_reason = step.reason
             attempt.walk = await hands.walk(target, step.avoid_doors)
             if attempt.walk in WALK_ENDED:

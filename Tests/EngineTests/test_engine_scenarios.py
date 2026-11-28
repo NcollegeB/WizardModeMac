@@ -223,5 +223,40 @@ class SideQuestHunt(Scenario):
         self.assertIs(self.client_.questing_status, True)
 
 
+class ZonesWithoutMobs(Scenario):
+    """Teleport mode walks a hold on teleports only where no mob can pull him into a duel: the
+    game lists no mob in the zone, and he has never been in a duel there (the soak of c04c837,
+    2026-11-28: waiting out every hold made trips across zones take 4.5 to 5.5 minutes)."""
+
+    def test_no_mob_shown_and_no_duel_there_before(self):
+        engine, mac = self.engine, self.mac_adapter
+        mobs = []
+
+        class Sprinter:
+            def __init__(self, client):
+                pass
+
+            async def get_mobs(self):
+                return list(mobs)
+        client, zone = self.client(), "World/Hub_Of_Tests"
+        sprinty = sys.modules["src.sprinty_client"]
+        # In a run both hold the one store of the run folder (state_store.open_store); another
+        # test may have pointed the adapter at a folder of its own.
+        with mock.patch.object(sprinty, "SprintyClient", Sprinter, create=True), \
+                mock.patch.dict(mac._fights, {"store": engine.FIGHT_ZONES}), \
+                mock.patch.dict(mac._mob_check, {"zone": None, "at": 0.0, "free": False}):
+            self.assertTrue(self.run_async(mac.mob_free(client, zone)))
+            mobs.append(object())
+            self.assertTrue(self.run_async(mac.mob_free(client, zone)), "a look holds MOB_CHECK_EVERY seconds")
+            mac._mob_check["at"] = 0.0
+            self.assertFalse(self.run_async(mac.mob_free(client, zone)), "a mob shows")
+            mobs.clear()
+            mac._mob_check["at"] = 0.0
+            self.assertTrue(self.run_async(mac.mob_free(client, zone)))
+            engine.FIGHT_ZONES.learn(zone, "a duel began here")
+            self.assertFalse(self.run_async(mac.mob_free(client, zone)), "a duel began here once")
+            self.assertFalse(self.run_async(mac.mob_free(client, None)))
+
+
 if __name__ == "__main__":
     unittest.main()
