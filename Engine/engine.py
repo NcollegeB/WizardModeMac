@@ -86,6 +86,7 @@ import teleport_governor  # noqa: E402
 import worlds  # noqa: E402
 import holds  # noqa: E402
 import phrases  # noqa: E402
+import dungeon  # noqa: E402
 
 from loguru import logger  # noqa: E402
 from wizwalker import XYZ, Keycode, utils  # noqa: E402
@@ -419,7 +420,7 @@ PLACES = places.Places(store=LEARNED.handle("places"),
 # (InputBindings.xml: GoHub = End) takes him to that world's hub, and he rests where it put him.
 GO_HUB_KEY = Keycode.END
 recovery = {"active": False, "last_hp": 0, "last_mp": 0, "last_gain": 0.0, "dorm_tried": 0.0, "left_the_street": False,
-            "potion_tried": False}
+            "potion_tried": False, "fountain_tried": False, "resting_inside": False, "after_defeat": False}
 
 
 async def vitals(client):
@@ -453,13 +454,17 @@ async def health_guard(client) -> bool:
     if not recovery["active"]:
         why = vitals_low(health, maximum, mana, max_mana)
         if why is None:
+            recovery["after_defeat"] = False   # nothing to get back after the defeat: on with the quest
             return False
-        recovery.update(active=True, last_hp=health, last_mp=mana, last_gain=now, left_the_street=False, potion_tried=False)
+        recovery.update(active=True, last_hp=health, last_mp=mana, last_gain=now, left_the_street=False, potion_tried=False,
+                        fountain_tried=False, resting_inside=False)
         emit("health_recovery_start", health=health, max=maximum, mana=mana, max_mana=max_mana, low=why,
-             zone=await client.zone_name())
+             zone=await client.zone_name(), after_defeat=bool(recovery.get("after_defeat")))
     if vitals_restored(health, maximum, mana, max_mana):
         recovery["active"] = False
-        emit("health_recovery_done", health=health, max=maximum, mana=mana, max_mana=max_mana)
+        emit("health_recovery_done", health=health, max=maximum, mana=mana, max_mana=max_mana,
+             after_defeat=bool(recovery.get("after_defeat")))
+        recovery.update(after_defeat=False, resting_inside=False)
         return False
     if not await is_free(client):
         return True
@@ -473,10 +478,20 @@ async def health_guard(client) -> bool:
                 health, maximum, mana, max_mana = await vitals(client)
                 emit("potion_drunk", health=health, mana=mana, potions_left=await client.stats.potion_charge())
                 return True
+    if not recovery.get("fountain_tried"):
+        # A fountain that heals, where the zone has one (dungeon.py): tried once per recovery, and
+        # one that gave nothing is never tried again.
+        recovery["fountain_tried"] = True
+        if await use_fountain(client):
+            return True
     if mana > recovery["last_mp"]:
         recovery.update(last_mp=mana, last_gain=now)  # mana coming back counts as progress too
     recovery["last_mp"] = max(recovery["last_mp"], mana)
     zone = await client.zone_name()
+    if not recovery["left_the_street"] and await rest_inside(client, zone, health, mana):
+        # Inside a dungeon, leaving for safety loses it: with no enemy near he rests where he is.
+        recovery.update(left_the_street=True, last_hp=health, last_mp=mana, last_gain=now)
+        return True
     if PLACES.is_pass_through(zone, zone_map(zone), await home_leads_to()):
         # Where home's door leads, next to the hub (places.py): no mobs here and health comes
         # back slowly; the way on leads through the hub, where it comes back about three times
@@ -531,7 +546,8 @@ async def health_guard(client) -> bool:
                 notify("Your wizard is out of mana and found no mana wisps to take. He is resting and will look again.")
             recovery["last_gain"] = time.time()
         return True
-    if now - recovery["last_gain"] > 20 and now - recovery["dorm_tried"] > 180:
+    patience = REST_INSIDE_PATIENCE if recovery.get("resting_inside") else 20
+    if now - recovery["last_gain"] > patience and now - recovery["dorm_tried"] > 180:
         # Nothing heals here. Home is a zone with no mobs where health comes back; outside
         # home's world the hub is the place (and if he stands in it already, he waits).
         await go_to_safety(client, health)
@@ -1030,7 +1046,12 @@ async def guarded_auto_quest_solo(self, *args_, **kwargs):
     if team_up["joining"]:  # walking to the team's fight; Deimos would teleport him there
         await asyncio.sleep(1)
         return
-    if not in_team_up_instance(await self.client.zone_name()) and await health_guard(self.client):
+    if await after_defeat_step(self.client):   # rejoined the team's fight
+        return
+    # After a defeat the guard runs inside a team's instance too: the team's fight is over or
+    # he lost it, and he needs his health back before the next one.
+    if ((not in_team_up_instance(await self.client.zone_name()) or recovery.get("after_defeat"))
+            and await health_guard(self.client)):
         return
     if await spell_training.step(self.client):
         return
@@ -1041,6 +1062,8 @@ async def guarded_auto_quest_solo(self, *args_, **kwargs):
     if await auto_equip.step(self.client):
         return
     objective = await read_objective(self.client) or ""
+    if await clear_the_way(self.client, objective):   # inside: the enemies in the way first (dungeon.py)
+        return
     if WALK_IN_TRANSIT and " in " in objective and not in_objective_zone(await self.client.zone_name(), objective):
         if TRANSIT_BY_DOORS and travel.mode() == "jump" and await is_free(self.client):
             # Teleport mode: one jump per zone on the way, door to door, not one per point of
@@ -1312,6 +1335,11 @@ async def collect_by_name(quester, client, walker):
                     waited = time.time()
                     while not await is_free(client) and time.time() - waited < 300:
                         await asyncio.sleep(0.5)
+                    inside = await inside_reason(client, zone) if FIGHT_THROUGH else None
+                    if inside and await fight_guards(client, step_key(before) or wanted, (where.x, where.y, where.z), inside):
+                        # Inside, the enemies by the item or in the way are fought first, never
+                        # jumped past (dungeon.py); the item is tried again afterwards.
+                        raise GuardsFirst()
                     here = await client.body.position()
                     if here.distance(where) > COLLECT_REACH:
                         # One jump straight to it. Walking there proved unreliable (ledges,
@@ -1359,8 +1387,18 @@ async def collect_by_name(quester, client, walker):
                             # for a minute with no prompt, and the user saw no mound at all;
                             # those show only to a wizard playing as his pet). A failed pickup
                             # that was checked, so it counts against the step.
-                            refused = True
                             pet = pet_named(names)
+                            if FIGHT_THROUGH and not pet:
+                                # Unless enemies stand by it: then the room is not cleared yet, and
+                                # they are fought before it is tried again (dungeon.py). Outside,
+                                # where they come back, only a few times per step.
+                                inside = await inside_reason(client, zone)
+                                if await fight_guards(client, step_key(before) or wanted, (where.x, where.y, where.z),
+                                                      inside or "no pickup prompt with enemies near",
+                                                      most=None if inside else dungeon.FIGHTS_WITHOUT_PROMPT):
+                                    emit("collectible_guarded", wanted=wanted, at=str(where), inside=inside)
+                                    raise GuardsFirst()
+                            refused = True
                             emit("collectible_no_prompt_beside", wanted=wanted, names=names, at=str(where),
                                  away=round(close), pet=pet)
                             if pet and state.get("pet_windows_logged") != step_key(before):
@@ -1410,6 +1448,7 @@ class NavWalker:
         self.legs, self.skipped, self.started, self.zone = 0, 0, time.time(), None
         self.blocked, self.last_jump, self.jumps = 0, 0.0, 0
         self.on_arrival, self.collecting, self.tried = None, False, {}
+        self.until_duel = False   # True: a duel (or anything that is not free) ends the walk (ReachedDuel)
 
     @classmethod
     async def for_zone(cls, client):
@@ -1464,6 +1503,8 @@ class NavWalker:
         return path[::-1]
 
     async def leg(self, x, y, z=None):
+        if self.until_duel and not await is_free(self.client):
+            raise ReachedDuel()
         waited = time.time()
         while not await is_free(self.client) and time.time() - waited < 300:
             await asyncio.sleep(0.5)  # a duel or a dialogue on the way: the other loops handle it
@@ -2528,22 +2569,373 @@ def in_team_up_instance(zone) -> bool:
     return bool(team_up["instance"]) and zone == team_up["instance"]
 
 
+# --- inside a dungeon or a small room: the enemies in the way are fought (dungeon.py) ------------
+# The user, 2026-11-29: "dungeons are interesting he tries to teleport and skip the enemies even
+# though you can't"; "he telelported inside the building and then didn't fight the enemies tried
+# to take the book"; "it was just a building he entered"; "the room is small".
+FIGHT_THROUGH = os.environ.get("ENGINE_FIGHT_THROUGH", "1") == "1"
+INSIDE = dungeon.Inside()
+GUARDS = dungeon.GuardTally()
+FOUNTAINS = LEARNED.handle("fountains")
+DUNGEON_WATCH_SECONDS = 1.0
+GUARD_STEPS = 6              # looks (and steps forward) once beside an enemy, for its duel to start
+GUARD_ARRIVE = 300.0         # this near an enemy he steps into its circle instead of walking on
+DEFEAT_FIGHT_NEAR = 1500.0   # live enemies this near the spot of a lost team duel: the team still fights
+AFTER_DEFEAT_FOR = 600       # a defeat older than this is not acted on any more
+FOUNTAIN_MOST = 8000.0       # a fountain farther than this is not gone to
+FOUNTAIN_REACH = 150.0       # he stands this near a fountain to use it
+FOUNTAIN_WAIT = 4.0          # after using one, before his health is read again
+REST_INSIDE_PATIENCE = 60    # resting inside with no health coming back, before he leaves for safety
+WAY_CLEAR_SECONDS = 5        # a way to the same goal found clear is looked at again after this
+
+
+class GuardsFirst(CollectibleTaken):
+    """The item's guards are fought before it is tried again: this pickup ends, the step goes on."""
+
+
+class ReachedDuel(Exception):
+    """A walk ended in a duel, a dialogue or a loading screen (NavWalker.until_duel)."""
+
+
+def note_dungeon(event):
+    if event:
+        kind, data = event
+        emit(kind, **data)
+
+
+def team_instance(zone) -> bool:
+    """He is with the team a Team Up loaded him in with: in its instance (without
+    in_team_up_instance's clearing), or in a zone of the same dungeon past its inner doors."""
+    if not zone:
+        return False
+    return team_up.get("instance") == zone or (INSIDE.holds(zone) and INSIDE.why == "team up")
+
+
+async def zone_size(zone):
+    """The span of the zone's walking map (dungeon.zone_span), read once per zone off the event
+    loop and logged (zone_size), so the small-room line can be checked against real zones."""
+    spans = state.setdefault("zone_spans", {})
+    if zone and zone not in spans:
+        spans[zone] = None
+        with contextlib.suppress(Exception):
+            spans[zone] = await asyncio.to_thread(dungeon.zone_span, zone)
+        span = spans[zone]
+        emit("zone_size", zone=zone, span=None if span is None else round(span),
+             inside=dungeon.enclosed_here(zone, span, team_instance(zone)))
+    return spans.get(zone)
+
+
+async def inside_reason(client, zone=None):
+    """Why he counts as inside where he is (dungeon.inside_why), or None."""
+    zone = zone or await client.zone_name()
+    return dungeon.inside_why(zone, await zone_size(zone), INSIDE, team_instance(zone))
+
+
+async def dungeon_watch_loop(client):
+    """Follows the zones he is in for dungeon.Inside (held through a dungeon's inner doors). It
+    only reads where he is."""
+    previous = None
+    while True:
+        await asyncio.sleep(DUNGEON_WATCH_SECONDS)
+        try:
+            if await client.is_loading():
+                continue
+            zone = await client.zone_name()
+            if not zone or zone == previous:
+                continue
+            here = dungeon.enclosed_here(zone, await zone_size(zone), team_instance(zone))
+            note_dungeon(INSIDE.moved(zone, previous, here, home=at_home(zone), now=time.time()))
+            previous = zone
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            continue
+
+
+async def note_dungeon_box(client, texts):
+    """The game's "If you leave a Dungeon you will lose all your progress" (or any box that names a
+    dungeon): where he is, is one."""
+    if any(word in " ".join(texts).lower() for word in phrases.DUNGEON_WORDS):
+        with contextlib.suppress(Exception):
+            note_dungeon(INSIDE.enter(await client.zone_name(), "dungeon warning", now=time.time()))
+
+
+async def live_mobs(client):
+    """[(key, (x, y, z), entity)] of the live enemies in the zone: Deimos's get_mobs (an NPC
+    behaviour marked hostile), as dungeon.py takes them."""
+    out = []
+    with contextlib.suppress(Exception):
+        for mob in await SprintyClient(client).get_mobs():
+            with contextlib.suppress(Exception):
+                at = await mob.location()
+                spot = (at.x, at.y, at.z)
+                out.append((dungeon.mob_key(spot), spot, mob))
+    return out
+
+
+async def quest_goal(client):
+    """Where the quest arrow points, as (x, y, z), or None when it gives no place."""
+    with contextlib.suppress(Exception):
+        at = await client.quest_position.position()
+        if abs(at.x) + abs(at.y) + abs(at.z) > 1:
+            return (at.x, at.y, at.z)
+    return None
+
+
+async def position_of(client):
+    here = await client.body.position()
+    return (here.x, here.y, here.z)
+
+
+async def zone_walker(client):
+    """A NavWalker for the zone he is in, kept while he stays there, or None (no walking map)."""
+    zone = await client.zone_name()
+    kept = state.get("guard_walker")
+    if kept is not None and kept.zone == zone:
+        return kept
+    walker = None
+    with contextlib.suppress(Exception):
+        walker = await NavWalker.for_zone(client)
+        walker.until_duel = True
+    state["guard_walker"] = walker
+    return walker
+
+
+async def walk_to_spot(client, at, how="walk", short=None):
+    """Go to `at` on foot along the zone's walking map: after a jump that lands `short` of it when
+    `how` is "jump" (dungeon.landing_short: never past it). A duel on the way ends the walk."""
+    if how == "jump":
+        landing = dungeon.landing_short(await position_of(client), at, short)
+        if landing is not None:
+            with contextlib.suppress(Exception):
+                await type(client).teleport(client, XYZ(*landing))
+            await asyncio.sleep(2)
+    if not await is_free(client):
+        return
+    walker = await zone_walker(client)
+    with contextlib.suppress(ReachedDuel, CollectibleTaken):   # a duel, or health low (NavWalker.leg)
+        if walker is not None:
+            await walker.walk_to(XYZ(*at))
+        else:
+            await client.goto(at[0], at[1])
+
+
+async def walk_up_to(client, at, how="walk") -> bool:
+    """Up to the enemy standing at `at` until its duel starts (walk_to_spot, then steps forward into
+    its circle). True once he is in a duel: checked, not assumed."""
+    await walk_to_spot(client, at, how)
+    for _ in range(GUARD_STEPS):
+        if await client.in_battle():
+            return True
+        if not await is_free(client):
+            await asyncio.sleep(0.5)
+            continue
+        if dungeon.flat(await position_of(client), at) > GUARD_ARRIVE:
+            with contextlib.suppress(Exception):
+                await client.goto(at[0], at[1])
+        else:
+            await client.send_key(Keycode.W, 0.1)
+        await asyncio.sleep(0.4)
+    return await client.in_battle()
+
+
+async def fight_guards(client, step, goal, why, most=None) -> bool:
+    """Go and fight the nearest enemy guarding `goal` or standing in the way to it (dungeon.guards).
+    True when he went for one, whether a duel started or not (each try is logged as it turned out);
+    False when no guard is left, or this step has had its fights (most, else dungeon.FIGHTS_PER_STEP)."""
+    me = await position_of(client)
+    mobs = await live_mobs(client)
+    found = dungeon.guards(me, goal, [(key, at) for key, at, _ in mobs], skip=GUARDS.skip(step))
+    if not found:
+        return False
+    if not GUARDS.may_fight(step, most):
+        if GUARDS.tell_once(step):
+            emit("guards_left_alone", step=step[:80], why=why, fights=GUARDS.fights(step), left=len(found))
+        return False
+    key, at = found[0]
+    names = [""]
+    for other, spot, entity in mobs:
+        if other == key and spot == at:
+            names = await entity_names(client, entity) or [""]
+            break
+    zone = await client.zone_name()
+    how = dungeon.how_to_reach(me, at, teammates=team_instance(zone))
+    emit("guard_first", why=why, step=step[:80], mob=names[-1], zone=zone, away=round(dungeon.flat(me, at)),
+         to_goal=None if goal is None else round(dungeon.flat(at, goal)), left=len(found), how=how)
+    if await walk_up_to(client, at, how):
+        GUARDS.fought(step)
+        emit("guard_fight", step=step[:80], mob=names[-1], fights=GUARDS.fights(step))
+    else:
+        GUARDS.missed(step, key)
+        emit("guard_not_engaged", step=step[:80], mob=names[-1], away=round(dungeon.flat(await position_of(client), at)))
+    return True
+
+
+async def clear_the_way(client, objective) -> bool:
+    """Before Deimos's quest step jumps onto the arrow: inside (dungeon.inside_why), the nearest enemy
+    near the arrow's goal or in the way there is fought first. True when he went for one (questing
+    looks again after the duel); False when the way is clear, he is outside, or the arrow gives no
+    place (then the pickup's own check covers it: collect_by_name)."""
+    if not FIGHT_THROUGH or not await is_free(client):
+        return False
+    zone = await client.zone_name()
+    why = await inside_reason(client, zone)
+    if not why:
+        return False
+    goal = await quest_goal(client)
+    if goal is None:
+        return False
+    if flags["healthGuard"] and not team_instance(zone) and vitals_low(*await vitals(client)):
+        return False   # the health guard first
+    look = (zone, round(goal[0] / 100), round(goal[1] / 100))
+    clear = state.get("way_clear")
+    if clear and clear[0] == look and time.time() - clear[1] < WAY_CLEAR_SECONDS:
+        return False   # looked a moment ago: reading every enemy each second is not needed
+    went = await fight_guards(client, step_key(objective) or zone, goal, why)
+    state["way_clear"] = None if went else (look, time.time())
+    return went
+
+
+# --- after a defeat (dungeon.after_defeat) --------------------------------------------------------
+# The user, 2026-11-29: "please make it so that if he gets defeated he rejoins or he walks to the
+# life fountain or something"; "idk if this is something he can always find".
+
+async def drink_potion(client, why) -> bool:
+    """One potion outside a duel, checked: True when his health or mana rose."""
+    with contextlib.suppress(Exception):
+        if await client.stats.potion_charge() < 1:
+            return False
+        before = await vitals(client)
+        await deimos_utils.use_potion(client)
+        await asyncio.sleep(2)
+        after = await vitals(client)
+        emit("potion_drunk", health=after[0], mana=after[2], potions_left=await client.stats.potion_charge(), why=why)
+        return after[0] > before[0] or after[2] > before[2]
+    return False
+
+
+async def after_defeat_step(client) -> bool:
+    """Once after a lost duel (note_duel_outcome left a note): where he came back decides
+    (dungeon.after_defeat). Rejoin the team's fight when it still goes on in the dungeon; else the
+    health guard gets him back on his feet, inside a team's instance too, before the quest goes on.
+    True when it acted (questing looks again next turn)."""
+    pending = state.get("after_defeat")
+    if not pending or not await is_free(client):
+        return False
+    state.pop("after_defeat", None)
+    if time.time() - pending["at"] > AFTER_DEFEAT_FOR:
+        return False
+    zone = await client.zone_name()
+    health, maximum, mana, max_mana = await vitals(client)
+    still_inside = bool(pending["inside"]) and (zone == pending["zone"] or INSIDE.holds(zone))
+    mobs = await live_mobs(client) if still_inside else []
+    spot = pending.get("spot")
+    fight_going = spot is not None and any(dungeon.flat(at, spot) <= DEFEAT_FIGHT_NEAR for _k, at, _e in mobs)
+    potions = 0
+    with contextlib.suppress(Exception):
+        potions = await client.stats.potion_charge()
+    plan = dungeon.after_defeat(still_inside, pending["teamed"], fight_going, health, maximum, potions)
+    emit("defeat_plan", do=plan["do"], why=plan["why"], potion_first=plan["potion_first"], zone=zone,
+         at=[round(v) for v in await position_of(client)], health=health, max=maximum, mana=mana,
+         still_inside=still_inside, teamed=pending["teamed"], fight_going=fight_going, potions=potions)
+    if plan["do"] == "rejoin":
+        if plan["potion_first"]:
+            await drink_potion(client, "before rejoining the team's fight")
+        team_up["joining"] = True
+        try:
+            joined = await join_team_fight(client, True)
+        finally:
+            team_up["joining"] = False
+        emit("defeat_rejoined", joined=joined)
+        if joined:
+            return True
+    recovery["after_defeat"] = True   # the health guard runs even inside a team's instance
+    return False
+
+
+async def use_fountain(client) -> bool:
+    """The nearest fountain in this zone that is not known to give nothing, with no enemy in the
+    way: go up to it, press X when the game offers it, and check that health or mana rose
+    (dungeon.fountain_healed). Each verdict is kept (the fountains store). True when it healed him.
+    Whether the game has a fountain that heals in a zone is not known ahead: one that did nothing
+    is not tried again, and the guard goes on with the other ways."""
+    zone = await client.zone_name()
+    me = await position_of(client)
+    known = FOUNTAINS.read({}) or {}
+    mobs = [(key, at) for key, at, _ in await live_mobs(client)]
+    best = None
+    with contextlib.suppress(Exception):
+        for entity in await client.get_base_entity_list():
+            names = await entity_names(client, entity)
+            if not dungeon.fountain_named(names):
+                continue
+            at = await entity.location()
+            spot = (at.x, at.y, at.z)
+            key = dungeon.fountain_key(zone, spot)
+            if (known.get(key) or {}).get("heals") is False:
+                continue
+            away = dungeon.flat(me, spot)
+            if away > FOUNTAIN_MOST or dungeon.guards(me, spot, mobs, radius=dungeon.REST_CLEAR):
+                continue
+            if best is None or away < best[0]:
+                best = (away, spot, key, names)
+    if best is None:
+        return False
+    away, spot, key, names = best
+    emit("fountain_found", zone=zone, names=names, away=round(away))
+    inside = await inside_reason(client, zone)
+    await walk_to_spot(client, spot, "walk" if inside or away <= teleport_governor.limit("guard_walk_most") else "jump", short=FOUNTAIN_REACH)
+    if not await is_free(client):
+        return False   # a duel on the way: the guard looks again afterwards
+    before = await vitals(client)
+    prompt = await pickup_prompt(client)
+    if prompt:
+        await client.send_key(Keycode.X, 0.1)
+    await asyncio.sleep(FOUNTAIN_WAIT)
+    after = await vitals(client)
+    healed = dungeon.fountain_healed((before[0], before[2]), (after[0], after[2]), after[1], after[3])
+    known[key] = {"heals": healed, "names": [str(n) for n in names[:2]], "prompt": prompt}
+    FOUNTAINS.write(known)
+    emit("fountain_used", zone=zone, names=names, healed=healed, prompt=prompt, health=after[0], mana=after[2],
+         away=round(dungeon.flat(await position_of(client), spot)))
+    return healed
+
+
+async def rest_inside(client, zone, health, mana) -> bool:
+    """Inside a dungeon, leaving for safety loses it: True (he rests where he is) when no enemy
+    stands near him (dungeon.rest_here)."""
+    why = await inside_reason(client, zone)
+    if not why:
+        return False
+    mobs = [(key, at) for key, at, _ in await live_mobs(client)]
+    if not dungeon.rest_here(await position_of(client), mobs):
+        emit("health_rest_inside_refused", zone=zone, why=why, health=health, mana=mana)
+        return False
+    recovery["resting_inside"] = True
+    emit("health_rest_inside", zone=zone, why=why, health=health, mana=mana)
+    return True
+
+
 async def join_team_fight(client, teammates):
     """After a Team Up loads in, go to the fight instead of waiting at the entrance.
 
     Live test 2026-11-23: the team loaded into Bastilla Gravewynd's instance and the wizard stood
     at the entrance until the user walked him in. Teammates usually start the duel at the
-    boss; touching that duel circle joins it. The target is the nearest mob (Deimos's Auto
-    Sigil does the same after entering), then the quest marker, which points at the boss.
+    boss; touching that duel circle joins it.
 
-    With other wizards in the team (the Team Up count was 2/4 or more), he walks there, as
-    the user asked: teleporting in front of real players gives the bot away. Teleport is the
-    fallback when walking has not got him into the duel after two tries, and the normal way
-    when he is alone.
+    With other wizards in the team, he walks there, as the user asked: teleporting in front of
+    real players gives the bot away.
+
+    2026-11-29, a building with a group: two straight walks got him nowhere, and the third try
+    jumped onto the quest arrow, the bookcase, past the enemies standing around it ("he waited
+    like a minute and then tpd to the bookcase"). Now the target is the nearest enemy in the way to
+    the arrow (dungeon.guards), else the nearest enemy; the arrow only once no enemy is left in the
+    zone. He walks along the zone's walking map. A jump only ever lands short of an enemy, never
+    past it: alone for a long way, or after two walks that did not move him.
     """
     team_up["status"] = "Walking to the Team Up fight" if teammates else "Going to the fight"
     started = time.time()
-    attempt = 0
+    attempt, stuck = 0, 0
     while time.time() - started < TEAM_UP_JOIN_FIGHT_FOR and state["stop"] is None and (questing_running() or team_up.get("test")):
         if await client.in_battle():
             emit("team_up_fight_joined", seconds=round(time.time() - started), attempts=attempt)
@@ -2552,31 +2944,25 @@ async def join_team_fight(client, teammates):
             await asyncio.sleep(0.5)
             continue
         attempt += 1
-        walk = teammates and attempt <= 2
+        me = await position_of(client)
+        mobs = [(key, at) for key, at, _ in await live_mobs(client)]
+        goal = await quest_goal(client)
         target, via = None, "closest mob"
-        with contextlib.suppress(Exception):
-            sprinter = SprintyClient(client)
-            mob = await sprinter.find_closest_of_entities(await sprinter.get_mobs())
-            target = await mob.location() if mob else None
-        if target is None or attempt % 3 == 0:
-            with contextlib.suppress(Exception):
-                target, via = await client.quest_position.position(), "quest marker"
-        moved = False
+        found = dungeon.guards(me, goal, mobs) if goal is not None else []
+        if found:
+            target, via = found[0][1], "enemy in the way"
+        elif mobs:
+            target = min((at for _key, at in mobs), key=lambda at: dungeon.flat(at, me))
+        elif goal is not None:
+            target, via = goal, "quest marker"
+        how = "jump" if stuck >= 2 else dungeon.how_to_reach(me, target, teammates) if target else "walk"
         if target is not None:
             with contextlib.suppress(Exception):
-                if walk:
-                    # goto holds W for distance/speed; it is not cancelled (that could leave W
-                    # held down). A duel pull mid-walk just ends the walk inside the duel.
-                    await client.goto(target.x, target.y)
-                else:
-                    await client.teleport(target)
-                moved = True
-        emit("team_up_go_to_fight", attempt=attempt, via=via, how="walk" if walk else "teleport", moved=moved)
-        for _ in range(6):  # step forward so the duel circle takes him in
-            if await client.in_battle():
-                break
-            await client.send_key(Keycode.W, 0.1)
-            await asyncio.sleep(0.4)
+                await walk_up_to(client, target, how)
+        moved = dungeon.flat(await position_of(client), me) > 100
+        stuck = 0 if moved else stuck + 1
+        emit("team_up_go_to_fight", attempt=attempt, via=via, how=how, moved=moved,
+             away=None if target is None else round(dungeon.flat(me, target)))
         await asyncio.sleep(1.5)
     emit("team_up_fight_not_found", seconds=round(time.time() - started), attempts=attempt)
     return False
@@ -2601,6 +2987,14 @@ async def note_duel_outcome(client, before):
     team_up["spent"].discard(objective_key(before["objective"]))
     emit("duel_lost", objective=before["objective"], zone_before=before["zone"], zone_after=zone,
          health=health, team_up_armed=flags["teamUpAfterLoss"])
+    # Where he came back, checked, for after_defeat_step: rejoin the team's fight or recover first.
+    here = None
+    with contextlib.suppress(Exception):
+        here = [round(v) for v in await position_of(client)]
+    state["after_defeat"] = {"at": time.time(), "zone": before["zone"], "spot": before.get("at"),
+                             "inside": before.get("inside"), "teamed": bool(before.get("teamed"))}
+    emit("defeat_respawn", zone=zone, at=here, zone_before=before["zone"], sent_out=zone != before["zone"],
+         health=health, max=maximum, inside_before=before.get("inside"), teamed=bool(before.get("teamed")))
 
 
 def trail_team_up(kind, **data):
@@ -2873,6 +3267,9 @@ async def team_up_wait(client, zone, original_send_key):
                     return
                 team_up["queue_open"] = False
                 team_up["instance"] = await client.zone_name()
+                # The team's dungeon, held through its inner doors (dungeon.Inside): team_up's own
+                # instance ends at the first door in (2026-11-29, the Sunken City tower).
+                note_dungeon(INSIDE.enter(team_up["instance"], "team up", outside=zone, now=time.time()))
                 emit("team_up_joined", zone=team_up["instance"], waited=round(time.time() - started),
                      health=await client.stats.current_hitpoints())
                 # A Team Up only loads once others have joined, so there are always teammates.
@@ -3290,6 +3687,10 @@ async def combat_loop(client):
         if await client.in_battle():
             logger.debug(f"Client {client.title} in combat, handling combat.")
             before = {"zone": await client.zone_name(), "objective": state.get("quest_objective")}
+            with contextlib.suppress(Exception):
+                # For a defeat: where the duel was, and whether it was inside and with a team.
+                before.update(at=await position_of(client), inside=await inside_reason(client, before["zone"]),
+                              teamed=team_instance(before["zone"]))
             emit("combat_start", health=await client.stats.current_hitpoints(), position=str(await client.body.position()))
             battle = make_battle(client)
             report = asyncio.create_task(report_combat_reads(client))
@@ -3464,6 +3865,7 @@ async def answer_box(client, by, idle=None, first_seen=None, owners=OWNERS):
     tree, window = found
     key = box_key(window)
     box_seen.seen({key})
+    await note_dungeon_box(client, window.texts)
     clock = time.time()
     decision = window_policy.decide(window, now=clock, first_seen=box_seen.since(key) if first_seen is None else first_seen,
                                     idle=idle_seconds() if idle is None else idle, owners=owners, popup=True)
@@ -3806,7 +4208,7 @@ async def tutorial_loop(client):
 
 
 LOOPS = (in_combat_loop, combat_loop, dialogue_loop, quest_menu_loop, popup_loop, questing_loop, team_up_button_loop,
-         tutorial_loop)
+         tutorial_loop, dungeon_watch_loop)
 
 
 async def deck_idle_loop(client):
@@ -4655,6 +5057,7 @@ async def world_trip(client, world):
             text, buttons = await read_message_box(client)
         if "dungeon" not in text.lower():
             return False
+        await note_dungeon_box(client, [text])
         no = window_policy.pick_button([("", label) for _w, label in buttons])
         if no is not None:
             await client.mouse_handler.click_window(buttons[no][0])

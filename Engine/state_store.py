@@ -119,6 +119,8 @@ STORES = {spec.name: spec for spec in (
          "places where a jump landed: landings and hops prefer them"),
     Spec("collectibles", SHARED, "record", None, 2000, "collectibles.json",
          "where quest items were seen, by zone and item"),
+    Spec("fountains", SHARED, "record", None, 500, "fountains.json",
+         "fountains he used to get health back, and whether they gave any (dungeon.py)"),
 )}
 
 # The engine's logs: (bytes before a new part is started, older parts kept). The app's log view

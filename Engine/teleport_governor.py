@@ -240,6 +240,13 @@ LIMITS = {
     "door_stop_short": Limit(450.0, "units", "A jump toward a zone door lands about this far short of it and he walks in. Landing "
                              "on the door's trigger mid-teleport lost the client three times at Ravenwood's exit (2026-11-24)."),
     "door_jump_margin": Limit(200.0, "units", "Nearer the door than door_stop_short plus this, he only walks in."),
+    # --- inside a dungeon or a small room: up to the enemies in the way (dungeon.py) ---------------
+    "guard_walk_most": Limit(2500.0, "units", "Inside, an enemy in the way this near is walked up to; a farther one alone gets "
+                             "one jump that lands guard_stop_short before it. With a team he always walks. In the Sunken City "
+                             "tower (2026-11-29 02:10Z) a 1,822-unit jump past the wraiths to the quest arrow was pulled back, "
+                             "and the wraiths' duel started 2.5 s later at the door."),
+    "guard_stop_short": Limit(600.0, "units", "...on the line from the enemy back towards him, never past it (the user, 2026-11-28: "
+                              "never overshoot)."),
     "landing_nearest": Limit(250.0, "units", "The landing is a walkable point of the zone at least this far from the door..."),
     "landing_farthest": Limit(900.0, "units", "...and at most this far (a point on the straight line can hang over nothing: near "
                               "the Nightside gate it put him in the clouds off the edge of the Commons, 2026-11-25)..."),

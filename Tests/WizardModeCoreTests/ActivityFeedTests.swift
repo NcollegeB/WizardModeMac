@@ -224,6 +224,19 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(failed?.title, "Could not reach Dragonspyre")
     }
 
+    func testDungeonAndDefeatLines() {
+        var memory = ActivityText.Memory()
+        let guardLine = ActivityText.describeEvent(["kind": "guard_first", "mob": "Wailing Wraith", "why": "small room",
+                                                    "away": 370, "how": "walk"], memory: &memory)
+        XCTAssertEqual(guardLine?.title, "Fighting Wailing Wraith in the way first")
+        XCTAssertNil(ActivityText.describeEvent(["kind": "zone_size", "zone": "WizardCity/WC_Hub", "span": 9000], memory: &memory))
+        let plan = ActivityText.describeEvent(["kind": "defeat_plan", "do": "rejoin", "why": "his team is still fighting in the dungeon"],
+                                              memory: &memory)
+        XCTAssertEqual(plan?.title, "Going back to the team's fight")
+        let rest = ActivityText.describeEvent(["kind": "health_rest_inside", "health": 249], memory: &memory)
+        XCTAssertEqual(rest?.title, "Resting where he is, inside the dungeon")
+    }
+
     func testZonesOfOtherWorldsLoseTheirCodeToo() {
         XCTAssertEqual(ActivityText.prettyZone("Krokotopia/KT_Interiors/KT_PalaceOfFire"), "Palace Of Fire")
         XCTAssertEqual(ActivityText.prettyZone("WizardCity/WC_Streets/WC_OldeTown"), "Olde Town")
