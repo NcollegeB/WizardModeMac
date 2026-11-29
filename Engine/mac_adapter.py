@@ -399,6 +399,7 @@ import teleport_governor
 import travel
 
 _nav_vertices = {}
+_nav_paths = {}   # zone -> its navigation graph's edges as (point, point) pairs (_zone_vertices)
 _direct_teleport = Client.teleport
 
 
@@ -408,11 +409,29 @@ async def _zone_vertices(client):
         try:
             from src.teleport_math import load_wad, parse_nav_data
             wad = await load_wad(zone)
-            vertices, _edges = parse_nav_data(await wad.get_file("zone.nav"))
+            vertices, edges = parse_nav_data(await wad.get_file("zone.nav"))
             _nav_vertices[zone] = list(vertices)
+            _nav_paths[zone] = _segments(_nav_vertices[zone], edges)
         except Exception:
             _nav_vertices[zone] = []
     return zone, _nav_vertices[zone]
+
+
+async def _zone_paths(client):
+    """(zone, its navigation points, its paths as (point, point) pairs)."""
+    zone, vertices = await _zone_vertices(client)
+    return zone, vertices, _nav_paths.get(zone, [])
+
+
+def _segments(vertices, edges):
+    """The navigation graph's edges, (start index, stop index), as pairs of points."""
+    out = []
+    for edge in edges or []:
+        with contextlib.suppress(Exception):
+            a, b = int(edge[0]), int(edge[1])
+            if a != b and 0 <= a < len(vertices) and 0 <= b < len(vertices):
+                out.append((vertices[a], vertices[b]))
+    return out
 
 
 async def _door_prompt(client):
@@ -665,19 +684,22 @@ OFF_MAP_DISTANCE = 900.0
 
 
 async def off_the_map(client):
-    """True when the wizard stands far from every walkable point of his zone.
+    """True when the wizard stands far from every walkable point and path of his zone.
 
     2026-11-25: walking the last steps toward the Nightside gate carried him off the edge of
     the Commons into the clouds. He logged back in there, every teleport from that spot was
     refused, and the client hung. Buildings are left out: their navigation points are not
     the floor (see rescue_if_underground).
+
+    Measured to the paths between the points too (off_paths): on 2026-11-29 the top of the
+    Chamber of Fire's ramp has points 4,100 units apart, and walking that path, or standing
+    by the boss on it, was taken for the void six times in an hour, each time a trip to the
+    hub at full health and the climb again.
     """
-    zone, vertices = await _zone_vertices(client)
+    zone, vertices, paths = await _zone_paths(client)
     if not vertices or "/Interiors/" in (zone or ""):
         return False
-    here = await client.body.position()
-    nearest = min((v.x - here.x) ** 2 + (v.y - here.y) ** 2 for v in vertices) ** 0.5
-    return nearest > OFF_MAP_DISTANCE
+    return off_paths(vertices, paths, await client.body.position()) > OFF_MAP_DISTANCE
 
 
 def _off_graph(vertices, xyz):
@@ -687,13 +709,32 @@ def _off_graph(vertices, xyz):
     return min((v.x - xyz.x) ** 2 + (v.y - xyz.y) ** 2 for v in vertices) ** 0.5
 
 
+def _to_segment(a, b, xyz) -> float:
+    """xyz's flat distance from the path a-b."""
+    dx, dy = b.x - a.x, b.y - a.y
+    length = dx * dx + dy * dy
+    t = 0.0 if length <= 0 else max(0.0, min(1.0, ((xyz.x - a.x) * dx + (xyz.y - a.y) * dy) / length))
+    return ((a.x + t * dx - xyz.x) ** 2 + (a.y + t * dy - xyz.y) ** 2) ** 0.5
+
+
+def off_paths(vertices, paths, xyz):
+    """xyz's flat distance from the zone's map: its nearest navigation point or the nearest
+    path between two of them (None when there are no points)."""
+    nearest = _off_graph(vertices, xyz)
+    for a, b in paths or []:
+        if nearest is not None and nearest <= 0:
+            break
+        nearest = _to_segment(a, b, xyz) if nearest is None else min(nearest, _to_segment(a, b, xyz))
+    return nearest
+
+
 async def off_map_distance(client):
-    """(zone, how far he stands from the nearest walkable point of it), rooms included; the
-    distance is None when the zone's navigation points are not known. The last ways out
-    (last_resort.py) watch it: on 2026-11-28 he stood 27,000 units out beside the dorm, and
-    off_the_map() leaves rooms out."""
-    zone, vertices = await _zone_vertices(client)
-    return zone, _off_graph(vertices, await client.body.position())
+    """(zone, how far he stands from the nearest walkable point or path of it), rooms
+    included; the distance is None when the zone's navigation points are not known. The
+    last ways out (last_resort.py) watch it: on 2026-11-28 he stood 27,000 units out beside
+    the dorm, and off_the_map() leaves rooms out."""
+    zone, vertices, paths = await _zone_paths(client)
+    return zone, off_paths(vertices, paths, await client.body.position())
 
 
 async def remember_ground_near(client, xyz, radius: float = 2500.0) -> bool:
