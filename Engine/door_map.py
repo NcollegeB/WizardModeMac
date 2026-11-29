@@ -11,7 +11,11 @@ Where a door leads is decided by the game server; no client file says it. Three 
    On 2026-11-24 the five Ravenwood school doors and their exits matched this way were walked
    live (Docs/Spell-Training.md). Volumes named "...ZoneEntry" are left out: they are the
    regions that put a place's name on the screen, not doors (Ravenwood's "The Commons Zone
-   Entry" has its centre 200 units from the Commons door).
+   Entry" has its centre 200 units from the Commons door). Except one that a trigger named
+   after the same place fires and that the place's own exit pairs with: the Commons' way into
+   Nightside is "NightsideZoneEntry", fired by "NightsideZoneEntryTrigger", and Nightside's way
+   out is "(Nightside Hub Exit)". Questing walked through it into Nightside on 2026-11-29
+   (01:37Z); without it no trip reached Mortis, or Dworgyn in the Death school past Nightside.
 2. The navigator's gates. Deimos's own navigator ships the doors between the main zones of
    each world (wizsprinter's traversalData/gates_list.txt). Each one is put on the door-like
    volume next to it when there is one, so the wizard walks through the game's own door.
@@ -159,6 +163,10 @@ def named_doors(zones) -> list:
             match += [volume for trigger, volume in parent.triggers
                       if key.casefold() in trigger.casefold() and volume in parent.volumes and volume not in match
                       and not volume.endswith("ZoneEntry")]
+            if not match:   # the one named region its own trigger fires (see the module text)
+                match = [volume for trigger, volume in parent.triggers
+                         if trigger.casefold() == f"{key}ZoneEntryTrigger".casefold()
+                         and volume.casefold() == f"{key}ZoneEntry".casefold() and volume in parent.volumes]
             if len(match) == 1:
                 claimed.add(match[0])
                 doors.append({"from": parent.zone, "to": interior.zone, "spot": list(parent.volumes[match[0]]),
@@ -184,19 +192,37 @@ def named_doors(zones) -> list:
     return doors
 
 
+def gate_kind_read(kind) -> bool:
+    """A gate kind the door map uses: walk-through doors ("standard") and the doors and rides
+    that want X pressed at them ("xNoWait", "xSkipRideKrok1", ...). Dungeon entrances and
+    exits are left to questing, which knows when one is wanted."""
+    return kind == "standard" or kind.startswith("x")
+
+
+def pressed(kind) -> bool:
+    """The gate is used by pressing X at its spot, not by walking through it."""
+    return kind != "standard"
+
+
+def ride(kind) -> bool:
+    """Pressing X starts a ride, which the game lets him skip with X once it is on its way:
+    two zone changes, not one (Krokotopia's boat to the Sphinx, Marleybone's coaches)."""
+    return "SkipRide" in kind
+
+
 def read_gates(path) -> list:
-    """(from, to, spot) for every gate in a navigator gates_list.txt."""
+    """(from, to, spot, kind) for every gate the door map uses in a navigator gates_list.txt."""
     out = []
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
                 parts = [part.strip() for part in line.strip().split(";")]
-                if len(parts) == 6 and parts[0] == "standard":
+                if len(parts) == 6 and gate_kind_read(parts[0]):
                     try:
                         spot = [float(parts[1]), float(parts[2]), float(parts[3])]
                     except ValueError:
                         continue
-                    out.append((parts[4], parts[5], spot))
+                    out.append((parts[4], parts[5], spot, parts[0]))
     except OSError:
         pass
     return out
@@ -258,8 +284,13 @@ class DoorMap:
         if self._gates is None:
             self._gates = []
             path = os.path.join(self.navigator_dir, "gates_list.txt") if self.navigator_dir else None
-            for start, goal, spot in read_gates(path) if path else ():
+            for start, goal, spot, kind in read_gates(path) if path else ():
                 door = {"from": start, "to": goal, "spot": spot, "volume": "", "source": "navigator"}
+                if pressed(kind):
+                    # Stood at and pressed, not walked through: its spot is where X is offered.
+                    door.update(press=True, ride=ride(kind), kind=kind)
+                    self._gates.append(door)
+                    continue
                 read = self.zone(start)
                 if read:
                     near = [(flat(at, spot), name, at) for name, at in read.doorish().items() if flat(at, spot) <= NEAR_DOOR]
@@ -270,9 +301,15 @@ class DoorMap:
         return [door for door in self._gates if world_of(door["from"]) == world]
 
     def doors(self, world) -> list:
-        """Every known door of a world; for each (zone, volume) only the best source is kept."""
+        """Every known door of a world; for each (zone, volume) only the best source is kept.
+        A door that wants X pressed comes first for its pair of zones: walking at a boat or an
+        X door does nothing, whatever volume a trip through it was put down to."""
         out, taken = [], set()
-        for door in [d for d in self._seen if world_of(d["from"]) == world] + self.named(world) + self.gates(world):
+        gates = self.gates(world)
+        press = [d for d in gates if d.get("press")]
+        pressed_pairs = {(d["from"], d["to"]) for d in press}
+        rest = [d for d in self._seen if world_of(d["from"]) == world] + self.named(world) + [d for d in gates if not d.get("press")]
+        for door in press + [d for d in rest if (d["from"], d["to"]) not in pressed_pairs]:
             key = (door["from"], door["volume"] or tuple(door["spot"]))
             pair = (door["from"], door["to"])
             if key in taken or (door["source"] == "navigator" and pair in {(d["from"], d["to"]) for d in out}):
