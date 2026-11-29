@@ -435,8 +435,18 @@ def vitals_low(health, max_health, mana, max_mana) -> str | None:
 POTIONS_KEPT_FOR_DUELS = 1   # out of a duel the guard leaves this many potions for one (health_guard)
 
 
-def vitals_restored(health, max_health, mana, max_mana, until=RECOVER_UNTIL) -> bool:
-    return (max_health <= 0 or health / max_health >= until) and (max_mana <= 0 or mana / max_mana >= MANA_RECOVER_UNTIL)
+def vitals_restored(health, max_health, mana, max_mana, until=RECOVER_UNTIL, mana_until=MANA_RECOVER_UNTIL) -> bool:
+    return (max_health <= 0 or health / max_health >= until) and (max_mana <= 0 or mana / max_mana >= mana_until)
+
+
+def mana_wanted(mana, max_mana) -> float:
+    """The share of his mana a recovery waits for: 80% once mana has been below the guard's
+    line in it (the user: below 30% hold, refill to 80%), else only that line. On 2026-11-29
+    a heal trip for health waited 36 to 74 s in the hub each time for the mana the Mark had
+    cost (72% back to 80%), and one whole trip was made for 69% mana."""
+    if max_mana > 0 and mana / max_mana < MANA_RECOVER_BELOW:
+        recovery["mana_too"] = True
+    return MANA_RECOVER_UNTIL if recovery.get("mana_too") else MANA_RECOVER_BELOW
 
 
 FIGHT_COSTS = LEARNED.handle("fight-costs")
@@ -479,11 +489,12 @@ async def health_guard(client) -> bool:
             return False
         zone = await client.zone_name()
         recovery.update(active=True, last_hp=health, last_mp=mana, last_gain=now, left_the_street=False, potion_tried=False,
-                        rest_here=None, until=health_wanted(zone))
+                        rest_here=None, until=health_wanted(zone), mana_too=False)
         emit("health_recovery_start", health=health, max=maximum, mana=mana, max_mana=max_mana, low=why,
              zone=zone, until=round(recovery["until"] * maximum))
     until = recovery.get("until") or heal_here.HEAL_TO   # for the zone he left from, not the hub he rests in
-    if vitals_restored(health, maximum, mana, max_mana, until):
+    mana_until = mana_wanted(mana, max_mana)
+    if vitals_restored(health, maximum, mana, max_mana, until, mana_until):
         recovery["active"] = False
         emit("health_recovery_done", health=health, max=maximum, mana=mana, max_mana=max_mana,
              rested_here=bool(recovery.get("rest_here")))
@@ -540,7 +551,7 @@ async def health_guard(client) -> bool:
         if wisps:
             await asyncio.sleep(1)
         health, maximum, mana, max_mana = await vitals(client)
-        if not vitals_restored(health, maximum, mana, max_mana, until) and await is_free(client):
+        if not vitals_restored(health, maximum, mana, max_mana, until, mana_wanted(mana, max_mana)) and await is_free(client):
             choice = await quickest_heal(client, health, maximum, mana, until)
             emit("heal_choice", way=choice["way"], seconds=choice["seconds"], other=choice["other"], wisps=len(wisps),
                  health=health, max=maximum, zone=zone)
@@ -881,12 +892,15 @@ async def set_waypoint(client, why, wait=True) -> bool:
     await client.send_key(MARK_KEY, 0.1)
     await asyncio.sleep(heal_here.MARK_SETTLE)
     has, _left = await recall_button(client)
-    if had and has is False:
-        # As Deimos's refill_potions: a press that left no mark where there was one is pressed again.
+    after = await client.stats.current_mana()
+    if had and has is False and not (mana is not None and after is not None and after < mana):
+        # As Deimos's refill_potions: a press that left no mark where there was one is pressed
+        # again, but not when the mana it costs went: the button can show grey for a moment
+        # after a new mark, and on 2026-11-29 a second press spent 10 more mana for nothing.
         await client.send_key(MARK_KEY, 0.1)
         await asyncio.sleep(1.0)
         has, _left = await recall_button(client)
-    after = await client.stats.current_mana()
+        after = await client.stats.current_mana()
     if xyz is None or not heal_here.marked(mana, after, had, has):
         emit("waypoint_not_marked", why=why, zone=zone, reason="no mana spent and no new mark shown", mana=after)
         return False
@@ -4136,6 +4150,13 @@ async def watchdog(client):
             }
         except Exception as exc:
             now = {"read_error": repr(exc)[:120]}
+        if now.get("zone"):
+            with contextlib.suppress(Exception):
+                if not await client.is_loading():
+                    # The rulebook's zone clock from when he got here, not from the next key or
+                    # jump: a zone a key took him to (Go To Hub, the home teleport) was first seen
+                    # by the Recall 1-2 minutes later on 2026-11-29, and held the full 20 s.
+                    teleport_governor.LEDGER.see_zone(now["zone"], time.time(), world_state.loading_ended_at())
         # No world stops questing (the user, 2026-11-26: "just keep going until he hits a
         # membership wall"). A new world is only written down.
         world = worlds.world_of(now.get("zone"))
