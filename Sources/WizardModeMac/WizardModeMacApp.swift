@@ -43,7 +43,7 @@ struct WizardModeMain {
 }
 
 /// The same engine control as the window, for a terminal:
-/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off restartFrozenGame=on teamUpAfterLoss=on teamUpAlways=off stayInWorld=on stayWorld=<world key>|here member=on spellTraining=on autoEquip=on smartCombat=off travelMode=jump|hops|walk teamUpWaitMinutes=5|7|10|15 autoLogin=on]`,
+/// `--engine-start [questing=off combat=off dialogue=off sideQuests=off potions=off healthGuard=off restartFrozenGame=on teamUpAlways=off stayInWorld=on stayWorld=<world key>|here member=on spellTraining=on autoEquip=on smartCombat=off travelMode=jump|hops|walk teamUpWaitMinutes=5|7|10|15 autoLogin=on]`,
 /// `--engine-set <name>=on|off ...`,
 /// `--engine-status`, `--engine-stop`.
 enum EngineCommand {
@@ -74,7 +74,6 @@ enum EngineCommand {
             case "potions": flags.potions = value
             case "healthGuard": flags.healthGuard = value
             case "restartFrozenGame": flags.restartFrozenGame = value
-            case "teamUpAfterLoss": flags.teamUpAfterLoss = value
             case "teamUpAlways": flags.teamUpAlways = value
             case "stayInWorld": flags.stayInWorld = value
             case "member": flags.member = value
@@ -92,7 +91,7 @@ enum EngineCommand {
         func mark(_ value: Bool?) -> String { value == true ? "on" : "off" }
         var lines = ["Engine: \(status.phase)" + (status.recovering == true ? ", recovering health" : "") + (status.stopReason.map { " (\($0))" } ?? "") + (status.isLive() ? "" : " [not running]")]
         lines.append("Questing \(mark(status.questing)) · Combat \(mark(status.combat)) · Dialogue \(mark(status.dialogue)) · Side quests \(mark(status.sideQuests)) · Potions \(mark(status.potions))"
-                     + (status.teamUpAlways == true ? " · Team Up first" : status.teamUpAfterLoss == true ? " · Team Up after a loss" : ""))
+                     + (status.teamUpAlways == false ? " · Dungeons solo" : status.teamUpAlways == true ? " · Dungeons with Team Up" : ""))
         if let teamUp = status.teamUp { lines.append(teamUp) }
         // The dry runs left the app (user, 2026-11-26), so they are neither offered nor shown here.
         if status.autoEquip == true {

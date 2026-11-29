@@ -153,7 +153,7 @@ def team_up_test(place):
         hold_before_entering(e)
         team_up = e.team_up
         team_up["test"] = True
-        e.flags["teamUpAfterLoss"] = True
+        e.flags["teamUpAlways"] = True   # Team Up for dungeons and bosses
         started = time.time()
         await asyncio.sleep(8)  # time for a travel mode written to control.json just after the start
         # Not into mob streets with nothing to cast (2026-11-25: 6 mana, lost in Triton Avenue).

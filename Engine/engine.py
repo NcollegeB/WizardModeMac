@@ -39,10 +39,10 @@ in-game gold) unless --no-potions is given or the control file turns them off.
   world's hub elsewhere, if nothing else helps) until back at 95%. Home, hubs and wisps
   come from the game's data and what the engine has seen: see places.py.
   Deimos alone walks a low-level wizard without potions straight back into the fight.
-- Team Up after a loss (not in Deimos, off unless --team-up-after-loss): after the
-  wizard loses a duel, the next time questing enters a sigil on the same objective it
-  presses the sigil's Team Up button instead of X, waits up to seven minutes for a
-  team, and enters alone if none forms.
+- Team Up or Solo for dungeons and bosses (not in Deimos; Team Up unless --no-team-up-always):
+  with Team Up, questing presses a sigil's Team Up button instead of X, once per objective and
+  again after a loss there, waits up to seven minutes for a team, and enters alone if none
+  forms. With Solo he never queues (team_up_rules.py).
 - screen watchdog (not in Deimos): see screen_watch.py. The app reports pop-ups, a still
   screen and Wine crash boxes; the engine closes the pop-ups and crash boxes and, with
   --restart-frozen-game and automatic login, restarts a frozen client.
@@ -125,11 +125,11 @@ parser.add_argument("--no-potions", action="store_true")
 parser.add_argument("--no-health-guard", action="store_true")
 parser.add_argument("--no-smart-combat", action="store_true")
 parser.add_argument("--combat-mode", default="auto", choices=["auto", "fast", "safe", "boss"])
-parser.add_argument("--team-up-after-loss", action="store_true")
 parser.add_argument("--team-up-always", dest="team_up_always", action="store_true", default=True,
-                    help="queue for Team Up at every boss or dungeon entrance that offers it, not only after a loss (default)")
+                    help="dungeons and bosses through Team Up: queue at every entrance that offers it, and again "
+                         "after a loss there (default)")
 parser.add_argument("--no-team-up-always", dest="team_up_always", action="store_false",
-                    help="use Team Up only as a rematch after a loss (if that option is on)")
+                    help="dungeons and bosses solo: never queue for Team Up")
 parser.add_argument("--stay-in-world", action="store_true",
                     help="side quests of the world he is in; never the main quest out of it (quest_book.py)")
 parser.add_argument("--team-up-wait-minutes", default="7", metavar="MINUTES",
@@ -182,7 +182,7 @@ flags = {"questing": args.questing, "combat": args.combat, "dialogue": args.dial
          "potions": not args.no_potions, "healthGuard": not args.no_health_guard,
          "restartFrozenGame": args.restart_frozen_game,
          "smartCombat": not args.no_smart_combat,
-         "teamUpAfterLoss": args.team_up_after_loss, "teamUpAlways": args.team_up_always,
+         "teamUpAlways": args.team_up_always,
          # Not in Deimos (user, 2026-11-26: "a side quest toggle"): quests of this world only.
          "stayInWorld": args.stay_in_world,
          # Not in Deimos (user, 2026-11-28: "add a toggle between membership and not"): with a
@@ -2555,11 +2555,11 @@ async def init_client_attrs(client):
     install_team_up(client)
 
 
-# Team Up after a loss. Not in Deimos: its questing always presses X at a sigil, and
-# its use_team_up setting is read only by Auto Sigil farming (src/sigil.py). The
-# user's rule is solo play, with this one opt-in exception: once the wizard has lost
-# a duel, the next sigil on the same objective is entered through the game's Team Up
-# button. If no team forms within team_up_wait_seconds() the queue is left and he goes in alone.
+# Team Up or Solo for dungeons and bosses (team_up_rules.py). Not in Deimos: its questing always
+# presses X at a sigil, and its use_team_up setting is read only by Auto Sigil farming
+# (src/sigil.py). With Team Up picked (the default), a sigil is entered through the game's Team
+# Up button once per objective, and again after a loss there. If no team forms within
+# team_up_wait_seconds() the queue is left and he goes in alone. With Solo he never queues.
 # Deimos's own team_up waits for a team forever.
 TEAM_UP_CONFIRM = ["WorldView", "TeamUpConfirmationWindow", "TeamUpConfirmationBackground", "TeamUpButton"]
 # How long he waits for a team: settings["teamUpWaitMinutes"], 7 minutes unless the user says
@@ -2593,7 +2593,7 @@ TEAM_UP_ARMED_FOR = team_up_rules.ARMED_FOR
 TEAM_UP_JOIN_FIGHT_FOR = 180
 team_up = {"armed": None, "waiting": False, "status": None, "instance": None, "task": None,
            "joining": False, "largest_team": None, "sigil": None, "tried": set(),
-           "spent": set(),  # objectives "Always use Team Up first" already had its one try on
+           "spent": set(),  # objectives Team Up already had its one try on
            "queue_open": False, "queue_zone": None}  # the game's queue is up (team_up_queue_guard)
 if args.team_up_lost_to:
     # A loss under an engine that came before this one (the main run hands the game over
@@ -3085,7 +3085,7 @@ async def note_duel_outcome(client, before):
     team_up["landing_failures"] = 0
     team_up["spent"].discard(objective_key(before["objective"]))
     emit("duel_lost", objective=before["objective"], zone_before=before["zone"], zone_after=zone,
-         health=health, team_up_armed=flags["teamUpAfterLoss"])
+         health=health, team_up_armed=team_up_enabled())
     # Where he came back, checked, for after_defeat_step: rejoin the team's fight or recover first.
     here = None
     with contextlib.suppress(Exception):
@@ -3110,12 +3110,12 @@ def team_up_armed_for(objective):
 
 
 def team_up_enabled() -> bool:
-    """Either Team Up option is on: after a loss (the default way) or always first."""
+    """Team Up, not Solo, is picked for dungeons and bosses."""
     return team_up_rules.enabled(flags)
 
 
 def team_up_due(objective, entering=False) -> bool:
-    """See team_up_rules.due: after a loss on this objective, or Always mode's one try."""
+    """See team_up_rules.due: Team Up's one try per objective, or the rematch after a loss on it."""
     return team_up_rules.due(flags, team_up["armed"], team_up["spent"], objective, time.time(), entering)
 
 
@@ -3467,7 +3467,6 @@ async def team_up_button_loop(client):
                 await team_up_queue_guard(client)
         with contextlib.suppress(Exception):
             if (team_up_enabled() and questing_running() and not team_up["waiting"]
-                    and (team_up["armed"] or flags.get("teamUpAlways"))
                     and await is_visible_by_path(client, TEAM_UP_BUTTON)
                     and team_up_due(await read_objective(client)) and await is_free(client)):
                 emit("team_up_button_seen", zone=await client.zone_name())
@@ -3538,10 +3537,10 @@ def marker_key(zone, where):
 
 
 def install_team_up(client):
-    """Use Team Up instead of entering a boss sigil alone, after a loss there.
+    """Use Team Up instead of entering a boss sigil alone, when Team Up is picked (team_up_rules.due).
 
     Questing either presses X at a sigil (Bastilla Gravewynd) or teleports straight onto a
-    walk-in sigil (Foulgaze). Both are intercepted while Team Up is armed for the objective.
+    walk-in sigil (Foulgaze). Both are intercepted while Team Up is due for the objective.
     """
     if getattr(client, "_team_up_installed", False):
         return
@@ -3553,7 +3552,7 @@ def install_team_up(client):
             trail_team_up("teleport_held", reason="waiting in the Team Up queue")
             return None  # leaving the sigil would lose the queue
         if (team_up_enabled() and questing_running() and not team_up["joining"]
-                and (team_up["armed"] or flags.get("teamUpAlways")) and not await client.in_battle()):
+                and not await client.in_battle()):
             with contextlib.suppress(Exception):
                 objective = await read_objective(client)
                 if team_up_due(objective):

@@ -33,7 +33,7 @@ final class OptionRoundTripTests: XCTestCase {
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let engine = DeimosEngine(layout: .checkout(root), runDirectory: root.appendingPathComponent("run"))
         for start in [EngineFlags(), EngineFlags(questing: false, combat: false, dialogue: false, sideQuests: false, potions: false,
-                                                 healthGuard: false, restartFrozenGame: true, teamUpAfterLoss: true, teamUpAlways: false,
+                                                 healthGuard: false, restartFrozenGame: true, teamUpAlways: false,
                                                  stayInWorld: true, member: true, spellTraining: false, autoEquip: false, smartCombat: false, travelMode: "walk")] {
             let base = try json(start)
             var covered: [String] = []
