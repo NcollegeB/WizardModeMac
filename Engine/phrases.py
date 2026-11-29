@@ -133,6 +133,10 @@ TABLE = (
             "The last word of the quest book's title, after the world's name (\"Wizard City Quests\").",
             ("quest_book",)),
 
+    Phrases("ALL_WORLDS", ("all worlds",),
+            "The quest book's World Select option that lists the quests of every world, tried when "
+            "the main quest's world has no option of its own or is not known.", ("quest_book",)),
+
     # --- the spell trainer (spell_plan.py) ------------------------------------------------------
     Phrases("TRAINER_ENTRY", (r"\btrain", r"\bspells?\b"),
             "The trainer's menu entry for spells (any case).", ("spell_plan",), pattern=True),
@@ -239,6 +243,7 @@ ARROW_QUEST_PREFIXES = words("ARROW_QUEST_PREFIXES")
 DEFEAT = words("DEFEAT")[0]
 COLLECT = words("COLLECT")[0]
 QUEST_BOOK_TITLE = words("QUEST_BOOK_TITLE")
+ALL_WORLDS = words("ALL_WORLDS")[0]
 TRAINER_ENTRY = re.compile("|".join(words("TRAINER_ENTRY")), re.IGNORECASE)
 TRAINER_FREE = words("TRAINER_FREE")[0]
 REALM_LOAD = words("REALM_LOAD")

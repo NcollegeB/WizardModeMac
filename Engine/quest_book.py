@@ -11,6 +11,7 @@ import re
 
 import phrases
 import window_policy
+import window_sweep
 
 try:  # the choice below is tested on any Python; the clicks need the engine's runtime
     from wizwalker import Keycode
@@ -26,6 +27,21 @@ ALL_TAB = BOOK + ["QuestLogAllButton"]
 TITLE = BOOK + ["wndTitleScroll"]
 NEXT_PAGE = BOOK + ["btnNextPage"]
 TRACKED = ["WorldView", "windowHUD", "QuestHelperHud", "ElementWindow", "", "txtGoalName"]
+# The book's World Select. The book lists the quests of the world he is in; another world's
+# are behind this button. Live, 2026-11-29: with "side quests in one world only" off, the game
+# had tracked a Wizard City side quest again, and the main quest, in Krokotopia, was on no page
+# the engine read. Picked by hand: wndSelectWorldWindow/SelectWorldButton, the world's option
+# (opt0, opt1...), then the main quest's goal line. Found by name anywhere under the book, so a
+# parent window that differs does not matter.
+WORLD_SELECT_BUTTON = "SelectWorldButton"
+# The options it shows (the run thread, 2026-11-29): optCurrentWorld "Wizard City", opt0 "All
+# Worlds", opt1 "Grizzleheim", opt2 "Krokotopia"... Picked by their text, never their place.
+WORLD_OPTION = re.compile(r"^opt")
+WORLD_TITLE = "txtQuestTitle"   # "<center>Wizard City Quests", inside wndSelectWorldWindow
+# The option of the world he is in, by its window's name: the book is turned back to it after
+# another world's page was shown, because the side quest picker reads the page the book opens on.
+CURRENT_WORLD_OPTION = "optCurrentWorld"
+LOOK_MOST = 600   # windows looked at under the book per search
 
 
 def clean(text):
@@ -64,6 +80,32 @@ def pick_side_quest(entries, world, skip=(), skip_tracked=False):
         if world in (e["world"] + " " + e["zone"]).lower():
             return e
     return None
+
+
+def plain(text) -> str:
+    """Text without any of its layout tags: clean() keeps only what comes before the first tag
+    left after <center>, so a title wrapped in a colour tag read as nothing."""
+    return re.sub(r"<[^>]*>", "", text or "").strip()
+
+
+def letters(text) -> str:
+    return re.sub(r"[^a-z]", "", plain(text).lower())
+
+
+def same_world(label, world) -> bool:
+    """A World Select option, or the book's title, names `world` (as the game's world list or the
+    book writes it): letters only, any case, so "Wizard City" is "wizardcity"."""
+    return bool(letters(label)) and letters(label) == letters(world)
+
+
+def pick_main_quest(entries):
+    """The main quest's entry among the book's entries, or None (never the Quest Finder)."""
+    return next((e for e in entries if e["main"] and not e.get("finder")), None)
+
+
+def pick_world_option(options, world):
+    """The (window, name, label) of the World Select option naming `world`, or None."""
+    return next((option for option in options if same_world(option[2], world)), None)
 
 
 async def text_at(client, path):
@@ -257,6 +299,157 @@ async def _track_side_quest(client, world, skip, skip_tracked, seen_out, refused
                 await asyncio.sleep(0.8)
         return None
     finally:
+        with contextlib.suppress(Exception):
+            await _toggle_book(client, False)
+
+
+async def _under_book(client, match):
+    """Visible windows under the book whose name `match` accepts, as [(window, name)]."""
+    root = await get_window_from_path(client.root_window, BOOK)
+    found, pending, budget = [], [root] if root else [], LOOK_MOST
+    while pending and budget > 0:
+        window = pending.pop()
+        children = []
+        with contextlib.suppress(Exception):
+            children = await window.children()
+        for child in children:
+            budget -= 1
+            with contextlib.suppress(Exception):
+                if not await child.is_visible():
+                    continue
+                name = await child.name() or ""
+                if match(name):
+                    found.append((child, name))
+                pending.append(child)
+    return found
+
+
+def title_world(title) -> str:
+    """The world a book title names ("krokotopia" from "Krokotopia Quests"), or "" when the title
+    names none (empty, or the All tab's)."""
+    title = plain(title)
+    if not title.lower().endswith(tuple(phrases.QUEST_BOOK_TITLE)) or "all current" in title.lower():
+        return ""
+    return world_label(title)
+
+
+async def book_world(client) -> str:
+    """The world the open book shows, from its title above World Select, or "" when unread."""
+    for window, _name in await _under_book(client, lambda name: name == WORLD_TITLE):
+        with contextlib.suppress(Exception):
+            found = title_world(await window.maybe_text())
+            if found:
+                return found
+    with contextlib.suppress(Exception):
+        return title_world(await _title_text(client))
+    return ""
+
+
+async def show_world(client, world, seen_out=None) -> bool:
+    """Turn the open book to `world`'s quests with its World Select. True when its option was
+    pressed and the book's title then names that world, or names none it can read (the caller's
+    check that the main quest is tracked is the one that counts); False when there is no such
+    option or the title names another world. `seen_out` receives the options' labels."""
+    if same_world(await book_world(client), world):
+        return True
+    for _ in range(2):
+        buttons = await _under_book(client, lambda name: name == WORLD_SELECT_BUTTON)
+        if not buttons:
+            return False
+        await client.mouse_handler.click_window(buttons[0][0])
+        await asyncio.sleep(1.2)
+        options = [(window, name, plain(await window_sweep.read_text(window, name)))
+                   for window, name in await _under_book(client, lambda name: bool(WORLD_OPTION.match(name)))]
+        if seen_out is not None:
+            seen_out[:] = [label for _w, _n, label in options]
+        pick = pick_world_option(options, world)
+        if pick is None:
+            continue
+        await client.mouse_handler.click_window(pick[0])
+        await asyncio.sleep(1.5)
+        shown = await book_world(client)
+        return not shown or same_world(shown, world)
+    return False
+
+
+async def show_current_world(client) -> bool:
+    """Turn the open book back to the world he is in (World Select, its current-world option)."""
+    buttons = await _under_book(client, lambda name: name == WORLD_SELECT_BUTTON)
+    if not buttons:
+        return False
+    await client.mouse_handler.click_window(buttons[0][0])
+    await asyncio.sleep(1.2)
+    found = await _under_book(client, lambda name: name == CURRENT_WORLD_OPTION)
+    if not found:
+        return False
+    await client.mouse_handler.click_window(found[0][0])
+    await asyncio.sleep(1.0)
+    return True
+
+
+async def _main_on_pages(client, seen_out=None):
+    """The main quest's entry on the book's pages from the first, or None."""
+    await _first_page(client)
+    seen = []
+    for _page in range(6):
+        page = [e for e in [await _entry(client, i) for i in range(4)] if e]
+        if seen_out is not None:
+            seen_out.extend(page)
+        fresh = [e for e in page if (e["name"], e["goal"]) not in seen]
+        seen += [(e["name"], e["goal"]) for e in page]
+        chosen = pick_main_quest(fresh)
+        if chosen or not fresh or not await is_visible_by_path(client, NEXT_PAGE):
+            return chosen
+        await click_window_by_path(client, NEXT_PAGE)
+        await asyncio.sleep(0.8)
+    return None
+
+
+async def track_main_quest(client, world=None, seen_out=None, options_out=None, refused_out=None):
+    """Track the main quest from the book: on the page of the world he is in, else on `world`'s
+    page (World Select; `world` as the game names it, "Krokotopia"), else on the All Worlds page.
+    Returns its entry, or None.
+    The book is closed again either way; the caller checks that the game now tracks a main quest.
+    `seen_out` receives the entries read, `options_out` the World Select's labels, `refused_out`
+    the name of a quest the Quest Helper refused."""
+    with window_policy.OWNERS.holding("quest book", seconds=BOOK_HOLD_SECONDS):
+        return await _track_main_quest(client, world, seen_out, options_out, refused_out)
+
+
+async def _track_main_quest(client, world, seen_out, options_out, refused_out):
+    await _box_answer(client, ("not allowed", NO_QUESTS_HERE), tries=1)
+    if not await _toggle_book(client, True):
+        return None
+    turned = False
+    try:
+        # The world's pages are on the Mainline and Side tab (the All tab's title names no world).
+        if await is_visible_by_path(client, SORT_MAIN_AND_SIDE):
+            await click_window_by_path(client, SORT_MAIN_AND_SIDE)
+            await asyncio.sleep(0.8)
+        # His world's page first, then the main quest's world, then every world's.
+        for where in [None] + ([world] if world else []) + [phrases.ALL_WORLDS]:
+            if where is not None:
+                turned = True
+                if not await show_world(client, where, options_out):
+                    continue
+            chosen = await _main_on_pages(client, seen_out)
+            if chosen is None:
+                continue
+            for _ in range(5):
+                if await is_visible_by_path(client, chosen["activate"]):
+                    await click_window_by_path(client, chosen["activate"])
+                await asyncio.sleep(0.2)
+                if await _refused_helper(client):
+                    if refused_out is not None:
+                        refused_out.append(chosen["name"])
+                    return None
+            await asyncio.sleep(1.5)
+            return chosen
+        return None
+    finally:
+        if turned:
+            with contextlib.suppress(Exception):
+                await show_current_world(client)
         with contextlib.suppress(Exception):
             await _toggle_book(client, False)
 
