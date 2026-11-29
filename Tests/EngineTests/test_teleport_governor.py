@@ -14,6 +14,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "Engine"))
+import patrols  # noqa: E402
 import teleport_governor as gov  # noqa: E402
 import travel  # noqa: E402
 
@@ -56,6 +57,8 @@ class World:
         self.walking_works = True
         self.walk_outcome = "arrived"   # what a walk along the graph comes to when it does not work
         self.jumps, self.walks, self.steps, self.lines, self.walked_in = [], [], [], [], []
+        self.avoided = []               # what each walk was asked to keep clear of (None: nothing)
+        self.refuse_patrol_walks = True   # as mac_adapter: a straight walk through a patrol path is not made
 
     # -- the hands ----------------------------------------------------------------------
     def now(self):
@@ -96,8 +99,13 @@ class World:
             self.here = P(xyz.x, xyz.y, xyz.z)
         return self.walking_works
 
-    async def walk(self, xyz, avoid_doors):
+    async def walk(self, xyz, avoid_doors, avoid=None):
         self.walks.append((self.t, gov.flat(self.here, xyz), avoid_doors))
+        self.avoided.append(avoid)
+        if avoid is not None and self.refuse_patrol_walks:
+            room = gov.crosses_patrols(self.here, [P(xyz.x, xyz.y, xyz.z)], avoid)
+            if room is not None:
+                return "patrol in the way"
         if self.walking_works:
             self.t += gov.flat(self.here, xyz) / 500
             self.here = P(xyz.x, xyz.y, xyz.z)
@@ -1531,18 +1539,17 @@ class GentleRamp(unittest.IsolatedAsyncioTestCase):
 
 class WalkWhileHolding(unittest.IsolatedAsyncioTestCase):
     """2026-11-29: the long-jump holds (30-45 s) were most of the travel time. While one runs he
-    walks the route on his level, only where no mob stands within mob_clear of the way."""
+    walks the route on his level, only where no mob stands within mob_clear of the way. On by
+    default since the user's yes that night ("sure ... yeah I like that idea")."""
 
-    def setUp(self):
-        gov.set_limit("hold_walk_from", 10.0)   # off by default (the user's pick, 2026-11-28); these test it on
-        self.addCleanup(gov.set_limit, "hold_walk_from", 1e9)
-
-    async def test_off_by_default(self):
+    async def test_on_by_default_and_can_be_turned_off(self):
+        self.assertEqual(gov.limit("hold_walk_from"), 10.0)
+        self.assertEqual(gov.limit("mob_clear"), 2000.0, "the user's pick: \"keep it to be 2000\"")
         gov.set_limit("hold_walk_from", 1e9)
+        self.addCleanup(gov.set_limit, "hold_walk_from", 10.0)
         w = self.world([])
         await arrive(w, P(30000, 0))
         self.assertFalse(any(kind == "walked_while_holding" for _, kind, _ in w.lines))
-        gov.set_limit("hold_walk_from", 10.0)
 
     def world(self, mobs):
         w = settled(World())
@@ -1580,9 +1587,10 @@ class LandingsOffMobs(unittest.IsolatedAsyncioTestCase):
     def test_the_spot_moves_off_a_mob(self):
         zone_map = line_map(length=20000, spacing=250)
         here, point, target = P(0, 0), P(5000, 0), P(15000, 0)
-        moved = gov.clear_landing(here, point, target, zone_map, [(5000.0, 200.0, 0.0)], lambda v: True)
+        move = gov.limit("hop_mob_move")
+        moved = gov.clear_landing(here, point, target, zone_map, [(5000.0, 200.0, 0.0)], lambda v: True, move)
         self.assertGreater(math.hypot(moved.x - 5000, moved.y - 200), gov.limit("landing_mob_clear"))
-        self.assertLessEqual(gov.flat(moved, point), gov.limit("landing_mob_move"))
+        self.assertLessEqual(gov.flat(moved, point), move)
         self.assertIs(gov.clear_landing(here, point, target, zone_map, [], lambda v: True), point, "no mobs: as planned")
 
     async def test_a_hop_lands_clear_of_mobs(self):
@@ -1597,6 +1605,170 @@ class LandingsOffMobs(unittest.IsolatedAsyncioTestCase):
         for _, _, _, point in w.jumps:
             if gov.flat(point, P(30000, 0)) > 100:   # not the jump onto the target itself
                 self.assertGreater(math.hypot(point.x - 10000, point.y - 100), gov.limit("landing_mob_clear"))
+
+
+def patrolled(w, mobs):
+    """w with mobs whose spots `mobs(t)` gives as [(key, x, y, z)], read through hands.mobs and
+    hands.danger as mac_adapter reads them: each read goes into a patrols.Patrols."""
+    tracker = patrols.Patrols()
+
+    async def read():
+        seen = mobs(w.t)
+        tracker.see(w.zone, w.t, seen, (w.here.x, w.here.y, w.here.z))
+        return [(x, y, z) for _key, x, y, z in seen]
+
+    def danger(zone, target, paths=True, moving=False):
+        return tracker.danger(zone, w.t, spare=(target.x, target.y), spare_radius=gov.limit("target_mob_room"),
+                              paths=paths, moving=moving)
+
+    w.mobs, w.danger, w.tracker = read, danger, tracker
+    return w
+
+
+async def watch_for(w, seconds, every=3.0):
+    """The mobs read every few seconds for a while before the move, as earlier moves read them."""
+    end = w.t + seconds
+    while w.t < end:
+        await w.mobs()
+        w.t += every
+
+
+def ladder_map():
+    """Two streets 6,000 apart (y=0 and y=6,000) from x=0 to x=20,000, joined at both ends."""
+    low = [P(x, 0) for x in range(0, 20001, 500)]
+    high = [P(x, 6000) for x in range(0, 20001, 500)]
+    left = [P(0, y) for y in range(500, 6000, 500)]
+    right = [P(20000, y) for y in range(500, 6000, 500)]
+    vertices = low + high + left + right
+    index = {(v.x, v.y): i for i, v in enumerate(vertices)}
+    edges = []
+    for street in (low, high):
+        edges += [(index[(a.x, a.y)], index[(b.x, b.y)]) for a, b in zip(street, street[1:])]
+    for x, side in ((0, left), (20000, right)):
+        column = [P(x, 0)] + side + [P(x, 6000)]
+        edges += [(index[(a.x, a.y)], index[(b.x, b.y)]) for a, b in zip(column, column[1:])]
+    return gov.ZoneMap(vertices, travel.Graph(vertices, edges))
+
+
+def crossing(x, low=-3000.0, high=3000.0, speed=200.0, key="golem"):
+    """A mob walking back and forth across the street along x=`x`, from y=low to y=high."""
+    span = high - low
+
+    def mobs(t):
+        walked = (t * speed) % (2 * span)
+        y = low + (walked if walked <= span else 2 * span - walked)
+        return [(key, x, y, 0.0)]
+    return mobs
+
+
+class NeverThroughAPatrolPath(unittest.IsolatedAsyncioTestCase):
+    """The user, 2026-11-29: "As long as he isn't walking in paths of monsters which should be a no
+    no unless he needs the monster for a quest or something" "just avoid those at all costs"."""
+
+    def test_a_way_through_a_path_is_found_out(self):
+        beat = patrols.Danger([(5000.0, y) for y in range(-3000, 3001, 250)])
+        way = [P(x, 0) for x in range(500, 10001, 500)]
+        self.assertIsNotNone(gov.crosses_patrols(P(0, 0), way, beat))
+        self.assertIsNone(gov.crosses_patrols(P(0, 0), way[:4], beat), "the way stops 3,000 short of it")
+        beside_him = patrols.Danger([(200.0, 300.0)])
+        self.assertIsNone(gov.crosses_patrols(P(0, 0), [P(400, 0)], beside_him), "leaving where he stands")
+        self.assertIsNotNone(gov.crosses_patrols(P(0, 0), [P(400, 0), P(2000, 0)], beside_him))
+
+    def test_a_hold_walk_goes_around_a_patrol(self):
+        zone_map = ladder_map()
+        beat = patrols.Danger([(x, 0.0) for x in range(8000, 12001, 250)])   # a beat on the low street
+        point = gov.hold_walk_point(P(0, 0), P(20000, 0), zone_map, 40.0, beat)
+        self.assertIsNotNone(point)
+        self.assertEqual(point.y, 6000, "along the high street, around the beat")
+        self.assertGreater(beat.clearance((point.x, point.y)), gov.limit("mob_clear"))
+
+    def test_a_hold_walk_stops_short_of_a_patrol_it_cannot_go_around(self):
+        zone_map = line_map()
+        beat = patrols.Danger([(6000.0, y) for y in range(-3000, 3001, 250)])   # across the only street
+        point = gov.hold_walk_point(P(0, 0), P(30000, 0), zone_map, 40.0, beat)
+        self.assertIsNotNone(point)
+        self.assertLessEqual(point.x, 6000 - gov.limit("mob_clear"), "stops clear of it, never through")
+
+    async def test_the_last_stretch_is_not_walked_through_a_path(self):
+        w = patrolled(settled(World()), crossing(2000.0))
+        await watch_for(w, 45)
+        target = P(3200, 0)
+        await arrive(w, target, mode="hops")
+        self.assertTrue(w.walks, "a walk was asked for...")
+        self.assertTrue(all(a is not None for a in w.avoided), "...asked to keep clear of the patrol...")
+        self.assertTrue(w.jumps, "...and refused: the move went on by jumps")
+        self.assertLess(gov.flat(w.here, target), 50, "and got there")
+
+
+class LandingsOffPatrolPaths(unittest.IsolatedAsyncioTestCase):
+    """The user, 2026-11-29: "and then after jumping make sure hes not in line with the parth"."""
+
+    async def test_a_hop_does_not_land_on_a_patrol_path(self):
+        w = patrolled(settled(World(zone_map=line_map(length=40000, spacing=250))), crossing(9500.0))
+        await watch_for(w, 60)
+        w.ledger = gov.Ledger()
+        settled(w)
+        await w.go(P(30000, 0), mode="jump")
+        hops = [point for _, _, _, point in w.jumps if gov.flat(point, P(30000, 0)) > gov.limit("target_mob_room")]
+        self.assertTrue(hops)
+        for point in hops:
+            self.assertGreater(abs(point.x - 9500.0), gov.limit("landing_mob_clear") - 1, "clear of the beat")
+        self.assertIn("landing_off_mobs", w.kinds())
+
+    async def test_not_in_line_with_where_a_mob_heads(self):
+        def heading_east(t):
+            return [("golem", 4000.0 + 150.0 * t, 1500.0, 0.0)]   # walks east along y=1,500
+        tracker = patrols.Patrols()
+        for t in (0.0, 3.0, 6.0):
+            tracker.see("Z", t, heading_east(t))
+        ahead = tracker.danger("Z", 6.0, paths=False)
+        x_now = 4000.0 + 150.0 * 6
+        self.assertLess(ahead.clearance((x_now + 1400.0, 1500.0)), 200, "the way it heads is in its line")
+        zone_map = line_map(length=40000, spacing=250)
+        planned = P(x_now + 1200.0, 0)
+        point, how, room_now, _paths = gov.landing_off_mobs(P(0, 0), planned, P(30000, 0), zone_map, ahead,
+                                                            lambda v: True, gov.limit("hop_mob_move"), ahead)
+        self.assertEqual(how, "moved")
+        self.assertGreater(room_now, gov.limit("landing_mob_clear"))
+
+    async def test_a_landing_waits_for_a_walking_mob_to_move_off(self):
+        def walking_north(t):   # across the street at x=8,700, where every landing within reach is
+            return [("golem", 8700.0, -2200.0 + 200.0 * (t - start), 0.0)]
+        w = settled(World(zone_map=line_map(length=40000, spacing=250)))
+        start = w.t
+        patrolled(w, walking_north)
+        await w.mobs()
+        w.t += 3.0
+        await w.go(P(30000, 0), mode="jump")
+        self.assertIn("landing_waits_for_mobs", w.kinds(), "every landing had the mob on it or ahead of it")
+        hop_at, _length, _start, point = w.jumps[0]
+        mob = (8700.0, -2200.0 + 200.0 * (hop_at - start))
+        self.assertGreater(math.hypot(point.x - mob[0], point.y - mob[1]), gov.limit("landing_mob_clear"),
+                           "it jumped once the mob had moved off")
+        waited = [data for _, kind, data in w.lines if kind == "landing_off_mobs"][0]["waited"]
+        self.assertGreater(waited, 0)
+        self.assertLessEqual(waited, gov.limit("patrol_wait_most"))
+
+
+class NotInDungeonsOrFights(unittest.IsolatedAsyncioTestCase):
+    """In a dungeon its guards are fought, and a "Defeat" step wants a fight: no mob is avoided
+    (mac_adapter.avoiding_mobs)."""
+
+    async def test_no_mob_is_avoided(self):
+        w = patrolled(settled(World(zone_map=line_map(length=40000, spacing=250))), crossing(9500.0))
+        await watch_for(w, 60)
+        reads = []
+        real = w.mobs
+
+        async def counted():
+            reads.append(w.t)
+            return await real()
+        w.mobs = counted
+        w.avoiding = lambda zone: False
+        await w.go(P(30000, 0), mode="jump")
+        self.assertEqual(reads, [], "the mobs are not even read")
+        self.assertNotIn("landing_off_mobs", w.kinds())
+        self.assertTrue(all(a is None for a in w.avoided))
 
 
 if __name__ == "__main__":
