@@ -13,6 +13,10 @@ the policy can tell the screen's layers from pop-ups by that data instead of by 
      of the other windows the policy already answers, to compare.
 
 usage: python3 Tools/Probes/probe_gui_layers.py [GameData folder] [window name ...]
+
+A layout's label and tooltip (m_sLabel, m_sTip, often a langcode key) are printed when it has
+them, so a control can be told by what it says: `... Pet` lists the pet controls, to find the
+HUD's way to play as the pet.
 """
 import collections
 import glob
@@ -71,7 +75,8 @@ def layouts(folder):
 
 
 def describe(element):
-    return f"class={element.get('Name')!r} style={own(element, 'm_Style')!r} flags={own(element, 'm_Flags')!r}"
+    words = "".join(f" {tag[3:].lower()}={own(element, tag)!r}" for tag in ("m_sLabel", "m_sTip") if own(element, tag))
+    return f"class={element.get('Name')!r} style={own(element, 'm_Style')!r} flags={own(element, 'm_Flags')!r}{words}"
 
 
 def main():
