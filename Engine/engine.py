@@ -3545,6 +3545,12 @@ def start_loops(client):
     return lifecycle.spawn_generation((loop.__name__, contained(loop(client))) for loop in LOOPS)
 
 
+# The stuck doctor's ways out that leave the stalled step (or the world) behind: no dorm trip
+# first to try the same step again from there. On 2026-11-29 (00:58 and 01:32Z) he went home at
+# full health while the photo quest he had stalled on was being swapped for another.
+MOVES_ON = ("switch_side_quest", "find_quest", "go_home")
+
+
 async def restart_loops(client, tasks, why):
     """Stop questing, combat and dialogue wherever each is waiting and start all of them again.
     A loop that will not stop is retired, not left running next to the new ones: Deimos can
@@ -3564,8 +3570,10 @@ async def restart_loops(client, tasks, why):
         closed = [path[-1] for path in MENU_EXITS if await is_visible_by_path(client, path)]
         if closed:
             await asyncio.wait_for(exit_menus(client, MENU_EXITS), 15)
-    if why.get("attempt") == 2 and not (await read_objective(client) or "").lower().startswith(phrases.COLLECT + " "):
-        # (not on a collect quest: those have no arrow to lead him back from the dorm)
+    if (why.get("attempt") == 2 and why.get("then") not in MOVES_ON
+            and not (await read_objective(client) or "").lower().startswith(phrases.COLLECT + " ")):
+        # (not on a collect quest: those have no arrow to lead him back from the dorm; and not
+        # when the stuck doctor is about to take him off this step anyway)
         state["reset_position"] = True  # same objective twice: start from the dorm instead of from here
     apply_questing(client)
     client.combat_status = flags["combat"]
@@ -3691,7 +3699,9 @@ async def watch_for_stall(client, now):
         notify(f"Your wizard stayed stuck on \u201c{where}\u201d after {STUCK_RESTARTS_BEFORE_FAILED} restarts, so the game is being restarted."
                if ended else "Your wizard is stuck and the game could not be restarted. He may need a hand.")
         return
-    state["restart_loops"] = {"reason": reason, "attempt": stuck["count"], "seconds": round(max(idle, circling, looping))}
+    doctor = diagnosis["action"] != "restart_loops" and not now.get("battle") and not state.get("doctor_task")
+    state["restart_loops"] = {"reason": reason, "attempt": stuck["count"], "seconds": round(max(idle, circling, looping)),
+                              "then": diagnosis["action"] if doctor else None}
     where = (objective or "").split("<")[0].strip() or "his current objective"
     if failed and not was_failed:
         notify(f"Your wizard is still stuck on \u201c{where}\u201d after {STUCK_RESTARTS_BEFORE_FAILED} restarts "
@@ -3700,7 +3710,7 @@ async def watch_for_stall(client, now):
         notify(f"Your wizard got stuck on \u201c{where}\u201d: {diagnosis['words']}.")
     emit("stalled", zone=now.get("zone"), objective=now.get("objective"), battle=now.get("battle"),
          failed=failed, **state["restart_loops"])
-    if diagnosis["action"] != "restart_loops" and not now.get("battle") and not state.get("doctor_task"):
+    if doctor:
         # The way out that fits the cause, once the loops have restarted. (Side questing's
         # "switch side quests if it cannot progress" is one of them: a side quest step that
         # stalls twice is dropped for another.)
@@ -3947,6 +3957,12 @@ away = {"place": "world", "since": 0.0, "attempts": 0, "last": 0.0, "checked": 0
 sweep = window_policy.Tracker()
 sweep_cache = {}          # top windows read at the last look (window_sweep.look)
 SWEEP_LOOK_SECONDS = 15   # how often every top window is looked at while he makes progress
+# While he makes no progress the windows are looked at more often, and read afresh now and then.
+# Each fresh read used to be made at every look: on 2026-11-29 (00:52-00:58Z, a photo quest he
+# could not do) one took 31 s and the next began a few seconds later, ten times over.
+SWEEP_IDLE_LOOK_SECONDS = 5
+SWEEP_FRESH_SECONDS = 60
+SWEEP_SLOW_SECONDS = 5.0  # a look that takes longer is logged (window_sweep_slow), with what it read
 
 
 async def menu_left_open(client):
@@ -3972,12 +3988,22 @@ async def menu_left_open(client):
         away["windows"] = []
         return "shopGUI"
     clock, idle = time.time(), idle_seconds()
-    if idle < window_policy.SWEEP_IDLE_SECONDS and clock - state.get("sweep_looked", 0) < SWEEP_LOOK_SECONDS:
+    stuck_here = idle >= window_policy.SWEEP_IDLE_SECONDS
+    if clock - state.get("sweep_looked", 0) < (SWEEP_IDLE_LOOK_SECONDS if stuck_here else SWEEP_LOOK_SECONDS):
         return None if not away["windows"] else away.get("menu")
     state["sweep_looked"] = clock
-    if idle >= window_policy.SWEEP_IDLE_SECONDS:
-        sweep_cache.clear()   # he is not getting anywhere: read every window afresh before closing any
+    fresh = stuck_here and clock - state.get("sweep_fresh", 0) >= SWEEP_FRESH_SECONDS
+    if fresh:
+        # He is not getting anywhere: every window is read afresh, at most once a minute (a
+        # window that is new since the last look is read at every look anyway, and
+        # close_open_windows reads afresh again before it presses anything).
+        state["sweep_fresh"] = clock
+        sweep_cache.clear()
     looked = await window_sweep.look(client.root_window, sweep_cache)
+    took = time.time() - clock
+    if took > SWEEP_SLOW_SECONDS:
+        emit("window_sweep_slow", seconds=round(took, 1), fresh=fresh, windows=len(looked),
+             biggest=sorted(((window_sweep.tree_size(tree), key) for key, tree, _window in looked), reverse=True)[:3])
     open_for = sweep.seen({key for key, _tree, _window in looked}, clock)
     candidates = []
     for key, tree, window in looked:
@@ -3999,7 +4025,7 @@ async def close_open_windows(client):
     """Close what menu_left_open found: the known exits, a shopGUI window's exit (the bank), then
     each swept window's button as window_policy decides on a fresh read."""
     sweep_cache.clear()
-    state["sweep_looked"] = 0
+    state["sweep_looked"], state["sweep_fresh"] = 0, time.time()   # a look now, and it is a fresh one
     await menu_left_open(client)   # the windows read again now, not as they were at the last look
     await asyncio.wait_for(exit_menus(client, MENU_EXITS), 15)
     exit_button = await shop_window_exit(client)
@@ -4560,20 +4586,25 @@ async def tracked_goal_worlds(client) -> set:
     return worlds_found
 
 
-UNDOABLE_ACTIVITIES = ("fishing", "gardening", "crafting", "pet")
+UNDOABLE_ACTIVITIES = stuck_doctor.UNDOABLE_ACTIVITIES
 
 
 async def tracked_quest_activity(client) -> str:
     """The tracked quest's activity type from the game's quest data ("fishing", "gardening",
-    "crafting", "pet", "spell"), or "" for an ordinary quest or when unreadable. The engine
-    plays none of those activities: the Quest Finder's Lucky Hookline gave "Catch Frost Dekoi",
-    a fishing quest, and questing could only stand there (2026-11-26 08:51Z)."""
+    "crafting", "pet", "spell"), else the activity its step's icon names ("photomancy", which
+    the quest data has no type for: stuck_doctor.activity_from_objective), or "" for an ordinary
+    quest or when unreadable. The engine plays none of those activities: the Quest Finder's
+    Lucky Hookline gave "Catch Frost Dekoi", a fishing quest, and questing could only stand
+    there (2026-11-26 08:51Z)."""
     with contextlib.suppress(Exception):
         registry = await client.character_registry()
         quest = (await (await client.quest_manager()).quest_data()).get(await registry.active_quest_id())
         if quest is not None:
             kind = (await quest.activity_type()).name
-            return "" if kind == "not_activity" else kind
+            if kind != "not_activity":
+                return kind
+    with contextlib.suppress(Exception):
+        return stuck_doctor.activity_from_objective(await read_objective(client) or "")
     return ""
 
 
@@ -4598,6 +4629,17 @@ async def objective_outside_world(client) -> bool:
                for w in {worlds.world_of(z) for z in display_zones()} if w != world)
 
 
+# A quest the engine cannot play (fishing, a photo quest) that was tracked moments ago is swapped
+# as soon as the quest helper shows it, not 30 s later: on 2026-11-29 (00:08Z) the book's next
+# pick was a fishing quest, and it was skipped every 5 s for 30 s before anything changed.
+ACTIVITY_SWITCH_WAIT = 5
+
+
+def _goal_text(text) -> str:
+    """A step's words without the game's layout tags, for telling the book's entry for it."""
+    return " ".join(re.sub(r"<[^>]*(>|$)", " ", text or "").split()).casefold()
+
+
 async def _side_quest_instead(client=None, after_wall=False, why=None, keep=False):
     """Track another side quest of this world; True when one is tracked (or was, moments ago).
 
@@ -4609,7 +4651,7 @@ async def _side_quest_instead(client=None, after_wall=False, why=None, keep=Fals
         if not state.get("side_quest_lock"):
             break
         await asyncio.sleep(0.5)
-    if time.time() - state.get("side_quest_switched", 0) < 30 or state.get("hunt_task"):
+    if time.time() - state.get("side_quest_switched", 0) < (ACTIVITY_SWITCH_WAIT if keep else 30) or state.get("hunt_task"):
         return True   # just switched, or out finding new quests: no stop
     first = client or next(iter(state.get("clients", [])), None)
     if first is not None and await taken_out_of_home_world(first) and await go_back_to_home_world(first):
@@ -4642,6 +4684,12 @@ async def _side_quest_instead(client=None, after_wall=False, why=None, keep=Fals
                 for name in refused:   # cannot be followed: kept
                     WALLED_QUESTS.learn(name, "the Quest Helper would not follow it")
                 tracked = [e["name"] for e in read if e.get("active") and not e["main"]]
+                # ...and the entry whose step is the one he was on: at 00:05Z a fishing quest the
+                # Quest Finder had tracked was not marked, so it was not set aside and the book
+                # picked it again two minutes later.
+                step = _goal_text(before)
+                tracked += [e["name"] for e in read if step and not e["main"] and e["name"] not in tracked
+                            and _goal_text(e.get("goal")) == step]
                 # The book does not always mark the tracked quest (2026-11-28: five drops after
                 # stalls left no trace, and the wizard went round the same five quests for
                 # 10 hours): the one the engine itself picked last is dropped too.

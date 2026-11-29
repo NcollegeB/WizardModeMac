@@ -68,6 +68,22 @@ class Diagnose(unittest.TestCase):
         d = stuck_doctor.diagnose(facts(objective="Catch Frost Dekoi", activity="fishing"))
         self.assertEqual((d["cause"], d["action"]), ("activity", "switch_side_quest"))
 
+    def test_a_photo_quest_by_its_icon(self):
+        # 2026-11-29 00:42-00:58Z and 01:25-01:33Z: "Say Cheese!" stalled ten minutes each run.
+        # The quest data has no activity type for photos; the step's icon tells.
+        step = "Practice Photomancy in Golem Court <Yoffset;-8><image;GUI/QuestButtons/Art_Quest_Photomancy.dds;32;32;FFFFFFFF>"
+        self.assertEqual(stuck_doctor.activity_from_objective(step), "photomancy")
+        d = stuck_doctor.diagnose(facts(objective=step))
+        self.assertEqual((d["cause"], d["action"]), ("activity", "switch_side_quest"))
+        self.assertIn("photomancy", d["words"])
+
+    def test_other_icons_are_ordinary_steps(self):
+        for step in ("Find Grubb Collect Item of Proof in Sunken City <Yoffset;-8><image;GUI/NpcPortraits/Art_Portrait_GhoulGrave_Green.dds;32;32;FFFFFFFF>",
+                     "Find Magic Item Within the Tower in Sunken City <Yoffset;-8><image;GUI/QuestButtons/Quest_Death_Tower.dds;32;32;FFFFFFFF>",
+                     "Talk To Photomancy Fan in Golem Court <image;GUI/NpcPortraits/Art_Portrait_Photomancy_Fan.dds;32;32;FFFFFFFF>",
+                     "Practice Photomancy in Golem Court", ""):
+            self.assertEqual(stuck_doctor.activity_from_objective(step), "", step)
+
     def test_nobody_to_talk_to(self):
         # 2026-11-26: Abner K. Doodle had nothing to say.
         d = stuck_doctor.diagnose(facts(dead_end=True))
