@@ -79,5 +79,35 @@ class MemberQuests(fakes.EngineTestCase):
         self.assertIn("Find the Smiths", engine.walled_quests())
 
 
+class WhichQuestIsDropped(fakes.EngineTestCase):
+    """A stall drop names the quest even when the book does not mark it (2026-11-29)."""
+
+    BOOK = [
+        {"name": "Say Cheese!", "goal": "Practice Photomancy in Golem Court", "main": False, "active": False},
+        {"name": "To Sunken City", "goal": "Find Grubb Collect Item of Proof in Sunken City", "main": False, "active": False},
+        {"name": "The Main Quest", "goal": "Talk To Professor Winthrop", "main": True, "active": False},
+        {"name": "Quest Finder", "goal": "Practice Photomancy in Golem Court", "main": False, "active": False, "finder": True},
+    ]
+
+    def test_the_step_he_was_on_finds_its_quest(self):
+        names = self.engine.quests_to_drop(self.BOOK, None, "Practice Photomancy in Golem Court <Yoffset;-8><image;GUI/x.dds>")
+        self.assertEqual(names, ["Say Cheese!"])
+
+    def test_a_marked_or_picked_quest_still_counts(self):
+        book = [dict(e) for e in self.BOOK]
+        book[1]["active"] = True
+        self.assertEqual(self.engine.quests_to_drop(book, "Say Cheese!", ""), ["To Sunken City", "Say Cheese!"])
+
+    def test_the_main_quest_and_the_finder_are_never_dropped(self):
+        self.assertEqual(self.engine.quests_to_drop(self.BOOK, None, "Talk To Professor Winthrop in Altar of Kings"), [])
+
+    def test_goal_matching(self):
+        m = self.engine.goal_matches
+        self.assertTrue(m("Practice Photomancy", "Practice Photomancy in Golem Court"))
+        self.assertTrue(m("Practice Photomancy in Golem Court", "practice photomancy in golem court <image;x>"))
+        self.assertFalse(m("", "Practice Photomancy"))
+        self.assertFalse(m("Defeat Gobbler Scavenger in Colossus Boulevard", "Practice Photomancy in Golem Court"))
+
+
 if __name__ == "__main__":
     unittest.main()
