@@ -165,6 +165,9 @@ TABLE = (
             "Up?\" (live, 2026-11-29 01:49Z). The Team Up code presses its Yes, for this box only.", ("engine",)),
     Phrases("TEAM_UP_CANCEL_YES", ("yes",),
             "That box's button that cancels (centerButton \"Yes\"; rightButton is \"No\").", ("engine",)),
+    Phrases("DUNGEON_WORDS", ("dungeon",),
+            "A message box naming a dungeon: \"If you leave a Dungeon you will lose all your progress in the "
+            "Dungeon\" (2026-11-26, Golem Tower). Where he is, is one (dungeon.Inside).", ("engine",)),
 
     # --- doors (mac_adapter.py) -----------------------------------------------------------------
     Phrases("DOOR_PROMPT", ("to enter",), "The \"Press X to enter\" prompt of a door.", ("mac_adapter",)),
@@ -262,6 +265,7 @@ TEAM_UP_CANCEL_ASKED = words("TEAM_UP_CANCEL_ASKED")
 TEAM_UP_CANCEL_YES = words("TEAM_UP_CANCEL_YES")
 TUTORIAL_APPROACH = re.compile(words("TUTORIAL_APPROACH")[0])
 ACTIVITY_WORDS = words("ACTIVITY_WORDS")
+DUNGEON_WORDS = words("DUNGEON_WORDS")
 DOOR_PROMPT = words("DOOR_PROMPT")[0]
 DOOR_PROMPT_NOT = words("DOOR_PROMPT_NOT")[0]
 CRASH_TITLES = words("CRASH_TITLES")

@@ -240,6 +240,17 @@ LIMITS = {
     "door_stop_short": Limit(450.0, "units", "A jump toward a zone door lands about this far short of it and he walks in. Landing "
                              "on the door's trigger mid-teleport lost the client three times at Ravenwood's exit (2026-11-24)."),
     "door_jump_margin": Limit(200.0, "units", "Nearer the door than door_stop_short plus this, he only walks in."),
+    # --- inside a dungeon or a small room: up to the enemies in the way (dungeon.py) ---------------
+    "guard_walk_most": Limit(2500.0, "units", "Inside, an enemy in the way this near is walked up to; a farther one alone gets "
+                             "one jump that lands guard_stop_short before it. With a team he always walks. In the Sunken City "
+                             "tower (2026-11-29 02:10Z) a 1,822-unit jump past the wraiths to the quest arrow was pulled back, "
+                             "and the wraiths' duel started 2.5 s later at the door."),
+    "unread_target": Limit(1.0, "units", "A target this near the map's origin on every axis is a position that was never read, "
+                           "and is not jumped to. Live, 2026-11-29 (Krokotopia's hub): a wisp gone by the time the wisp run "
+                           "reached it read as (0,0,0), the jump went for the Spiral door room's entrance beside the origin, "
+                           "and he walked into that room. No door, gate or place in the navigator's data lies within 5 units of it."),
+    "guard_stop_short": Limit(600.0, "units", "...on the line from the enemy back towards him, never past it (the user, 2026-11-28: "
+                              "never overshoot)."),
     "landing_nearest": Limit(250.0, "units", "The landing is a walkable point of the zone at least this far from the door..."),
     "landing_farthest": Limit(900.0, "units", "...and at most this far (a point on the straight line can hang over nothing: near "
                               "the Nightside gate it put him in the clouds off the edge of the Commons, 2026-11-25)..."),
@@ -955,6 +966,12 @@ def _walk_or_wait(facts, purpose, attempt, seconds, why):
     return Step(WAIT, why, seconds)
 
 
+def unread(xyz) -> bool:
+    """A position that was never read: the map's origin (limit "unread_target")."""
+    most = limit("unread_target")
+    return abs(xyz.x) < most and abs(xyz.y) < most and abs(xyz.z) < most
+
+
 def _short(xyz):
     return f"({xyz.x:.0f},{xyz.y:.0f},{xyz.z:.0f})"
 
@@ -970,6 +987,10 @@ async def go(hands, target, yaw=None, purpose="move", mode=None, ledger=None, kw
     refused_spot(zone, xyz) (remember a place the game refused), point(x, y, z)."""
     ledger = LEDGER if ledger is None else ledger
     kwargs = kwargs or {}
+    if unread(target):
+        hands.trail("teleport_skipped", reason="the target is the map's origin: a position that was never read", to=_short(target))
+        await hands.sleep(1.0)   # callers loop on this; do not let them spin
+        return "skipped"
     facts = await hands.read(target)
     if facts is None:
         hands.trail("teleport_skipped", reason="where he stands could not be read", to=_short(target))

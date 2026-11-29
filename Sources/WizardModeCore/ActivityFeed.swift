@@ -223,6 +223,32 @@ public enum ActivityText {
             return ActivityLine(.health, "Going to the dorm to rest", health() ?? "")
         case "health_wisps":
             return ActivityLine(.health, "Looking for health wisps", join([int("count").map { "\($0) found" }, health()]))
+        // Inside a dungeon or a small room (Engine/dungeon.py, the user, 2026-11-29).
+        case "guard_first":
+            return ActivityLine(.combat, "Fighting \(text("mob") ?? "the enemy") in the way first",
+                                join([text("why"), int("away").map { "\($0) away" }, text("how")]))
+        case "guard_not_engaged":
+            return ActivityLine(.problem, "No fight started at \(text("mob") ?? "the enemy")", int("away").map { "\($0) away" } ?? "")
+        case "guards_left_alone":
+            return ActivityLine(.problem, "Enemies still in the way after \(int("fights") ?? 0) fights", "going on with the quest step")
+        case "collectible_guarded":
+            return ActivityLine(.combat, "Clearing the guards before picking up \(text("wanted") ?? "the item")")
+        case "dungeon_entered":
+            return ActivityLine(.movement, "Inside a dungeon", join([text("zone").flatMap(prettyZone), text("why")]))
+        case "dungeon_left":
+            return ActivityLine(.movement, "Out of the dungeon", join([text("zone").flatMap(prettyZone), text("how")]))
+        case "dungeon_inner_zone", "zone_size", "guard_fight":
+            return nil  // the zone line and the duel line say it
+        case "defeat_respawn":
+            return ActivityLine(.problem, "Defeated", join([text("zone").flatMap(prettyZone).map { "back in \($0)" }, health()]))
+        case "defeat_plan":
+            return ActivityLine(.health, text("do") == "rejoin" ? "Going back to the team's fight" : "Recovering before going on",
+                                text("why") ?? "")
+        case "health_rest_inside":
+            return ActivityLine(.health, "Resting where he is, inside the dungeon", health() ?? "")
+        case "fountain_used":
+            return ActivityLine(.health, (event["healed"] as? Bool) == true ? "A fountain healed him" : "That fountain gave nothing",
+                                health() ?? "")
         case "gear_plan":
             let swaps = (event["swaps"] as? [[String: Any]])?.compactMap { $0["equip"] as? String } ?? []
             return ActivityLine(.quest, swaps.isEmpty ? "Gear check: best gear is already on" : "Gear check: better gear found",
