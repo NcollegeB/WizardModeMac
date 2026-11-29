@@ -1529,5 +1529,38 @@ class GentleRamp(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(w.walks)
 
 
+class WalkWhileHolding(unittest.IsolatedAsyncioTestCase):
+    """2026-11-29: the long-jump holds (30-45 s) were most of the travel time. While one runs he
+    walks the route on his level, only where no mob stands within mob_clear of the way."""
+
+    def world(self, mobs):
+        w = settled(World())
+        w.mob_spots = mobs
+
+        async def mobs_now():
+            return list(w.mob_spots)
+
+        w.mobs = mobs_now
+        return w
+
+    async def test_a_clear_route_is_walked_while_the_long_jump_minute_runs(self):
+        w = self.world([])
+        await arrive(w, P(30000, 0))
+        self.assertTrue(any(kind == "walked_while_holding" for _, kind, _ in w.lines), "walked during a hold")
+
+    async def test_not_past_mobs(self):
+        w = self.world([(x, 300.0, 0.0) for x in range(2000, 30001, 2000)])   # mobs all along the street
+        await arrive(w, P(30000, 0))
+        self.assertFalse(any(kind == "walked_while_holding" for _, kind, _ in w.lines), "mobs near the way: he waits")
+
+    def test_the_walk_point(self):
+        zone_map = line_map()
+        point = gov.hold_walk_point(P(0, 0), P(30000, 0), zone_map, 40.0, [])
+        self.assertIsNotNone(point)
+        self.assertLessEqual(point.x, 40.0 * gov.limit("hold_walk_speed") + 1)
+        self.assertIsNone(gov.hold_walk_point(P(0, 0), P(30000, 0), zone_map, 5.0, []), "a short hold is waited")
+        self.assertIsNone(gov.hold_walk_point(P(0, 0), P(30000, 0), zone_map, 40.0, [(100.0, 100.0, 0.0)]), "a mob beside him")
+
+
 if __name__ == "__main__":
     unittest.main()
