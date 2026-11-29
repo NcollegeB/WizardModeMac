@@ -273,7 +273,9 @@ LIMITS = {
                         "rules. On 2026-11-29 (03:52-03:58Z) a change of level 20,000 units away was walked the whole way, "
                         "three times."),
     "climbs_most": Limit(4.0, "climbs", "Climbs walked in one move at most."),
-    "hold_walk_from": Limit(10.0, "seconds", "Teleport mode: a hold at least this long (the long-jump minute, the budget) is "
+    "hold_walk_from": Limit(1e9, "seconds", "Off until the user says otherwise (no hold is this long): their pick on "
+                            "2026-11-28 was to wait out a hold and then jump, never walk instead (PR #61), and to walk only "
+                            "where it is necessary. Set to 10 it turns on: Teleport mode: a hold at least this long (the long-jump minute, the budget) is "
                             "walked along the route meanwhile, where the walk stays on his level and no mob stands near it "
                             "(mob_clear). The holds were most of the travel time on 2026-11-29 (\"a long jump was made only "
                             "now\", 30-45 s each); the user, the same night: \"is there a way to track mob positions? if so "
@@ -281,6 +283,13 @@ LIMITS = {
     "hold_walk_speed": Limit(400.0, "units/s", "...as far as he walks in the hold at about this speed (he walks about 550)..."),
     "mob_clear": Limit(2000.0, "units", "...and only where every point of that walk is farther than this from every mob of "
                        "the zone, flat (heal_here's rest-here rule uses the same)."),
+    "landing_mob_clear": Limit(900.0, "units", "A hop, a jump on his level or a landing short of a target is moved off a mob: "
+                               "when a mob stands nearer than this to the planned spot, the nearest walkable point within "
+                               "landing_mob_move of it that is clear of every mob is used instead, if there is one (the user, "
+                               "2026-11-29: \"we could make it so he could avoid them\"). The jump onto the target itself is "
+                               "never moved: a quest that wants a mob fought wants him there."),
+    "landing_mob_move": Limit(1200.0, "units", "...at most this far from the planned spot, no farther from the target than it "
+                              "plus this, and no longer a jump than it plus a hop's slack."),
     "climb_reached": Limit(120.0, "units", "A climb walk that ends farther than this from its point did not get there, whatever "
                            "the walk reports: on 2026-11-29 (04:55Z) walks up the Chamber of Fire's ramp stopped 160 to 190 "
                            "units short (walk_blocked), counted as arrived, and he went back and forth between two points "
@@ -797,6 +806,23 @@ def _hop_walked(step, facts, target, purpose, attempt):
     if attempt.walk is None and not facts.walking:
         return Step(WALK, "the last stretch is walked, not hopped", avoid_doors=True)
     return step
+
+
+def clear_landing(here, point, target, zone_map, mobs, same_floor):
+    """`point`, or the walkable point nearest it that no mob stands within landing_mob_clear of
+    (see that limit); `point` itself when no other fits. `same_floor(v)` says whether v is on the
+    level the landing must stay on."""
+    def clear(v):
+        return all(math.hypot(v.x - m[0], v.y - m[1]) > limit("landing_mob_clear") for m in mobs)
+
+    if not mobs or clear(point):
+        return point
+    move = limit("landing_mob_move")
+    candidates = [v for v in (zone_map.vertices if zone_map else [])
+                  if flat(v, point) <= move and same_floor(v) and clear(v)
+                  and flat(here, v) <= flat(here, point) + limit("hop_shortest")
+                  and flat(v, target) <= flat(point, target) + move]
+    return min(candidates, key=lambda v: flat(v, point)) if candidates else point
 
 
 def hold_walk_point(here, target, zone_map, seconds, mobs):
@@ -1325,6 +1351,8 @@ async def go(hands, target, yaw=None, purpose="move", mode=None, ledger=None, kw
             if attempt.walk in WALK_ENDED and not attempt.short:
                 result = "walked"
         elif step.kind == LAND:
+            if step.reason == SHORT and hasattr(hands, "mobs") and purpose == "move":
+                step = await _off_mobs(hands, facts, step, target, attempt)
             if step.reason == SHORT:   # short of the target, then the rest on foot (_final_jump)
                 attempt.short = True
                 hands.trail("teleport_short", to=_short(target), at=_short(step.point),
@@ -1342,6 +1370,8 @@ async def go(hands, target, yaw=None, purpose="move", mode=None, ledger=None, kw
                 ledger.failed(target, hands.now())   # two of these leave the door alone for a while
             return "walked in"
         elif step.kind in (HOP, JUMP):
+            if (step.kind == HOP or step.reason) and hasattr(hands, "mobs") and purpose == "move":
+                step = await _off_mobs(hands, facts, step, target, attempt)
             if step.kind == HOP or (step.kind == JUMP and step.reason):
                 hands.trail("hop" if step.kind == HOP else "jump_on_his_level", to=_short(step.point),
                             length=round(flat(facts.here, step.point)), left=round(flat(step.point, target)),
@@ -1370,6 +1400,28 @@ async def go(hands, target, yaw=None, purpose="move", mode=None, ledger=None, kw
                 _note_landed(hands, attempt.zone, step.point)
         facts = fresh
         ledger.see_zone(facts.zone, hands.now(), facts.loading_ended)
+
+
+async def _off_mobs(hands, facts, step, target, attempt):
+    """`step` with its spot moved off a mob (clear_landing), and a trail line when it was."""
+    zone_map = attempt.zone_map
+    if zone_map is None:
+        return step
+    mobs = await hands.mobs()
+    here = facts.here
+    if step.kind == LAND:
+        def same_floor(v):
+            return abs(v.z - step.point.z) < limit("landing_rise")
+    else:
+        def same_floor(v):
+            return same_level(here, v)
+    point = clear_landing(here, step.point, target, zone_map, mobs, same_floor)
+    if point is step.point:
+        return step
+    nearest = min(math.hypot(step.point.x - m[0], step.point.y - m[1]) for m in mobs)
+    hands.trail("landing_moved_off_mobs", was=_short(step.point), to=_short(point), mob_was=round(nearest),
+                moved=round(flat(point, step.point)))
+    return Step(step.kind, step.reason, step.seconds, point, step.count, step.avoid_doors)
 
 
 def _hop_missed(hands, attempt, hop, target, outcome):
