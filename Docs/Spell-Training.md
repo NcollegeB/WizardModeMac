@@ -99,7 +99,7 @@ It only acts while Questing is on, because it runs as a step of the questing loo
 | `door_seen` | A door learned from a zone change: where it was, the volume, where it led. |
 | `spell_trainer_route_check` | The route check's result for one trainer: arrived or not, and whose prompt showed. |
 | `spell_trainer_nothing_listed` | The trainer's window opened with an empty list. |
-| `spell_trainer_approach` | Where it stood, whether the interact prompt showed and whose it was. |
+| `spell_trainer_approach` | Where it aimed (`position`) and where he really stood (`at`, `away` from the trainer), whether he got there (`arrived`: a trip that ends more than 300 units off is not looked at), whether he stepped right up to the trainer because the prompt was nobody's or someone else's (`stepped`), and whether the interact prompt showed and whose it was. X is pressed only at the trainer's own prompt. |
 | `spell_trainer_menu` | The NPC menu's entries, if one came up, and the one chosen. |
 | `spell_trainer_rows` | Every row as read: name, level, cost, greyed, the raw level and cost text, and the training points. |
 | `spell_trainer_selection` | What the preview pane showed after the row was clicked. |

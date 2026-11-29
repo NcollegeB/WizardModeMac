@@ -255,6 +255,15 @@ LIMITS = {
     "landing_settle": Limit(1.0, "seconds", "Wait this long after the landing jump before checking where he is."),
     "landing_missed": Limit(400.0, "units", "A landing farther than this from where it aimed did not land: no walk in."),
     "door_kept_out": Limit(250.0, "units", "Still this far from the door after walking in: the door kept him out."),
+    # --- every other jump: short of the target, never past it ------------------------------
+    "short_from": Limit(900.0, "units", "A jump onto a target farther than this lands short of it, on his side, and he walks the "
+                        "rest (the user, 2026-11-28: \"it should never overshoot\" \"if anything undershoot and walk\" "
+                        "\"overshooting is a no no\" \"in most cases\"). Nearer, he jumps onto the target itself."),
+    "short_stop": Limit(300.0, "units", "The landing short of a target is a walkable point about this far from it..."),
+    "short_nearest": Limit(150.0, "units", "...at least this far (nearer, the walk is hardly worth the landing)..."),
+    "short_farthest": Limit(600.0, "units", "...and at most this far, within landing_rise in height, and nearer to him than the "
+                            "target is: a point of the walking route there first, else one within landing_side of the line "
+                            "back to him. With none (indoors, a target high above the paths) he jumps onto the target."),
     # --- callers ---------------------------------------------------------------------------
     "search_pause": Limit(2.0, "seconds", "A zone search pauses this long after each of its jumps (the losses on 2026-11-23/24 "
                           "came a second or two after search jumps)."),
@@ -522,6 +531,7 @@ class Attempt:
     walk: str = None           # the outcome of a walk along the zone's graph
     walk_reason: str = None
     landed: str = None         # door approach: "landed", or why not
+    short: bool = False        # the landing was short of the target (short_landing): the rest is walked
     hops: int = 0
     hop_off: bool = False      # a hop of this move did not land
     no_hop: bool = False       # no hop gets closer
@@ -553,6 +563,8 @@ MOVES = (STEP, WALK, LAND, WALK_IN, HOP, JUMP)   # the steps that move him
 TRAVELLED = "the last minute's teleports went far enough"
 WALK_ENDED = ("arrived", "interrupted", "scene")   # a walk outcome after which nothing is left to do
 PURPOSES = ("move", "door", "landing", "hop over")
+SHORT = "short of the target"           # a LAND step's reason: the jump lands short and he walks the rest
+LAST_STEPS = "the last steps after landing short"
 
 
 def plan_hop(here, target, zone_map, most, been=()):
@@ -578,7 +590,10 @@ def plan_hop(here, target, zone_map, most, been=()):
     remaining = flat(here, target)
     closer = [v for v in vertices if flat(here, v) <= most and flat(v, target) < remaining - limit("hop_progress")
               and fresh(v)]
-    return min(closer, key=lambda v: flat(v, target)) if closer else None
+    if not closer:
+        return None
+    hop = min(closer, key=lambda v: flat(v, target))
+    return _tried_point_near(hop, here, target, zone_map, most, fresh) or hop
 
 
 def _tried_point_near(hop, here, target, zone_map, most, fresh):
@@ -623,33 +638,55 @@ def on_his_side(v, here, door) -> bool:
     return (dx * vx + dy * vy) / (span * away) >= math.cos(math.radians(limit("landing_side")))
 
 
-def landing_point(here, door, zone_map, point=None, avoid=()):
-    """Where to land before walking into a door: a walkable point of the zone landing_nearest to
-    landing_farthest from it, within landing_rise in height, nearest to door_stop_short away and
-    on his side of it: a point of the walking route there when the zone has one (travel.approach),
-    else one within landing_side of the line back to him. A point he has landed on before comes
-    first. Else the point door_stop_short short of the door on the straight line. `point` builds
-    a point (wizwalker's XYZ); by default the door's own type. With `avoid` (remembered refusals,
-    x and y), a point clear of them comes first (clear_of)."""
+def _pick_landing(here, goal, zone_map, nearest, farthest, stop, avoid=(), avoid_farthest=None, strict=False):
+    """A walkable point of the zone `nearest` to `farthest` from goal, within landing_rise in
+    height, nearest to `stop` away, never past it (nearer to him than goal is), and on his side:
+    a point of the walking route there when the zone has one (travel.approach), else one within
+    landing_side of the line back to him. A point he has landed on before comes first. With
+    `avoid` (remembered refusals, x and y), a point clear of them comes first (clear_of), up to
+    avoid_farthest away; with `strict`, only such a point. None when no point fits."""
     vertices = zone_map.vertices if zone_map else []
     landed = zone_map.landed if zone_map else []
+    span = flat(here, goal)
 
-    def fits(v, farthest):
-        return limit("landing_nearest") <= flat(v, door) <= farthest and abs(v.z - door.z) < limit("landing_rise")
+    def fits(v, most):
+        return (nearest <= flat(v, goal) <= most and abs(v.z - goal.z) < limit("landing_rise")
+                and flat(here, v) < span)
 
-    # With refusals in front of the door, a clear point farther back, up to refused_last_steps.
-    farthest = max(limit("landing_farthest"), limit("refused_last_steps")) if avoid else limit("landing_farthest")
-    route = travel.approach(zone_map.graph, here, door, farthest) if zone_map and zone_map.graph is not None else []
-    side = [v for v in vertices if fits(v, farthest) and on_his_side(v, here, door)]
+    widest = max(farthest, avoid_farthest or 0.0) if avoid else farthest
+    route = travel.approach(zone_map.graph, here, goal, widest) if zone_map and zone_map.graph is not None else []
+    side = [v for v in vertices if fits(v, widest) and on_his_side(v, here, goal)]
     pools = []
     for candidates in (route, side):
         if avoid:
-            pools.append([v for v in candidates if fits(v, farthest) and clear_of(v, avoid)])
-    for candidates in (route, side):
-        pools.append([v for v in candidates if fits(v, limit("landing_farthest"))])
+            pools.append([v for v in candidates if fits(v, widest) and clear_of(v, avoid)])
+    for candidates in (() if strict and avoid else (route, side)):
+        pools.append([v for v in candidates if fits(v, farthest)])
     for pool in pools:
         if pool:
-            return min(pool, key=lambda v: (not landed_before(v, landed), abs(flat(v, door) - limit("door_stop_short"))))
+            return min(pool, key=lambda v: (not landed_before(v, landed), abs(flat(v, goal) - stop)))
+    return None
+
+
+def short_landing(here, target, zone_map, avoid=()):
+    """Where a jump onto a target farther than short_from lands instead, before he walks the rest:
+    a point short_nearest to short_farthest short of it, never past it and clear of remembered
+    refusals (_pick_landing), or None."""
+    return _pick_landing(here, target, zone_map, limit("short_nearest"), limit("short_farthest"),
+                         limit("short_stop"), avoid=avoid, strict=True)
+
+
+def landing_point(here, door, zone_map, point=None, avoid=()):
+    """Where to land before walking into a door: a walkable point of the zone landing_nearest to
+    landing_farthest from it, nearest to door_stop_short away, on his side of it and never past it
+    (_pick_landing). Else the point door_stop_short short of the door on the straight line.
+    `point` builds a point (wizwalker's XYZ); by default the door's own type. With `avoid`
+    (remembered refusals, x and y), a point clear of them comes first, up to refused_last_steps
+    from the door."""
+    found = _pick_landing(here, door, zone_map, limit("landing_nearest"), limit("landing_farthest"),
+                          limit("door_stop_short"), avoid=avoid, avoid_farthest=limit("refused_last_steps"))
+    if found is not None:
+        return found
     make = point or type(door)
     span = max(flat(here, door), 1.0)
     part = (span - limit("door_stop_short")) / span
@@ -689,6 +726,16 @@ def _choose(facts, target, purpose, mode, ledger, now, attempt) -> Step:
     # A point of another zone (off_graph): not jumped to, in any mode.
     if purpose in ("move", "hop over") and facts.target_off_graph > limit("off_graph"):
         return Step(SKIP, "the target is not on this zone's map", limit("blocked_pause"))
+
+    # Landed short of the target (_final_jump): walk the rest.
+    if purpose == "move" and attempt.short:
+        if attempt.landed != "landed":
+            return Step(DONE, attempt.landed)
+        if attempt.walk in WALK_ENDED:
+            return Step(DONE, "walked")
+        if attempt.walk is None and not facts.walking:
+            return Step(WALK, LAST_STEPS, avoid_doors=True)
+        return Step(DONE, "walked as far as walking goes")
 
     # A zone door: once landed short of it, or when it is that close already, walk in.
     if purpose == "door":
@@ -832,6 +879,21 @@ def _choose(facts, target, purpose, mode, ledger, now, attempt) -> Step:
         return Step(TOO_FAR, f"{round(distance)} units, more than {round(final)}")
     if distance > room:
         return _walk_or_wait(facts, purpose, attempt, ledger.travel_wait(now, distance), TRAVELLED)
+    return _final_jump(facts, target, purpose, mode, attempt)
+
+
+def _final_jump(facts, target, purpose, mode, attempt):
+    """The jump that ends a move. Farther than short_from it lands short of the target, on his
+    side and never past it (short_landing), and he walks the rest; nearer, or where no such point
+    exists, it aims at the target itself. The user, 2026-11-28: "it should never overshoot" "if
+    anything undershoot and walk is a better idea" "but overshooting is a no no" "in most cases"."""
+    if (purpose == "move" and mode != "walk" and attempt.walk is None and not facts.indoors
+            and flat(facts.here, target) > limit("short_from")):
+        if attempt.zone_map is None:
+            return Step(MAP)
+        point = short_landing(facts.here, target, attempt.zone_map, avoid=facts.refused_spots)
+        if point is not None:
+            return Step(LAND, SHORT, point=point)
     return Step(JUMP, point=target)
 
 
@@ -869,7 +931,8 @@ def _one_jump(facts, target, purpose, ledger, now, attempt):
         return Step(WAIT, TRAVELLED, ledger.travel_wait(now, length))
     if kind == HOP:
         attempt.been.append(here)
-    return Step(kind, point=point)
+        return Step(HOP, point=point)
+    return _final_jump(facts, target, purpose, "jump", attempt)
 
 
 def _walk_or_wait(facts, purpose, attempt, seconds, why):
@@ -962,18 +1025,27 @@ async def go(hands, target, yaw=None, purpose="move", mode=None, ledger=None, kw
             elif step.reason == "cool-down":
                 hands.trail("teleport_avoided", reason=ledger.cool_why or "cool-down", to=_short(target),
                             seconds=round(ledger.cooling(now), 1))
+            elif step.reason == LAST_STEPS:
+                hands.trail("short_walked", left=round(flat(facts.here, target)), to=_short(target))
             elif step.reason != "walk mode":   # walked instead of hops, a jump or a hold
                 hands.trail("hops_walked", reason=step.reason, hops=attempt.hops, left=round(flat(facts.here, target)),
                             to=_short(target))
             attempt.walk_reason = step.reason
             attempt.walk = await hands.walk(target, step.avoid_doors)
-            if attempt.walk in WALK_ENDED:
+            if attempt.walk in WALK_ENDED and not attempt.short:
                 result = "walked"
         elif step.kind == LAND:
-            if step.reason:   # Teleport mode, beside remembered refusals: a jump there, then the last steps
+            if step.reason == SHORT:   # short of the target, then the rest on foot (_final_jump)
+                attempt.short = True
+                hands.trail("teleport_short", to=_short(target), at=_short(step.point),
+                            length=round(flat(facts.here, step.point)), left=round(flat(step.point, target)))
+            elif step.reason:   # Teleport mode, beside remembered refusals: a jump there, then the last steps
                 hands.trail("teleport_beside", reason=step.reason, to=_short(target), at=_short(step.point),
                             left=round(flat(step.point, target)))
-            attempt.landed = await _land(hands, ledger, step.point, target, mode, kwargs, door_kind=purpose == "door")
+            skipped = "walk_in_skipped" if purpose == "door" else ("short_skipped" if attempt.short else "beside_skipped")
+            attempt.landed = await _land(hands, ledger, step.point, target, mode, kwargs, skipped=skipped)
+            if attempt.short and attempt.landed in ("landed", "refused"):
+                result = "jumped" if attempt.landed == "landed" else "refused"   # the move's jump, then the rest walked
         elif step.kind == WALK_IN:
             outcome = await hands.walk_in(target)
             if outcome == "kept out":
@@ -1094,10 +1166,10 @@ async def _teleport(hands, ledger, facts, point, yaw, kwargs, kind):
     return "made"
 
 
-async def _land(hands, ledger, landing, door, mode, kwargs, door_kind=True) -> str:
-    """The jump that lands short of a door (or, in Teleport mode, beside remembered refusals
-    near a target), made as a move of its own. "landed", or why not."""
-    skipped = "walk_in_skipped" if door_kind else "beside_skipped"
+async def _land(hands, ledger, landing, door, mode, kwargs, skipped="walk_in_skipped") -> str:
+    """The jump that lands short of a door, short of a target (_final_jump) or, in Teleport mode,
+    beside remembered refusals near a target, made as a move of its own. "landed", or why not.
+    `skipped` names the trail line written when it does not land."""
     done = await go(hands, landing, purpose="landing", mode=mode, ledger=ledger, kwargs=kwargs)
     if done == "walked":
         facts = await hands.read(door)
@@ -1108,7 +1180,7 @@ async def _land(hands, ledger, landing, door, mode, kwargs, door_kind=True) -> s
     if done == "refused":
         hands.trail(skipped, reason="the landing was refused", to=_short(door))
         ledger.failed(door, hands.now())
-        return "missed"
+        return "refused"
     if done != "jumped":
         hands.trail(skipped, reason=f"the landing was {done}", to=_short(door))
         return done
