@@ -982,5 +982,77 @@ class WalledZoneSideQuest(InZone):
         self.swapped.assert_not_awaited()
 
 
+class StoryIntoTheNextWorld(InZone):
+    """The user, 2026-11-29: "im gonna get a membership". With the Membership switch on and side
+    quests not kept to one world, a quest that leads into another world is followed there through
+    the Spiral door (world_trip) instead of stopping at the door."""
+
+    def setUp(self):
+        super().setUp()
+        engine = self.engine
+        self.where["zone"] = "WizardCity/WC_Hub"
+        self.watched = self.standing()
+        self.trips, self.stops = [], []
+
+        async def facts(_client):
+            return {"mainline": True, "goal_worlds": ["Krokotopia"]}
+
+        async def trip(client, world):
+            self.trips.append(world)
+        for patcher in (mock.patch.object(engine, "tracked_quest_facts", facts),
+                        mock.patch.object(engine, "world_trip", trip),
+                        mock.patch.object(engine, "questing_running", lambda: True),
+                        mock.patch.object(engine, "request_stop", lambda why: self.stops.append(why)),
+                        mock.patch.object(engine, "notify", lambda text: None),
+                        mock.patch.dict(engine.state, {"world_trip_task": None, "world_trip_tries": {},
+                                                       "member_mismatch": None, "clients": [self.watched]})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def at_the_door(self, member, stay_in_world=False, args=()):
+        engine = self.engine
+
+        async def scenario():
+            with mock.patch.dict(engine.flags, {"member": member, "stayInWorld": stay_in_world}):
+                done = await engine.refuse_other_world(*args)
+            task = engine.state.get("world_trip_task")
+            if task is not None:
+                await task
+            return done
+        return self.run_async(scenario())
+
+    def test_a_member_is_taken_to_the_quests_world(self):
+        self.assertTrue(self.at_the_door(member=True, args=(mock.Mock(spec=[]), self.watched)))
+        self.assertEqual(self.trips, ["Krokotopia"])
+        self.assertEqual(self.stops, [], "no stop at the Spiral door")
+        self.assertEqual([e["world"] for e in self.events("story_world_trip")], ["Krokotopia"])
+
+    def test_without_membership_he_stops_at_the_door_as_before(self):
+        self.at_the_door(member=False)
+        self.assertEqual(self.trips, [])
+        self.assertEqual(len(self.stops), 1)
+
+    def test_after_the_game_asked_a_member_for_a_membership_he_stops(self):
+        self.engine.state["member_mismatch"] = True
+        self.at_the_door(member=True)
+        self.assertEqual(self.trips, [])
+        self.assertEqual(len(self.stops), 1)
+
+    def test_side_quests_in_one_world_are_not_left_for_the_story(self):
+        engine = self.engine
+        with mock.patch.object(engine, "_side_quest_instead", mock.AsyncMock(return_value=True)):
+            self.at_the_door(member=True, stay_in_world=True)
+        self.assertEqual(self.trips, [])
+        self.assertEqual(self.stops, [])
+
+    def test_trips_that_keep_failing_pause_as_the_world_list_does(self):
+        engine = self.engine
+        engine.state["world_trip_tries"] = {"Krokotopia": engine.WORLD_TRIP_TRIES}
+        engine.state["world_trip_failed_at"] = time.time()
+        self.at_the_door(member=True)
+        self.assertEqual(self.trips, [])
+        self.assertEqual(len(self.stops), 1, "then he stops and the user is told, as before")
+
+
 if __name__ == "__main__":
     unittest.main()

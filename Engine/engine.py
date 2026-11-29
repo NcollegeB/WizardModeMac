@@ -5070,15 +5070,57 @@ async def run_side_quest_hunt(client):
         release_questing(mine)
 
 
-async def refuse_other_world(*_args, **_kwargs):
-    """Stand-in for Spiral door navigation: the engine never uses the Spiral door itself.
+def _client_among(args):
+    """The game client among a hook's arguments (Deimos passes it alone, or after the Quester),
+    else the one the engine runs."""
+    for arg in args:
+        if hasattr(arg, "body") and hasattr(arg, "zone_name"):
+            return arg
+    return next(iter(state.get("clients", [])), None)
+
+
+async def story_world(client):
+    """The other world the tracked quest's open goals lie in, when it is exactly one; else None."""
+    facts = {}
+    with contextlib.suppress(Exception):
+        facts = await tracked_quest_facts(client)
+    here = worlds.world_of(await client.zone_name() or "")
+    elsewhere = [w for w in facts.get("goal_worlds", []) if w and w != here]
+    return elsewhere[0] if len(elsewhere) == 1 else None
+
+
+async def follow_story_to_world(client) -> bool:
+    """With the Membership switch on and side quests not kept to one world, the quest that leads
+    into another world is followed there through the Spiral door (world_trip), as a player would.
+    True when a trip was started or one is under way."""
+    if client is None or not flags.get("member") or flags.get("stayInWorld") or state.get("member_mismatch"):
+        return False
+    task = state.get("world_trip_task")
+    if task is not None and not task.done():
+        return True
+    world = await story_world(client)
+    if not world or world_trip_paused(world):
+        return False
+    emit("story_world_trip", world=world, name=world_words(world), zone=await client.zone_name() or "")
+    state["world_trip"] = world
+    state["world_trip_task"] = lifecycle.spawn(contained(world_trip(client, world)), name="world trip",
+                                               session_level=True)
+    return True
+
+
+async def refuse_other_world(*args, **_kwargs):
+    """Stand-in for Spiral door navigation: the engine does not use Deimos's own.
     Questing carries on in any world the player takes the wizard to.
 
     With side quests on, a Wizard City side quest from the quest book is tracked instead and
     questing goes on (user, 2026-11-26: "side quests in wcity for now"). It stops only when
-    the book has none left."""
+    the book has none left. With the Membership switch on (the user, 2026-11-29: "im gonna get
+    a membership") and side quests not kept to one world, the quest is followed into its world
+    through the Spiral door instead (follow_story_to_world)."""
     if questing_running() and flags.get("stayInWorld") and await _side_quest_instead():
         return
+    if questing_running() and await follow_story_to_world(_client_among(args)):
+        return True
     hold_questing("spiral_door")   # until the stop below; the switch stays the user's
     if state["stop"] is None:
         notify("The next quest step is in another world. Your wizard stopped at the Spiral door; "
