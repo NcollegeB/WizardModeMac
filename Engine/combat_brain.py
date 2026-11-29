@@ -30,6 +30,10 @@ BLADE_EFFECTS = {"modify_outgoing_damage", "modify_outgoing_damage_flat"}
 KILL_MARGIN = 1.05
 ONE_SHOT_BONUS = 60.0   # extra worth of killing an enemy in one hit from full health
 MAX_LOOKAHEAD = 5   # rounds (user, 2026-11-26: "expand the thinking to like 5 rounds"); enough to save from 0 pips for a 4-pip spell
+# With two or more enemies standing, an area attack whose plan scores within this share of the
+# best single-target hit is cast instead (user, 2026-11-29: "PRIO AOE IF MULTIPLE ENEMIES").
+# A clearly better single hit, or a blade or trap that sets the area attack up, still goes first.
+AREA_SLACK = 0.10
 
 
 @dataclass(frozen=True)
@@ -294,9 +298,15 @@ def _actions(state: _State, cards: Sequence[Card], allowed: FrozenSet[str], root
             elif not card.aoe and "attack" in allowed:
                 for f in alive:
                     yield ("attack", pos, f.idx)
-        elif card.kind == "trap" and card.places and "trap" in allowed and not card.aoe:
-            for f in alive:
-                if not has_same(f.mods, card.places):
+        elif card.kind == "trap" and card.places and "trap" in allowed:
+            open_foes = [f for f in alive if not has_same(f.mods, card.places)]
+            if card.aoe:
+                # An area trap lands on every enemy at once; it is aimed (and cast by the
+                # config's `any<trap> @ enemy` line) at the first one it adds to.
+                if open_foes:
+                    yield ("trap", pos, open_foes[0].idx)
+            else:
+                for f in open_foes:
                     yield ("trap", pos, f.idx)
         elif card.kind == "blade" and card.places and "blade" in allowed and not has_same(state.mine, card.places):
             yield ("blade", pos, None)
@@ -347,7 +357,7 @@ def _apply(state: _State, action, cards: Sequence[Card], mode: Mode):
         value -= card.self_damage * card.accuracy * mode.drain_value * (1 - state.my_share)
     elif kind == "trap":
         for i, f in enumerate(foes):
-            if f.idx == target:
+            if f.idx == target or (card.aoe and f.hp > 0 and not has_same(f.mods, card.places)):
                 foes[i] = _Foe(f.idx, f.hp, f.mods + (card.places,), f.boss, f.taken, f.full)
         if card.self_mod is not None:
             mine = mine + (card.self_mod,)
@@ -416,7 +426,8 @@ def _hold_traps_for(action, cards: Sequence[Card], me: Member, foes: Sequence[Me
     school and any pip cost (a 6-pip spell too). How long it may wait is set by how long
     the wizard can last: the rounds until the bigger spell is affordable (a pip a round) must
     be fewer than the rounds of incoming damage his health can take, and at most
-    MAX_ROUNDS_TO_SAVE. Returns (bigger card, target) when the planned hit should wait."""
+    MAX_ROUNDS_TO_SAVE. Returns (bigger card, target) when the planned hit should wait.
+    The bigger card may be an area attack: it hits the trapped enemy too, through the same traps."""
     kind, pos, tgt = action
     if kind != "attack" or in_danger or tgt is None:
         return None
@@ -431,7 +442,7 @@ def _hold_traps_for(action, cards: Sequence[Card], me: Member, foes: Sequence[Me
     hit_per_round = max(me.incoming, threat, 1.0)
     can_last = int(me.health // hit_per_round) - 1          # rounds he can wait and still act
     for big in cards:
-        if not (big.kind == "damage" and not big.aoe and big.damage and big.damage > (card.damage or 0)):
+        if not (big.kind == "damage" and big.damage and big.damage > (card.damage or 0)):
             continue
         # Worth holding if the big hit kills through the traps, or if the traps add more on
         # the big hit than the cheap hit is worth: casting cheap now gives cheap*M + big later,
@@ -447,16 +458,17 @@ def _hold_traps_for(action, cards: Sequence[Card], me: Member, foes: Sequence[Me
 
 
 def _rounds_to_one_shot(cards: Sequence[Card], me: Member, foes: Sequence[Member], pips: int) -> Optional[int]:
-    """Rounds of look-ahead needed to cast the cheapest single-target attack whose lowest
-    roll kills an enemy outright, counting the traps in hand (one of each kind) on it and
-    the caster's blades; None when no attack can, or when one already can this round."""
+    """Rounds of look-ahead needed to cast the cheapest attack whose lowest roll kills an
+    enemy outright, counting the traps in hand (one of each kind) on it and the caster's
+    blades; None when no attack can, or when one already can this round. An area attack
+    counts too: it hits every enemy, so one it kills outright is a one-shot like any other."""
     traps = []
     for c in cards:
-        if c.kind == "trap" and c.places is not None and not c.aoe and all(not has_same([t], c.places) for t in traps):
+        if c.kind == "trap" and c.places is not None and all(not has_same([t], c.places) for t in traps):
             traps.append(c.places)
     best = None
     for c in cards:
-        if not (c.kind == "damage" and not c.aoe and (c.damage_low or c.damage)):
+        if not (c.kind == "damage" and (c.damage_low or c.damage)):
             continue
         for f in foes:
             mods = list(f.modifiers) + [t for t in traps if not has_same(f.modifiers, t)]
@@ -471,12 +483,14 @@ def _rounds_to_one_shot(cards: Sequence[Card], me: Member, foes: Sequence[Member
 
 
 def _quick_kill(cards: Sequence[Card], me: Member, foes: Sequence[Member], pips: int):
-    """(card index, enemy index) of a ready single-target attack whose two casts in a row
-    (this round and next, at average damage and accuracy) kill an enemy, preferring the
-    cheapest card and then the enemy with the least health; None if there is none."""
+    """The action ("attack", card index, enemy index) or ("aoe", card index, None) of a ready
+    attack whose two casts in a row (this round and next, at average damage and accuracy) kill
+    an enemy, preferring the cheapest card, then one that hits every enemy when two or more
+    stand, then the enemy with the least health; None if there is none."""
     best = None
+    several = len(living(foes)) >= 2
     for ci, c in enumerate(cards):
-        if not (c.ready and c.kind == "damage" and not c.aoe and c.damage and _cost(c) <= pips):
+        if not (c.ready and c.kind == "damage" and c.damage and _cost(c) <= pips):
             continue
         twice_affordable = 2 * _cost(c) <= pips + 1
         for fi, f in enumerate(foes):
@@ -485,10 +499,21 @@ def _quick_kill(cards: Sequence[Card], me: Member, foes: Sequence[Member], pips:
             first = estimate_damage(c, me, f) or 0.0
             plain = c.damage * f.taken_from(c.school)           # buffs are used up by the first
             if twice_affordable and c.accuracy * (first + plain) >= f.health * KILL_MARGIN:
-                key = (_cost(c), f.health)
+                key = (_cost(c), not (c.aoe and several), f.health)
                 if best is None or key < best[0]:
-                    best = (key, ci, fi)
-    return (best[1], best[2]) if best else None
+                    best = (key, ("aoe", ci, None) if c.aoe else ("attack", ci, fi))
+    return best[1] if best else None
+
+
+def _scored_cast(scored, cards: Sequence[Card], action):
+    """The scored (total, action) that casts the same card (or a copy: copies in hand are
+    scored once) the same way as `action`, or None when that cast was not open this round."""
+    kind, pos, tgt = action
+    for total, (k, p, t) in scored:
+        if k == kind and t == tgt and p is not None and cards[p].name == cards[pos].name \
+                and cards[p].enchanted == cards[pos].enchanted:
+            return total, (k, p, t)
+    return None
 
 
 def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: Mode = MODES[DEFAULT_MODE],
@@ -552,7 +577,10 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
                 return Plan("ward", c, me, reason=f"health {share:.0%} and no heal in hand")
 
     # 2. Damage plan
-    plannable = [c for c in hand if c.kind in ("damage", "trap", "blade")]
+    # An area attack is only planned as one when the config has an `@ aoe` damage line; without
+    # one it is left out entirely, so no pips are saved and no traps held for it.
+    plannable = [c for c in hand if c.kind in ("damage", "trap", "blade")
+                 and not (c.kind == "damage" and c.aoe and "aoe" not in allowed)]
     if any(c.kind == "damage" and not c.damage for c in plannable):
         return Plan("defer", reason="an attack's damage is unreadable; stock choice")
     if not plannable:
@@ -574,8 +602,11 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
     if reach is not None:
         depth = max(depth, min(reach, MAX_LOOKAHEAD))
     memo: dict = {}
+    several = len(alive) >= 2
+    # An area attack's worth per pip counts every enemy it hits, so a pip kept for it is worth more.
     per_pip = [c.accuracy * c.damage * dict(state.foes[0].taken).get(norm_school(c.school), 1.0) / _cost(c)
-               for c in plannable if c.kind == "damage" and c.damage and _cost(c) > 0 and not c.aoe]
+               * (len(alive) if c.aoe else 1)
+               for c in plannable if c.kind == "damage" and c.damage and _cost(c) > 0]
     memo["pip_worth"] = 0.5 * max(per_pip) if per_pip else 0.0
     scored = []
     for action in _actions(state, plannable, allowed, root=True):
@@ -583,9 +614,10 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
         total = value + mode.gamma * _best(nxt, plannable, mode, allowed, depth - 1, memo)
         scored.append((total, action))
     def finisher(f: _Foe) -> float:
-        """The lowest roll of the hardest-hitting attack in hand castable by next round, on this enemy."""
+        """The lowest roll of the hardest-hitting attack in hand castable by next round, on this
+        enemy (an area attack hits it too)."""
         return max([(c.damage_low or c.damage or 0) * dict(f.taken).get(norm_school(c.school), 1.0)
-                    for c in plannable if c.kind == "damage" and not c.aoe and _cost(c) <= pips + 1] + [0.0])
+                    for c in plannable if c.kind == "damage" and _cost(c) <= pips + 1] + [0.0])
 
     def order(item):
         total, (kind, _pos, tgt) = item
@@ -594,16 +626,25 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
         # Equal totals: hit before setting up, set up before waiting. Hits go to the
         # weaker enemy and minions first; traps go to the enemy that will live longer,
         # since a trap on an enemy about to die anyway is wasted past the lookahead.
-        rank = {"attack": 3, "aoe": 3, "trap": 2, "blade": 2}.get(kind, 0)
-        if kind == "trap" and tgt is not None and hp <= finisher(state.foes[tgt]):
+        # With two or more enemies standing an area attack goes before a single hit.
+        rank = {"attack": 3, "aoe": 4 if several else 3, "trap": 2, "blade": 2}.get(kind, 0)
+        doomed = [state.foes[tgt]] if tgt is not None else []
+        if kind == "trap" and plannable[_pos].aoe:
+            doomed = [f for f in state.foes if f.hp > 0 and not has_same(f.mods, plannable[_pos].places)]
+        if kind == "trap" and doomed and all(f.hp <= finisher(f) for f in doomed):
             rank = -1   # a trap on an enemy the next hit kills anyway is a wasted turn; wait instead
-        lean = (-hp, not boss) if rank == 3 else (hp, boss)
+        lean = (-hp, not boss) if rank >= 3 else (hp, boss)
         return (round(total, 1), rank) + lean
     scored.sort(key=order, reverse=True)
     best_total, best = scored[0]
     hits = [(t, a) for t, a in scored if a[0] in ("attack", "aoe")]
     if best[0] not in ("attack", "aoe") and hits and hits[0][0] * mode.act_margin >= best_total:
         best_total, best = hits[0]          # ties and near-ties go to hitting now
+    areas = [(t, a) for t, a in scored if a[0] == "aoe"]
+    if several and best[0] == "attack" and areas and areas[0][0] >= best_total - AREA_SLACK * abs(best_total):
+        # User (2026-11-29): "PRIO AOE IF MULTIPLE ENEMIES". The look-ahead already scores an
+        # area attack by what it does to every enemy; near-ties with a single hit go to it.
+        best_total, best = areas[0]
 
     def label(a):
         kind, pos, tgt = a
@@ -626,19 +667,24 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
         # (live, 2026-11-25: Rotting Fodder 150 took three rounds after a pass where two
         # Dark Sprites win in two).
         quick = _quick_kill(plannable, me, foes, pips)
-        if quick is not None:
-            card_pos, target_idx = quick
-            hit = ("attack", card_pos, target_idx)
-            best_total = next((t for t, a in scored if a == hit), best_total)
-            best = hit
+        found = _scored_cast(scored, plannable, quick) if quick is not None else None
+        if found is not None:
+            best_total, best = found
             kind, pos, tgt = best
     held = _hold_traps_for(best, plannable, me, foes, pips, in_danger,
                            threat=state.threat * len(alive), low=share <= mode.heal_below)
     if held is not None:
         bigger, target = held
+        big_pos = plannable.index(bigger)
+        now = _scored_cast(scored, plannable, ("aoe", big_pos, None) if bigger.aoe else ("attack", big_pos, tgt)) \
+            if bigger.ready and _cost(bigger) <= pips else None
         keep = [(t, a) for t, a in scored
                 if not (a[0] == "attack" and a[2] == tgt) and a[0] != "aoe"]
-        if keep:
+        if now is not None:
+            # the bigger spell can be cast this round: cast it through the traps now
+            best_total, best = now
+            kind, pos, tgt = best
+        elif keep:
             best_total, best = keep[0]
             kind, pos, tgt = best
             if kind == "pass":

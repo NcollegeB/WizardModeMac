@@ -276,6 +276,25 @@ class StandInDuels(unittest.TestCase):
                            [("Wave", wave()), ("Dark Sprite", dark_sprite())])
         self.assertEqual(smart[0], "Wave")
 
+    def test_a_card_that_also_hits_one_enemy_is_cast_at_a_target(self):
+        # Hits one chosen enemy and splashes the team. The `@ aoe` line turns such a card down
+        # (it needs a target), so planning it as an area attack used to cast nothing at all.
+        beetle = [Eff(E.damage, T.enemy_single, 150), Eff(E.damage, T.enemy_team, 50)]
+        duel = Duel(smart_combat.SmartCombat, [Member("A", 500), Member("B", 500), Member("C", 500)],
+                    [("Beetle", beetle)])
+        self.assertFalse(asyncio.run(duel.battle._card(duel.hand[0])).aoe)
+        self.assertEqual(duel.play_round()[0], "Beetle")
+
+    def test_an_area_trap_goes_on_before_the_area_attack(self):
+        # An area trap lands on every enemy; the stock `any<trap> @ enemy` line casts it. It used
+        # to be left out of the plan, so it never left the hand.
+        mass_trap = [Eff(E.modify_incoming_damage, T.enemy_team, 40, template=103)]
+        _, smart, duel = both(lambda: [Member("A", 500), Member("B", 500), Member("C", 500)],
+                              [("Mass Death Trap", mass_trap), ("Wave", wave())])
+        self.assertEqual(smart[0], "Mass Death Trap")
+        plans = [e for e in duel.events if e.get("action")]
+        self.assertEqual(plans[-1]["action"], "trap")
+
     def test_heal_by_health_and_mode(self):
         hand = [("Pixie", potion_heal()), ("Dark Sprite", dark_sprite())]
         _, smart, _ = both(lambda: [Member("Skeleton", 500)], hand, me=Member("Wizard", 170, 500))
