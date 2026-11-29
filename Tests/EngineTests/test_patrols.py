@@ -106,6 +106,41 @@ class PatrolPaths(unittest.TestCase):
         self.assertIsNone(tracker.before_duel(ZONE, 40.0), "too old to tell")
 
 
+class WantedFights(unittest.TestCase):
+    """The user, 2026-11-29: "he should know when he needs the fight vs an unnecessary one", and
+    "i dont want this to be hardcoded": the step's own objective says which mobs are wanted."""
+
+    def test_the_target_comes_from_the_objective(self):
+        self.assertEqual(patrols.fight_target("Defeat Flame Guardian in Palace of Fire (0 of 3)"), "Flame Guardian")
+        self.assertEqual(patrols.fight_target("Defeat Nirini Warrior in Palace of Fire (2 of 3)"), "Nirini Warrior")
+        self.assertEqual(patrols.fight_target("Defeat 3 Rattlebones"), "Rattlebones")
+        self.assertEqual(patrols.fight_target("<color;ff0000>Defeat Krokopatra</color>"), "Krokopatra")
+        self.assertEqual(patrols.fight_target("Defeat Lord Nightshade (0 of 1)"), "Lord Nightshade")
+        self.assertIsNone(patrols.fight_target("Talk To Private Primwell in Palace of Fire"))
+        self.assertIsNone(patrols.fight_target(""))
+        self.assertIsNone(patrols.fight_target(None))
+
+    def test_a_mob_is_known_by_its_names(self):
+        self.assertTrue(patrols.named("Flame Guardian", ["KT_FlameGuardian_01", "Flame Guardian"]))
+        self.assertTrue(patrols.named("Flame Guardian", ["KT_Mob_FlameGuardian"]), "the object name alone")
+        self.assertTrue(patrols.named("Nirini Warriors", ["Nirini Warrior"]), "a plural wants its singular")
+        self.assertFalse(patrols.named("Flame Guardian", ["KT_DesertGolem", "Desert Golem"]))
+        self.assertFalse(patrols.named("Flame Guardian", []))
+
+    def test_only_the_wanted_mobs_are_left_out(self):
+        tracker = patrols.Patrols()
+        names = {"guardian": ["KT_FlameGuardian", "Flame Guardian"], "golem": ["KT_DesertGolem", "Desert Golem"]}
+        for t in (0.0, 3.0, 6.0):
+            tracker.see(ZONE, t, [("guardian", 1000.0 + 300.0 * t, 0.0, 0.0), ("golem", -5000.0, 300.0 * t, 0.0)],
+                        names=names if t == 0.0 else None)
+        wanted = lambda those: patrols.named("Flame Guardian", those)  # noqa: E731
+        danger = tracker.danger(ZONE, 6.0, wanted=wanted)
+        self.assertGreater(danger.clearance((2800.0, 0.0)), 7000, "the guardian, its path and its heading are left out")
+        self.assertLess(danger.clearance((-5000.0, 900.0)), 50, "the golem is still avoided")
+        everything = tracker.danger(ZONE, 6.0)
+        self.assertLess(everything.clearance((2800.0, 0.0)), 50)
+
+
 class Lookups(unittest.TestCase):
     def test_the_grid_finds_the_nearest_like_a_full_search(self):
         rng = random.Random(7)
