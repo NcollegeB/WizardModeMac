@@ -1438,5 +1438,34 @@ class EveryLandingChecked(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(far.kind, gov.HOP, "farther out, hops as before")
 
 
+def low_climb_high_map():
+    """40,000 units of street: z 0 to x 12,000, a climb to z 2,500 over 2,000 units, then the
+    upper street to x 40,000 (the 2026-11-29 03:50-03:58Z trip in Krokotopia, simplified)."""
+    vertices = [P(x, 0, 0) for x in range(0, 12001, 500)]
+    vertices += [P(12000 + i * 250, 0, i * 312.5) for i in range(1, 9)]
+    vertices += [P(x, 0, 2500) for x in range(14500, 40001, 500)]
+    return gov.ZoneMap(vertices, travel.Graph(vertices, [(i, i + 1) for i in range(len(vertices) - 1)]))
+
+
+class ClimbsOnTheWay(unittest.IsolatedAsyncioTestCase):
+    """2026-11-29 03:50-03:58Z: hops of 1,100 units climbing 700 each, a 15,659-unit hop chosen
+    by the level check, and a change of level 20,000 units away walked the whole way."""
+
+    async def test_no_hop_climbs_and_none_is_longer_than_a_jump(self):
+        w = settled(World(zone_map=low_climb_high_map()))
+        await w.go(P(30000, 0, 2500), mode="jump")
+        for _, length, start, point in w.jumps:
+            self.assertLessEqual(length, gov.limit("jump_reach") + 1, f"too long: {start} -> {point}")
+            if length > gov.limit("level_near"):
+                self.assertLessEqual(abs(point.z - start.z), gov.limit("level_change"), f"climbed: {start} -> {point}")
+
+    async def test_only_the_climb_is_walked(self):
+        w = settled(World(zone_map=low_climb_high_map()))
+        await w.go(P(30000, 0, 2500), mode="jump")
+        self.assertTrue(w.walks, "the climb is walked")
+        self.assertLessEqual(w.walks[0][1], gov.limit("climb_walk"), "only the climb, not the 18,000 units to the target")
+        self.assertEqual((w.here.x, w.here.z), (30000, 2500), "and the move went on to the target")
+
+
 if __name__ == "__main__":
     unittest.main()

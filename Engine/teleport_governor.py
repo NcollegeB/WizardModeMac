@@ -255,15 +255,24 @@ LIMITS = {
     "landing_farthest": Limit(900.0, "units", "...and at most this far (a point on the straight line can hang over nothing: near "
                               "the Nightside gate it put him in the clouds off the edge of the Commons, 2026-11-25)..."),
     "landing_rise": Limit(300.0, "units", "...and within this height of the door."),
-    "level_change": Limit(300.0, "units", "No teleport lands more than this higher or lower than where he stands: a change of "
+    "level_change": Limit(150.0, "units", "No teleport lands more than this higher or lower than where he stands: a change of "
                           "level is walked along the zone's route, and a jump or hop goes to the farthest route point on "
                           "his own level instead. On 2026-11-29 (03:22-03:23Z, Krokotopia's Chamber of Fire) a 6,307-unit "
                           "jump climbing 613 units was pulled back, then a hop climbing 609 units \"landed\": the client "
                           "logged \"CAMERA BUG: CAMERA DISTANCE IS HUGE\" and was lost 29 s later. Every landing is "
                           "checked against the zone's map before he jumps (the user: \"why don't we check where the hops "
-                          "are gonna go before\")."),
-    "level_near": Limit(1500.0, "units", "...for a teleport longer than this, flat: a lift out of the ground, another floor "
-                        "of a room or a ledge beside him stays a teleport, as before."),
+                          "are gonna go before\"). It was 300 at first: at 04:01:53Z the same night a 2,999-unit hop in "
+                          "the Krokotopia hub climbing exactly 300 units logged the same CAMERA BUG and the client was "
+                          "lost 26 s later."),
+    "level_near": Limit(1500.0, "units", "...for a jump or landing longer than this, flat: a lift out of the ground, another "
+                        "floor of a room or a ledge beside him stays a teleport, as before. A hop on the way is checked "
+                        "whatever its length: on 2026-11-29 (03:50-03:52Z) a chain of 1,100-unit hops climbed 700 units "
+                        "each."),
+    "climb_walk": Limit(3500.0, "units", "Where the route changes level, only the climb is walked: to the first point of the "
+                        "route past the change of level, at most this far along the route; then the move goes on by the "
+                        "rules. On 2026-11-29 (03:52-03:58Z) a change of level 20,000 units away was walked the whole way, "
+                        "three times."),
+    "climbs_most": Limit(4.0, "climbs", "Climbs walked in one move at most."),
     "walk_last": Limit(3500.0, "units", "Outside buildings, no hop is made toward a target this close: the rest is walked "
                        "along the zone's route (the user, 2026-11-29: \"once its like 30-40 he could just walk\", after two "
                        "hops of about 3,000 units lost the client). About 6 s of walking. One jump onto the target, checked "
@@ -580,6 +589,7 @@ class Attempt:
     loading_since: float = None
     scene_since: float = None
     steps: int = 0
+    climbs: int = 0            # changes of level walked on the way, after which the move goes on (_level_checked)
 
 
 @dataclass
@@ -770,28 +780,63 @@ def _hop_walked(step, facts, target, purpose, attempt):
     return step
 
 
-def _level_checked(step, facts, target, purpose, attempt):
-    """`step`, unless it teleports him farther than level_near onto another level (level_change): then a hop to the
-    farthest route point on his level (same_level_hop), or a walk along the route, or the end
-    of the move when walking went as far as it goes."""
+def climb_end(here, target, zone_map):
+    """Where a walk up (or down) a change of level ends: the first point of the walking route
+    toward target past the point where it leaves his level, once the route stays level again
+    for a stretch, at most climb_walk along the route; the target itself when it is that near.
+    None when there is no route."""
+    graph = zone_map.graph if zone_map else None
+    if graph is None or not graph.v:
+        return None
+    start, goal = graph.nearest(here, height=True), graph.nearest(target, height=True)
+    path = graph.route(start, goal)
+    if not path:
+        return None
+    walked, last, left_level, end = 0.0, here, False, None
+    for index in path:
+        point = graph.v[index]
+        walked += flat(last, point)
+        if walked > limit("climb_walk"):
+            break
+        if not same_level(here, point):
+            left_level = True
+        elif left_level:
+            end = point
+            break
+        if left_level:
+            end = point
+        last = point
+    if end is None or flat(end, target) <= limit("hop_shortest"):
+        return target
+    return end
+
+
+def _level_checked(step, facts, target, purpose, attempt, mode="jump", ledger=None, now=0.0):
+    """`step`, unless it teleports him onto another level (level_change): a jump or landing
+    longer than level_near, or any hop on the way. Then a hop to the farthest route point on his
+    level (same_level_hop), no longer than a jump (or a hop in Short hops mode) may be; else a
+    walk up the change of level only (climb_end), after which the move goes on; else the end of
+    the move when walking went as far as it goes."""
     if step.kind not in (HOP, JUMP, LAND) or step.point is None or purpose not in ("move", "door"):
         return step
     here = facts.here
-    if same_level(here, step.point) or flat(here, step.point) <= limit("level_near"):
+    if same_level(here, step.point) or (step.kind != HOP and flat(here, step.point) <= limit("level_near")):
         return step
     if attempt.zone_map is None:
         return Step(MAP)
-    reach = max(flat(here, step.point), limit("hop_shortest"))
+    most = ledger.jump_reach_in(facts.zone, now) if (ledger is not None and mode == "jump") else limit("hop_reach")
+    reach = min(max(flat(here, step.point), limit("hop_shortest")), most)
     hop = same_level_hop(here, target, attempt.zone_map, reach, attempt.been + [here])
     rise = round(step.point.z - here.z)
     if hop is not None and not facts.indoors:
-        if hop not in attempt.been:
-            attempt.been.append(here)
+        attempt.been.append(here)
         return Step(HOP, f"on his own level ({rise:+d} at the {step.kind} point)", point=hop)
     if attempt.walk in WALK_ENDED:
         return Step(DONE, "walked")
-    if attempt.walk is None and not facts.walking:
-        return Step(WALK, f"a change of level ({rise:+d}) is walked", avoid_doors=purpose != "door")
+    if attempt.walk is None and not facts.walking and attempt.climbs < limit("climbs_most"):
+        end = climb_end(here, target, attempt.zone_map) or target
+        return Step(WALK, f"a change of level ({rise:+d}) is walked", point=None if end is target else end,
+                    avoid_doors=purpose != "door")
     return Step(DONE, "walked as far as walking goes")
 
 
@@ -802,7 +847,8 @@ def choose(facts, target, purpose, mode, ledger, now, attempt) -> Step:
     purpose: "move" (an ordinary call), "door" (land short of a zone door and walk in), and
     "landing" or "hop over" (a teleport the engine wants made as one: never walked straight
     or in walk mode, though the cool-down and refused places still apply)."""
-    step = _level_checked(_choose(facts, target, purpose, mode, ledger, now, attempt), facts, target, purpose, attempt)
+    step = _level_checked(_choose(facts, target, purpose, mode, ledger, now, attempt), facts, target, purpose, attempt,
+                          mode, ledger, now)
     step = _hop_walked(step, facts, target, purpose, attempt)
     settle = ledger.settle_left(now)
     if step.kind in MOVES and settle > 0:
@@ -1144,6 +1190,16 @@ async def go(hands, target, yaw=None, purpose="move", mode=None, ledger=None, kw
                 hands.trail("hops_walked", reason=step.reason, hops=attempt.hops, left=round(flat(facts.here, target)),
                             to=_short(target))
             attempt.walk_reason = step.reason
+            if step.point is not None:
+                # Up a change of level only (climb_end); then the move goes on by the rules.
+                attempt.climbs += 1
+                outcome = await hands.walk(step.point, step.avoid_doors)
+                attempt.walk = None if outcome == "arrived" else outcome
+                fresh = await hands.read(target)
+                if fresh is None:
+                    return result
+                facts = fresh
+                continue
             attempt.walk = await hands.walk(target, step.avoid_doors)
             if attempt.walk in WALK_ENDED and not attempt.short:
                 result = "walked"
