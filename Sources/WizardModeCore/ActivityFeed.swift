@@ -223,6 +223,29 @@ public enum ActivityText {
             return ActivityLine(.health, "Going to the dorm to rest", health() ?? "")
         case "health_wisps":
             return ActivityLine(.health, "Looking for health wisps", join([int("count").map { "\($0) found" }, health()]))
+        // The quickest way back to health out where mobs are (Engine/heal_here.py; the user, 2026-11-29).
+        case "heal_choice":
+            let title: String
+            switch text("way") {
+            case "rest here": title = "Resting here, no mobs near"
+            case "mark and hub": title = "Marking this spot, then resting in the hub"
+            default: title = "Going to the hub to rest"
+            }
+            return ActivityLine(.health, title, join([int("seconds").map { "about \($0) s" }, health()]))
+        case "heal_rest_here_left":
+            return ActivityLine(.health, "Stopped resting here", join([text("reason"), health()]))
+        // Mark Location before a trip to heal, Recall back after it.
+        case "waypoint_marked":
+            return ActivityLine(.movement, "Marked this spot to come back to", (event["zone"] as? String).flatMap(prettyZone) ?? "")
+        case "waypoint_not_marked":
+            return ActivityLine(.movement, "Could not mark this spot", text("reason") ?? "")
+        case "waypoint_recalled":
+            return ActivityLine(.movement, "Recalled back to the marked spot", (event["zone"] as? String).flatMap(prettyZone) ?? "")
+        case "waypoint_recall_failed":
+            return ActivityLine(.problem, "Recall did not bring him back to the mark",
+                                join([(event["zone"] as? String).flatMap(prettyZone), text("reason")]))
+        case "waypoint_left":
+            return nil  // questing goes on from where he is
         case "gear_plan":
             let swaps = (event["swaps"] as? [[String: Any]])?.compactMap { $0["equip"] as? String } ?? []
             return ActivityLine(.quest, swaps.isEmpty ? "Gear check: best gear is already on" : "Gear check: better gear found",

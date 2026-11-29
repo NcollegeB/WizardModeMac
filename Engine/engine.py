@@ -76,6 +76,7 @@ import stuck_doctor  # noqa: E402
 import last_resort  # noqa: E402
 import zone_volumes  # noqa: E402
 import places  # noqa: E402
+import heal_here  # noqa: E402
 import auto_equip  # noqa: E402
 import deck_update  # noqa: E402
 import spell_training  # noqa: E402
@@ -410,7 +411,7 @@ PLACES = places.Places(store=LEARNED.handle("places"),
 # back is the Spiral door, which the engine never uses). There the game's own Go To Hub key
 # (InputBindings.xml: GoHub = End) takes him to that world's hub, and he rests where it put him.
 GO_HUB_KEY = Keycode.END
-recovery = {"active": False, "last_hp": 0, "last_mp": 0, "last_gain": 0.0, "dorm_tried": 0.0, "left_the_street": False,
+recovery = {"active": False, "last_hp": 0, "last_mp": 0, "last_gain": 0.0, "dorm_tried": 0.0, "left_the_street": False, "rest_here": None,
             "potion_tried": False}
 
 
@@ -442,16 +443,26 @@ async def health_guard(client) -> bool:
     if maximum <= 0:
         return False
     now = time.time()
+    with contextlib.suppress(Exception):
+        if await client.in_battle():
+            recovery["regen_sample"] = None   # a heal cast in a duel is not health coming back
+        else:
+            note_regen(await client.zone_name(), health, maximum)
     if not recovery["active"]:
         why = vitals_low(health, maximum, mana, max_mana)
         if why is None:
+            await back_from_healing(client)   # well again, but a duel or a dialogue held up the Recall
             return False
-        recovery.update(active=True, last_hp=health, last_mp=mana, last_gain=now, left_the_street=False, potion_tried=False)
+        recovery.update(active=True, last_hp=health, last_mp=mana, last_gain=now, left_the_street=False, potion_tried=False,
+                        rest_here=None)
         emit("health_recovery_start", health=health, max=maximum, mana=mana, max_mana=max_mana, low=why,
              zone=await client.zone_name())
     if vitals_restored(health, maximum, mana, max_mana):
         recovery["active"] = False
-        emit("health_recovery_done", health=health, max=maximum, mana=mana, max_mana=max_mana)
+        emit("health_recovery_done", health=health, max=maximum, mana=mana, max_mana=max_mana,
+             rested_here=bool(recovery.get("rest_here")))
+        recovery["rest_here"] = None
+        await back_from_healing(client)
         return False
     if not await is_free(client):
         return True
@@ -475,11 +486,12 @@ async def health_guard(client) -> bool:
         # faster and the guard holds.
         recovery.update(last_hp=health, last_gain=now)
         return False
-    if not PLACES.is_rest(zone) and zone != recovery.get("hub_zone") and not recovery["left_the_street"]:
+    if not resting_place(zone) and not recovery["left_the_street"]:
         # Where there are mobs, standing still to recover gets the wizard pulled into the
         # next duel (it happened: 361 health, pulled in, down to 46). Take the safe wisps at
-        # once, and if that is not enough leave for home (the world's hub, outside home's
-        # world) straight away.
+        # once, and if that is not enough, the quickest of resting where he stands (only with
+        # no mob near him) and a trip to home (the world's hub, outside home's world) with the
+        # spot marked first and recalled to after (heal_here.quickest_heal).
         recovery["left_the_street"] = True
         sprinter = SprintyClient(client)
         wisps = await safe_wisps(sprinter, health, maximum, mana, max_mana)
@@ -493,9 +505,26 @@ async def health_guard(client) -> bool:
             await asyncio.sleep(1)
         health, maximum, mana, max_mana = await vitals(client)
         if not vitals_restored(health, maximum, mana, max_mana) and await is_free(client):
-            await go_to_safety(client, health)
+            choice = await quickest_heal(client, health, maximum, mana)
+            emit("heal_choice", way=choice["way"], seconds=choice["seconds"], other=choice["other"], wisps=len(wisps),
+                 health=health, max=maximum, zone=zone)
+            if choice["way"] == "rest here":
+                recovery["rest_here"] = {"zone": zone, "checked": time.time()}
+            else:
+                await heal_trip(client, health, mark=choice["way"] == "mark and hub")
         recovery.update(last_hp=health, last_mp=mana, last_gain=time.time())
         return True
+    rest_here = recovery.get("rest_here")
+    if rest_here and time.time() - rest_here["checked"] >= REST_HERE_LOOK_EVERY:
+        # Resting where he stands: away again (marked, to the hub) once a mob comes near or
+        # something moved him.
+        rest_here["checked"] = time.time()
+        moved = zone != rest_here["zone"]
+        if moved or not heal_here.mobs_clear(await standing_at(client), await mob_spots(client)):
+            emit("heal_rest_here_left", reason="he is somewhere else" if moved else "a mob came near", health=health, zone=zone)
+            await heal_trip(client, health)
+            recovery.update(last_hp=health, last_gain=time.time())
+            return True
     if health > recovery["last_hp"]:
         recovery.update(last_hp=health, last_gain=now)  # regenerating here, or a wisp landed
         return True
@@ -526,9 +555,12 @@ async def health_guard(client) -> bool:
     if now - recovery["last_gain"] > 20 and now - recovery["dorm_tried"] > 180:
         # Nothing heals here. Home is a zone with no mobs where health comes back; outside
         # home's world the hub is the place (and if he stands in it already, he waits).
-        await go_to_safety(client, health)
+        await heal_trip(client, health)
         recovery["last_gain"] = time.time()
     return True
+
+
+REST_HERE_LOOK_EVERY = 3.0   # seconds between looks for mobs near him while he rests where he stands
 
 
 MANA_RUN_RETRY_SECONDS = 180
@@ -748,6 +780,171 @@ async def go_to_safety(client, health, from_the_hub_too=False):
         await go_to_hub(client, health)
     else:
         recovery["dorm_tried"] = time.time()
+
+
+# --- healing near where he fights, and back to where he was (heal_here.py) ---------------
+# The user, 2026-11-29: "maybe make a waypoint every time before he goes to the dorm", and "can't
+# he just grab some wisps in the same area if they are present if not go back to the hub or at
+# least mark his spot as well whichever is fastest". Before a trip to heal he marks the spot with
+# the game's Mark Location, and once he is well the game's Recall brings him back to it; with no
+# mob near him and resting there quicker, he rests where he stands instead.
+MARK_KEY, RECALL_KEY = Keycode.PAGE_DOWN, Keycode.PAGE_UP   # Mark Location and Recall (InputBindings.xml)
+RECALL_WAIT_SECONDS = 20      # for Recall's loading screen, and for where it put him to show
+HEAL_RATES = LEARNED.handle("heal-rates")
+
+
+async def standing_at(client):
+    with contextlib.suppress(Exception):
+        at = await client.body.position()
+        return (at.x, at.y, at.z)
+    return None
+
+
+async def recall_button(client):
+    """(whether the Recall button shows a mark, the seconds left on its cool-down). The first is
+    None when the button cannot be read."""
+    with contextlib.suppress(Exception):
+        button = await get_window_from_path(client.root_window, heal_here.RECALL_BUTTON)
+        if button:
+            timer = await get_window_from_path(client.root_window, heal_here.RECALL_TIMER)
+            left = heal_here.cool_down_seconds(await timer.maybe_text()) if timer else 0
+            return (not await button.is_control_grayed()), left
+    return None, 0
+
+
+async def recall_ready(client) -> bool:
+    """The Recall button's cool-down is over (a teleport just used starts it; Deimos's potion
+    trip waits it out before marking). False when it lasts past RECALL_WAIT_MOST."""
+    waited = 0.0
+    while True:
+        _mark, left = await recall_button(client)
+        if left <= 0:
+            return True
+        if waited >= heal_here.RECALL_WAIT_MOST:
+            return False
+        step = min(left, 2)
+        await asyncio.sleep(step)
+        waited += step
+
+
+async def set_waypoint(client, why, wait=True) -> bool:
+    """Mark Location where he stands, checked: marking costs mana, and a first mark turns the
+    Recall button on (heal_here.marked). Without either the mark is taken as not made, and no
+    Recall follows the trip (a Recall then would go to an older mark, anywhere). `wait`: the
+    Recall button's cool-down is waited out first; leaving to heal, he does not wait for it."""
+    state["waypoint"] = None
+    zone = await client.zone_name()
+    if (await recall_button(client))[1] > 0 and not wait:
+        emit("waypoint_not_marked", why=why, zone=zone, reason="the Recall cool-down is running")
+        return False
+    if not await recall_ready(client):
+        emit("waypoint_not_marked", why=why, zone=zone, reason="the Recall cool-down did not end")
+        return False
+    had, _left = await recall_button(client)
+    mana, xyz = await client.stats.current_mana(), await standing_at(client)
+    await client.send_key(MARK_KEY, 0.1)
+    await asyncio.sleep(heal_here.MARK_SETTLE)
+    has, _left = await recall_button(client)
+    if had and has is False:
+        # As Deimos's refill_potions: a press that left no mark where there was one is pressed again.
+        await client.send_key(MARK_KEY, 0.1)
+        await asyncio.sleep(1.0)
+        has, _left = await recall_button(client)
+    after = await client.stats.current_mana()
+    if xyz is None or not heal_here.marked(mana, after, had, has):
+        emit("waypoint_not_marked", why=why, zone=zone, reason="no mana spent and no new mark shown", mana=after)
+        return False
+    state["waypoint"] = heal_here.waypoint(zone, xyz, why, time.time())
+    emit("waypoint_marked", why=why, zone=zone, at=state["waypoint"]["xyz"], mana_before=mana, mana=after)
+    return True
+
+
+async def back_to_waypoint(client, why) -> bool | None:
+    """Recall to the waypoint, checked: he must land in its zone near the marked spot. None
+    when there is nothing to go back to (no mark, too old, there already, another world)."""
+    mark = state.get("waypoint")
+    zone, xyz = await client.zone_name(), await standing_at(client)
+    skip = heal_here.worth_recalling(mark, zone, xyz, time.time())
+    if skip:
+        if mark:
+            emit("waypoint_left", why=why, reason=skip, zone=zone, mark=mark["zone"])
+        state["waypoint"] = None
+        return None
+    state["waypoint"] = None
+    if not await recall_ready(client):
+        emit("waypoint_recall_failed", why=why, zone=zone, wanted=mark["zone"], reason="the Recall cool-down did not end")
+        return False
+    start = zone
+    for attempt in range(2):
+        await client.send_key(RECALL_KEY, 0.1)
+        for _ in range(int(RECALL_WAIT_SECONDS * 2)):
+            await asyncio.sleep(0.5)
+            if await client.is_loading():
+                continue
+            zone, xyz = await client.zone_name(), await standing_at(client)
+            if heal_here.back_at(mark, zone, xyz):
+                emit("waypoint_recalled", why=why, zone=zone, away=round(heal_here.flat(xyz, mark["xyz"])), tries=attempt + 1)
+                return True
+            if zone not in (start, None, ""):
+                break   # Recall took him somewhere else: not pressed again
+        if zone != start:
+            break
+    away = round(heal_here.flat(xyz, mark["xyz"])) if xyz is not None and zone == mark["zone"] else None
+    emit("waypoint_recall_failed", why=why, zone=zone, wanted=mark["zone"], away=away, reason="not back at the mark")
+    return False
+
+
+async def heal_trip(client, health, mark=True):
+    """go_to_safety, with the spot marked first so that Recall brings him back once he is well
+    (back_from_healing). Not marked where the trip would not move him (home, a hub he rests in)."""
+    zone = await client.zone_name()
+    staying = PLACES.rest_zones() | {recovery.get("hub_zone")}
+    if mark and not PLACES.is_home(zone) and heal_here.worth_marking(zone, staying):
+        await set_waypoint(client, "health", wait=False)   # low on health where mobs are: no waiting about
+    recovery["rest_here"] = None
+    await go_to_safety(client, health)
+
+
+async def back_from_healing(client):
+    """Well again after a heal trip: Recall to the spot he left from (heal_trip)."""
+    mark = state.get("waypoint")
+    if mark and mark.get("why") == "health" and await is_free(client):
+        await back_to_waypoint(client, "health")
+
+
+async def mob_spots(client) -> list:
+    """Where the mobs of his zone stand, as (x, y, z); [] when they cannot be read."""
+    spots = []
+    with contextlib.suppress(Exception):
+        for mob in await SprintyClient(client).get_mobs():
+            at = await mob.location()
+            spots.append((at.x, at.y, at.z))
+    return spots
+
+
+async def quickest_heal(client, health, maximum, mana):
+    """heal_here.quickest_heal for where he stands now: no mob near him, and a mark he can make
+    (mana for it, and the Recall button's cool-down not running)."""
+    safe = heal_here.mobs_clear(await standing_at(client), await mob_spots(client))
+    can_mark = mana > 0 and (await recall_button(client))[1] <= 0
+    return heal_here.quickest_heal(RECOVER_UNTIL * maximum - health, safe, can_mark, HEAL_RATES.read({}))
+
+
+def resting_place(zone) -> bool:
+    """A place he rests in: a world's hub (or the one Go To Hub put him in), or home."""
+    return PLACES.is_rest(zone) or zone == recovery.get("hub_zone") or at_home(zone)
+
+
+def note_regen(zone, health, maximum):
+    """How fast his health comes back, learned wherever he is (heal_here.regen_step)."""
+    learned = HEAL_RATES.read({}) or {}
+    sample, learned, changed = heal_here.regen_step(recovery.get("regen_sample"), zone,
+                                                    "rest" if resting_place(zone) else "field",
+                                                    health, maximum, time.time(), learned)
+    recovery["regen_sample"] = sample
+    if changed:
+        with contextlib.suppress(Exception):
+            HEAL_RATES.write(learned)
 
 
 # --- the last ways out (last_resort.py) ------------------------------------------------
@@ -3557,7 +3754,7 @@ async def restart_loops(client, tasks, why):
         emit("loops_retired", tasks=[task.get_name() for task in retired], stacks=stacks)
         record_incident("engine", "Loops that would not stop were retired", reason=why.get("reason", ""), lines=stacks)
     released = mac_adapter.release_stuck_modifiers(False, background_seconds=0.0)
-    recovery.update(active=False, left_the_street=False)
+    recovery.update(active=False, left_the_street=False, rest_here=None)
     closed = None
     with contextlib.suppress(Exception):
         # A shop left open keeps the wizard "not free", and every loop then waits on it.
