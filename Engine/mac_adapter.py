@@ -961,17 +961,40 @@ _walking = {"on": False}
 # 2026-11-29: "I thought we were mapping enenmy paths" "and going around them".
 PATROLS = patrols.Patrols()
 _mob_reads = {"zone": None, "at": 0.0}
-fight_step = lambda: False             # noqa: E731 -- the engine sets its own: the step is a fight ("Defeat ...")
+_mob_names = {}                        # mob key -> [object name, display name], read once per mob
+fight_wanted = lambda: None            # noqa: E731 -- the engine sets its own: what the step wants fought
 mid_dungeon = lambda zone: False       # noqa: E731 -- the engine sets its own (engine.mid_dungeon)
 
 
 def avoiding_mobs(zone) -> bool:
-    """Whether moves keep clear of the mobs and their patrol paths: not in a dungeon (its guards
-    are fought, as before) and not on a "Defeat" step (a quest that wants a fight wants him there)."""
+    """Whether moves keep clear of the mobs and their patrol paths: everywhere but in a dungeon,
+    whose guards are fought, as before."""
     try:
-        return not fight_step() and not mid_dungeon(zone)
+        return not mid_dungeon(zone)
     except Exception:
         return True
+
+
+def wanted_mobs():
+    """On a "Defeat <X>" step, the test that tells X's mobs (by their names) from the rest: those are
+    not avoided, every other mob is (the user, 2026-11-29: "he should know when he needs the fight
+    vs an unnecessary one"). None on any other step."""
+    with contextlib.suppress(Exception):
+        wanted = fight_wanted()
+        if wanted:
+            return lambda names: patrols.named(wanted, names)
+    return None
+
+
+async def _mob_names_of(client, mob):
+    """[object name, display name] of a mob, as far as they can be read."""
+    names = []
+    with contextlib.suppress(Exception):
+        template = await mob.object_template()
+        names.append(str(await template.object_name()))
+        with contextlib.suppress(Exception):
+            names.append(await client.cache_handler.get_langcode_name(await template.display_name()))
+    return names
 
 
 def duel_note(zone, duel_at) -> dict:
@@ -1066,6 +1089,9 @@ class _Hands:
             zone = await self.client.zone_name()
             at = await self.client.body.position()
             me = (at.x, at.y, at.z)
+        if zone != _mob_reads["zone"]:
+            _mob_names.clear()   # a key is a memory address: in another zone it may be another mob
+        named = {}
         with contextlib.suppress(Exception):
             from src.sprinty_client import SprintyClient
             for mob in await SprintyClient(self.client).get_mobs():
@@ -1074,13 +1100,17 @@ class _Hands:
                     spots.append((at.x, at.y, at.z))
                     key = getattr(mob, "base_address", None) or ("at", round(at.x), round(at.y))
                     seen.append((key, at.x, at.y, at.z))
+                    if key not in _mob_names:
+                        _mob_names[key] = named[key] = await _mob_names_of(self.client, mob)
         with contextlib.suppress(Exception):
-            PATROLS.see(zone, time.time(), seen, me)
+            PATROLS.see(zone, time.time(), seen, me, names=named)
         took = time.monotonic() - started
         _mob_reads["at"] = time.monotonic()
-        if zone != _mob_reads["zone"] or took > 2.0:
-            _mob_reads["zone"] = zone
-            trail("mobs_read", zone=zone, count=len(spots), ms=round(took * 1000))
+        if zone != _mob_reads["zone"] or took > 2.0 or named:
+            kinds = sorted({(names[-1] if names else "?") for names in named.values()})
+            trail("mobs_read", zone=zone, count=len(spots), ms=round(took * 1000), new=len(named),
+                  **({"kinds": ",".join(kinds)[:160]} if kinds else {}))
+        _mob_reads["zone"] = zone
         return spots
 
     @staticmethod
@@ -1091,12 +1121,13 @@ class _Hands:
     def danger(zone, target, paths=True, moving=False):
         """What a move keeps clear of (patrols.Danger): the zone's mobs where they stand and head,
         with `paths` their patrol paths, with `moving` only the walking ones; the ones within
-        target_mob_room of the target left out. None when moves avoid no mobs (avoiding_mobs)."""
+        target_mob_room of the target and the ones a "Defeat" step wants (wanted_mobs) left out.
+        None when moves avoid no mobs (avoiding_mobs)."""
         if not avoiding_mobs(zone):
             return None
         spare = (target.x, target.y) if target is not None else None
         return PATROLS.danger(zone, time.time(), spare=spare, spare_radius=teleport_governor.limit("target_mob_room"),
-                              paths=paths, moving=moving)
+                              paths=paths, moving=moving, wanted=wanted_mobs())
 
     def _patrol_look(self, zone, goal):
         """travel.walk's look: wait while a walking mob is within mob_clear of the way ahead
