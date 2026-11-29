@@ -859,6 +859,10 @@ def _level_checked(step, facts, target, purpose, attempt, mode="jump", ledger=No
     reach = min(max(flat(here, step.point), limit("hop_shortest")), most)
     hop = same_level_hop(here, target, attempt.zone_map, reach, attempt.been + [here])
     rise = round(step.point.z - here.z)
+    if hop is not None and flat(here, hop) < limit("level_near") and not attempt.climb_blocked:
+        # A short way along his level where the route then climbs: walked with the climb, not
+        # jumped (2026-11-29 05:14Z: jumps of 500 units every 8 to 22 s up the Chamber's ramp).
+        hop = None
     if hop is not None and not facts.indoors:
         why = f"on his own level ({rise:+d} at the {step.kind} point)"
         if mode == "jump" and ledger is not None:
