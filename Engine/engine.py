@@ -2702,6 +2702,18 @@ def mid_dungeon(zone) -> bool:
     return bool(zone) and (INSIDE.holds(zone) or team_instance(zone))
 
 
+def fight_step() -> bool:
+    """The quest step is a fight ("Defeat ..."): moves then do not keep clear of mobs."""
+    return (state.get("quest_objective") or "").lower().startswith(phrases.DEFEAT + " ")
+
+
+# Moves keep clear of the mobs and their patrol paths (mac_adapter.avoiding_mobs), except in a
+# dungeon, whose guards are fought, and on a step that wants a fight (the user, 2026-11-29: "unless
+# he needs the monster for a quest or something").
+mac_adapter.mid_dungeon = mid_dungeon
+mac_adapter.fight_step = fight_step
+
+
 async def kept_in_dungeon(client, what, zone=None) -> bool:
     """True when `what` (the dorm, the hub key, a relog, a world trip, a potion trip...) would take
     him out of the dungeon he is in, and so is not done. The user, 2026-11-29: "do not leave mid
@@ -3863,7 +3875,9 @@ async def combat_loop(client):
                 # For a defeat: where the duel was, and whether it was inside and with a team.
                 before.update(at=await position_of(client), inside=await inside_reason(client, before["zone"]),
                               teamed=team_instance(before["zone"]))
-            emit("combat_start", health=await client.stats.current_hitpoints(), position=str(await client.body.position()))
+            duel_at = await client.body.position()
+            emit("combat_start", health=await client.stats.current_hitpoints(), position=str(duel_at),
+                 **mac_adapter.duel_note(before["zone"], duel_at))
             battle = make_battle(client)
             report = asyncio.create_task(report_combat_reads(client))
             timeline = asyncio.create_task(card_timeline(client)) if CARD_TIMELINE else None

@@ -74,6 +74,7 @@ import collections
 import math
 from dataclasses import dataclass, field
 
+import patrols
 import travel
 
 
@@ -273,23 +274,47 @@ LIMITS = {
                         "rules. On 2026-11-29 (03:52-03:58Z) a change of level 20,000 units away was walked the whole way, "
                         "three times."),
     "climbs_most": Limit(4.0, "climbs", "Climbs walked in one move at most."),
-    "hold_walk_from": Limit(1e9, "seconds", "Off until the user says otherwise (no hold is this long): their pick on "
-                            "2026-11-28 was to wait out a hold and then jump, never walk instead (PR #61), and to walk only "
-                            "where it is necessary. Set to 10 it turns on: Teleport mode: a hold at least this long (the long-jump minute, the budget) is "
-                            "walked along the route meanwhile, where the walk stays on his level and no mob stands near it "
-                            "(mob_clear). The holds were most of the travel time on 2026-11-29 (\"a long jump was made only "
-                            "now\", 30-45 s each); the user, the same night: \"is there a way to track mob positions? if so "
-                            "we could make it so he could avoid them\"."),
+    "hold_walk_from": Limit(10.0, "seconds", "Teleport mode: a hold at least this long (the long-jump minute, the budget) is "
+                            "walked along the route meanwhile, around the mobs and their patrol paths (mob_clear), on his "
+                            "level, until the jump is allowed; then he jumps. The holds were most of the travel time on "
+                            "2026-11-29 (\"a long jump was made only now\", 30-45 s each). The user's pick on 2026-11-28 was "
+                            "to wait a hold out, never walk (PR #61); on 2026-11-29 (05:47Z), asked about walking where it is "
+                            "safe: \"sure I mean 2,000 is a bit much but yeah I like that idea\", then \"cant he just walk "
+                            "around that said path\" \"until he can jump\"."),
     "hold_walk_speed": Limit(400.0, "units/s", "...as far as he walks in the hold at about this speed (he walks about 550)..."),
-    "mob_clear": Limit(2000.0, "units", "...and only where every point of that walk is farther than this from every mob of "
-                       "the zone, flat (heal_here's rest-here rule uses the same)."),
-    "landing_mob_clear": Limit(900.0, "units", "A hop, a jump on his level or a landing short of a target is moved off a mob: "
-                               "when a mob stands nearer than this to the planned spot, the nearest walkable point within "
-                               "landing_mob_move of it that is clear of every mob is used instead, if there is one (the user, "
-                               "2026-11-29: \"we could make it so he could avoid them\"). The jump onto the target itself is "
-                               "never moved: a quest that wants a mob fought wants him there."),
-    "landing_mob_move": Limit(1200.0, "units", "...at most this far from the planned spot, no farther from the target than it "
-                              "plus this, and no longer a jump than it plus a hop's slack."),
+    "mob_clear": Limit(2000.0, "units", "...and only where every point of that walk is farther than this from every mob, "
+                       "its heading and its patrol path (patrols.py), flat. The user's pick, 2026-11-29 (05:56Z): \"okay "
+                       "maybe yeah keep it to be 2000\". Mobs pulled him into fights from 544 to 1,127 units away while "
+                       "he stood still after hops that night."),
+    "route_mob_cost": Limit(4.0, "times", "A walk's route is steered around the mobs: a link of the route that comes nearer "
+                            "than mob_clear to a mob or its path costs this many times the shortfall on top of its length, "
+                            "so a way around up to about 8,000 units longer is taken instead."),
+    "walk_leave": Limit(500.0, "units", "A walk never goes through a mob's patrol path (mob_clear of it): the user, "
+                        "2026-11-29, \"As long as he isn't walking in paths of monsters which should be a no no unless he "
+                        "needs the monster for a quest or something\" \"just avoid those at all costs\". A route that "
+                        "does is not walked (\"patrol in the way\"): the move goes on by map-checked jumps, or waits. "
+                        "Only the first this-many units, leaving where he stands, do not count."),
+    "patrol_sample": Limit(3.0, "seconds", "During a move (holds, hops, walks) the zone's mobs are read at most this often; "
+                           "each read adds to their patrol paths."),
+    "patrol_wait_ahead": Limit(1500.0, "units", "A walk waits while a mob stands or heads within mob_clear of this much of "
+                               "the way ahead (from 300 units out), for it to pass (the user: \"wait for the patrol to "
+                               "pass\")..."),
+    "patrol_wait_most": Limit(20.0, "seconds", "...at most this long for one walk, and a jump's landing waits at most this "
+                              "long for the mobs to move off it; then he goes on."),
+    "target_mob_room": Limit(1500.0, "units", "Mobs and paths this near the move's target are not avoided: what is there, he "
+                             "meets anyway, and a quest that wants a fight wants him there. A move on a \"Defeat\" step or in "
+                             "a dungeon avoids none (its guards are fought, as before)."),
+    "landing_mob_clear": Limit(2000.0, "units", "A hop, a jump on his level or a landing short of a target is moved off the "
+                               "mobs: when a mob, its heading or its patrol path comes nearer than this to the planned spot, "
+                               "the nearest walkable point that is clear is used instead (the user, 2026-11-29: \"after jumping "
+                               "make sure hes not in line with the parth\"). Failing that, a point clear of where the mobs "
+                               "are and head now; failing that, he waits (patrol_wait_most) for them to move off. The jump "
+                               "onto the target itself is never moved: a quest that wants a mob fought wants him there."),
+    "landing_mob_move": Limit(1200.0, "units", "...for a landing short of a target, at most this far from the planned spot "
+                              "and no farther from the target than it plus this..."),
+    "hop_mob_move": Limit(3000.0, "units", "...for a hop or a jump on his level, at most this far from the planned spot "
+                          "(beside it or back along the route), no longer a jump than it plus a hop's slack, and still "
+                          "getting closer."),
     "climb_reached": Limit(120.0, "units", "A climb walk that ends farther than this from its point did not get there, whatever "
                            "the walk reports: on 2026-11-29 (04:55Z) walks up the Chamber of Fire's ramp stopped 160 to 190 "
                            "units short (walk_blocked), counted as arrived, and he went back and forth between two points "
@@ -618,6 +643,9 @@ class Attempt:
     climbs: int = 0            # changes of level walked on the way, after which the move goes on (_level_checked)
     climb_blocked: bool = False   # a climb walk of this move stopped short (climb_reached)
     hold_walked: bool = False     # this move walked during a hold once (hold_walk_point)
+    avoid: bool = False           # this move keeps clear of the mobs and their patrol paths (go())
+    mob_spots: list = field(default_factory=list)   # the mobs at the last read (x, y, z)
+    mobs_read_at: float = None
 
 
 @dataclass
@@ -808,49 +836,134 @@ def _hop_walked(step, facts, target, purpose, attempt):
     return step
 
 
-def clear_landing(here, point, target, zone_map, mobs, same_floor):
-    """`point`, or the walkable point nearest it that no mob stands within landing_mob_clear of
-    (see that limit); `point` itself when no other fits. `same_floor(v)` says whether v is on the
-    level the landing must stay on."""
-    def clear(v):
-        return all(math.hypot(v.x - m[0], v.y - m[1]) > limit("landing_mob_clear") for m in mobs)
+def as_danger(mobs):
+    """A patrols.Danger from mob spots (x, y, z), or `mobs` itself when it is one already."""
+    if isinstance(mobs, patrols.Danger):
+        return mobs
+    return patrols.Danger([(m[0], m[1]) for m in (mobs or ())])
 
-    if not mobs or clear(point):
-        return point
-    move = limit("landing_mob_move")
+
+def _xy(point):
+    return (point.x, point.y)
+
+
+def route_extra(danger):
+    """Graph.route's extra cost that steers a walk around `danger`: a link from a to b whose end
+    or middle comes nearer than mob_clear to it costs route_mob_cost times the shortfall. None
+    when there is nothing to steer around."""
+    danger = as_danger(danger)
+    if not danger:
+        return None
+    clear, times, kept = limit("mob_clear"), limit("route_mob_cost"), {}
+
+    def shortfall(x, y):
+        key = (round(x / 50), round(y / 50))
+        if key not in kept:
+            kept[key] = max(0.0, clear - danger.clearance((x, y), clear))
+        return kept[key]
+
+    def extra(a, b):
+        return times * max(shortfall(b.x, b.y), shortfall((a.x + b.x) / 2, (a.y + b.y) / 2))
+
+    return extra
+
+
+def crosses_patrols(start, points, mobs, first=None):
+    """How near a walk from `start` along `points` comes to the mobs and their patrol paths, when
+    nearer than mob_clear (the walk is not to be made), else None. `mobs` are spots (x, y, z) or a
+    patrols.Danger. The first walk_leave units from where he stands do not count. With `first`,
+    only the way from `first` along `points` is looked at (a part of a longer walk from start)."""
+    danger = as_danger(mobs)
+    if not danger:
+        return None
+    clear_by, leave = limit("mob_clear"), limit("walk_leave")
+    last = first if first is not None else start
+    for point in points:
+        for xy in [_xy(last)] + patrols._along(_xy(last), _xy(point), 200.0):
+            if math.hypot(xy[0] - start.x, xy[1] - start.y) <= leave:
+                continue
+            room = danger.clearance(xy, clear_by)
+            if room <= clear_by:
+                return room
+        last = point
+    return None
+
+
+def clear_landing(here, point, target, zone_map, mobs, same_floor, move=None, mobs_now=None):
+    """`point`, or the walkable point nearest it that is clear of the mobs (see landing_mob_clear);
+    `point` itself when none fits. `mobs` are their spots (x, y, z) or a patrols.Danger with their
+    patrol paths; `mobs_now` (a Danger of where they stand and head now) is the fallback when no
+    spot clears the paths. `same_floor(v)` says whether v is on the level the landing must stay on."""
+    return landing_off_mobs(here, point, target, zone_map, mobs, same_floor, move, mobs_now)[0]
+
+
+def landing_off_mobs(here, point, target, zone_map, mobs, same_floor, move=None, mobs_now=None):
+    """(the landing, how it was picked, its clearance from the mobs, now and with their paths).
+    How: "clear" (the planned spot is), "moved" (to a clear one), "clear of the mobs now" (no spot
+    clears every path; this one clears where the mobs are and head now), "nearest is best" (none
+    clears even that; the least near is the planned spot or one well clearer)."""
+    danger = as_danger(mobs)
+    now = as_danger(mobs_now) if mobs_now is not None else danger
+    need = limit("landing_mob_clear")
+    cap = need * 2
+
+    def room(v, d):
+        return d.clearance(_xy(v), cap)
+
+    planned = room(point, danger)
+    if not danger or planned > need:
+        return point, "clear", room(point, now), planned
+    move = limit("landing_mob_move") if move is None else move
+    left = flat(here, target)
     candidates = [v for v in (zone_map.vertices if zone_map else [])
-                  if flat(v, point) <= move and same_floor(v) and clear(v)
+                  if flat(v, point) <= move and same_floor(v)
                   and flat(here, v) <= flat(here, point) + limit("hop_shortest")
-                  and flat(v, target) <= flat(point, target) + move]
-    return min(candidates, key=lambda v: flat(v, point)) if candidates else point
+                  and flat(v, target) <= flat(point, target) + move
+                  and flat(v, target) < left - limit("hop_shortest")]
+    clear = [v for v in candidates if room(v, danger) > need]
+    if clear:
+        best = min(clear, key=lambda v: flat(v, point))
+        return best, "moved", room(best, now), room(best, danger)
+    clear_now = [v for v in candidates if room(v, now) > need]
+    if room(point, now) > need:
+        return point, "clear of the mobs now", room(point, now), planned
+    if clear_now:
+        best = min(clear_now, key=lambda v: flat(v, point))
+        return best, "clear of the mobs now", room(best, now), room(best, danger)
+    roomiest = max(candidates, key=lambda v: room(v, now), default=None)
+    if roomiest is not None and room(roomiest, now) >= room(point, now) + 300:
+        return roomiest, "nearest is best", room(roomiest, now), room(roomiest, danger)
+    return point, "nearest is best", room(point, now), planned
 
 
 def hold_walk_point(here, target, zone_map, seconds, mobs):
     """Where to walk while a hold of `seconds` runs: the farthest point of the walking route
     toward target that he reaches in that time (hold_walk_speed) without leaving his level,
-    when every point of the way is farther than mob_clear from every mob; else None."""
+    the route steered around the mobs and their patrol paths (route_extra), and the way never
+    within mob_clear of them past its first walk_leave units (crosses_patrols); else None.
+    `mobs` are spots (x, y, z) or a patrols.Danger."""
     graph = zone_map.graph if zone_map else None
     if graph is None or not graph.v or seconds < limit("hold_walk_from"):
         return None
+    danger = as_danger(mobs)
+    clear_by = limit("mob_clear")
     start, goal = graph.nearest(here, height=True), graph.nearest(target, height=True)
-    path = graph.route(start, goal)
+    path = graph.route(start, goal, route_extra(danger))
     if not path or len(path) < 2:
         return None
     budget = seconds * limit("hold_walk_speed")
     walked, last, best = 0.0, here, None
 
-    def clear(point):
-        return all(math.hypot(point.x - m[0], point.y - m[1]) > limit("mob_clear") for m in mobs)
+    def clear(a, b):
+        return crosses_patrols(here, [b], danger, first=a) is None
 
-    if not clear(here):
-        return None
     for index in path[1:]:
         point = graph.v[index]
         walked += flat(last, point)
-        if walked > budget or not same_level(here, point) or not clear(point):
+        if walked > budget or not same_level(here, point) or not clear(last, point):
             break
-        if flat(point, target) < flat(here, target):
-            best = point
+        if flat(point, target) < flat(here, target) and danger.clearance(_xy(point), clear_by) > clear_by:
+            best = point   # a walk ends clear of them, or is not made
         last = point
     if best is None or flat(here, best) < limit("walk_from"):
         return None
@@ -1259,23 +1372,28 @@ async def go(hands, target, yaw=None, purpose="move", mode=None, ledger=None, kw
     ledger.see_zone(facts.zone, hands.now(), facts.loading_ended)
     _judge_last_jump(hands, ledger, facts)
     attempt = Attempt(zone=facts.zone)
+    attempt.avoid = purpose == "move" and hasattr(hands, "mobs") and getattr(hands, "avoiding", lambda zone: True)(facts.zone)
     result = "done"
     while True:
         attempt.steps += 1
         now = hands.now()
+        if attempt.avoid:
+            await _read_mobs(hands, attempt, now)   # each read adds to the patrol paths (patrols.py)
         # The travel mode is read at every step: the user can switch it in the app mid-move.
         how = travel.mode() if mode is None else mode
         step = Step(SKIP, "too many steps") if attempt.steps > 600 else choose(facts, target, purpose, how, ledger, now, attempt)
-        if (step.kind == WAIT and how == "jump" and purpose == "move" and step.seconds >= limit("hold_walk_from")
-                and not facts.indoors and not facts.walking and not attempt.hold_walked and hasattr(hands, "mobs")):
+        if (step.kind == WAIT and how == "jump" and attempt.avoid and step.seconds >= limit("hold_walk_from")
+                and not facts.indoors and not facts.walking and not attempt.hold_walked):
             attempt.hold_walked = True   # once a move: the next look comes after the walk
             if attempt.zone_map is None:
                 attempt.zone_map = await hands.zone_map() or ZoneMap()
-            point = hold_walk_point(facts.here, target, attempt.zone_map, step.seconds, await hands.mobs())
+            danger = _danger(hands, attempt, facts.zone, target)
+            point = hold_walk_point(facts.here, target, attempt.zone_map, step.seconds, danger)
             if point is not None:
                 hands.trail("walked_while_holding", reason=step.reason, seconds=round(step.seconds, 1),
-                            to=_short(point), length=round(flat(facts.here, point)), left=round(flat(point, target)))
-                await hands.walk(point, True)
+                            to=_short(point), length=round(flat(facts.here, point)), left=round(flat(point, target)),
+                            mob_points=len(danger))
+                await _walk(hands, point, True, danger)
                 fresh = await hands.read(target)
                 if fresh is None:
                     return result
@@ -1332,7 +1450,7 @@ async def go(hands, target, yaw=None, purpose="move", mode=None, ledger=None, kw
             if step.point is not None:
                 # Up a change of level only (climb_end); then the move goes on by the rules.
                 attempt.climbs += 1
-                outcome = await hands.walk(step.point, step.avoid_doors)
+                outcome = await _walk(hands, step.point, step.avoid_doors, _danger(hands, attempt, facts.zone, target))
                 fresh = await hands.read(target)
                 if fresh is None:
                     return result
@@ -1347,12 +1465,14 @@ async def go(hands, target, yaw=None, purpose="move", mode=None, ledger=None, kw
                 attempt.walk = None
                 facts = fresh
                 continue
-            attempt.walk = await hands.walk(target, step.avoid_doors)
+            attempt.walk = await _walk(hands, target, step.avoid_doors, _danger(hands, attempt, facts.zone, target))
             if attempt.walk in WALK_ENDED and not attempt.short:
                 result = "walked"
         elif step.kind == LAND:
-            if step.reason == SHORT and hasattr(hands, "mobs") and purpose == "move":
+            if step.reason == SHORT and attempt.avoid:
                 step = await _off_mobs(hands, facts, step, target, attempt)
+                if step is None:
+                    return "skipped"
             if step.reason == SHORT:   # short of the target, then the rest on foot (_final_jump)
                 attempt.short = True
                 hands.trail("teleport_short", to=_short(target), at=_short(step.point),
@@ -1370,8 +1490,10 @@ async def go(hands, target, yaw=None, purpose="move", mode=None, ledger=None, kw
                 ledger.failed(target, hands.now())   # two of these leave the door alone for a while
             return "walked in"
         elif step.kind in (HOP, JUMP):
-            if (step.kind == HOP or step.reason) and hasattr(hands, "mobs") and purpose == "move":
+            if (step.kind == HOP or step.reason) and attempt.avoid:
                 step = await _off_mobs(hands, facts, step, target, attempt)
+                if step is None:
+                    return "skipped"
             if step.kind == HOP or (step.kind == JUMP and step.reason):
                 hands.trail("hop" if step.kind == HOP else "jump_on_his_level", to=_short(step.point),
                             length=round(flat(facts.here, step.point)), left=round(flat(step.point, target)),
@@ -1402,25 +1524,82 @@ async def go(hands, target, yaw=None, purpose="move", mode=None, ledger=None, kw
         ledger.see_zone(facts.zone, hands.now(), facts.loading_ended)
 
 
+async def _read_mobs(hands, attempt, now, force=False):
+    """The zone's mobs (x, y, z), read at most every patrol_sample seconds during a move."""
+    if force or attempt.mobs_read_at is None or now - attempt.mobs_read_at >= limit("patrol_sample"):
+        attempt.mob_spots = list(await hands.mobs() or [])
+        attempt.mobs_read_at = hands.now()
+    return attempt.mob_spots
+
+
+def _danger(hands, attempt, zone, target, paths=True, moving=False):
+    """What this move keeps clear of, a patrols.Danger: the mobs where they stand and head, with
+    `paths` their patrol paths, with `moving` only the ones that walk. None when the move avoids
+    no mobs (a dungeon, a "Defeat" step: hands.danger says so)."""
+    if not attempt.avoid:
+        return None
+    if hasattr(hands, "danger"):
+        return hands.danger(zone, target, paths=paths, moving=moving)
+    spare = limit("target_mob_room")
+    return patrols.Danger([(m[0], m[1]) for m in attempt.mob_spots
+                           if not moving and math.hypot(m[0] - target.x, m[1] - target.y) > spare])
+
+
+async def _walk(hands, point, avoid_doors, danger):
+    """hands.walk, steered around `danger` when there is some (route_extra, the patrol look)."""
+    if danger is None:
+        return await hands.walk(point, avoid_doors)
+    return await hands.walk(point, avoid_doors, avoid=danger)
+
+
+def _room(value):
+    return None if value == math.inf else round(value)
+
+
 async def _off_mobs(hands, facts, step, target, attempt):
-    """`step` with its spot moved off a mob (clear_landing), and a trail line when it was."""
+    """`step` with its spot moved off the mobs and their patrol paths (landing_off_mobs). When no
+    spot clears even where the mobs stand and head now and a walking one is near it, he first
+    waits (patrol_wait_most at most, reading them again) for it to move off. A trail line when
+    the spot moved or he waited; None when a duel or a loading screen came meanwhile."""
     zone_map = attempt.zone_map
-    if zone_map is None:
+    danger = _danger(hands, attempt, facts.zone, target)
+    if zone_map is None or danger is None:
         return step
-    mobs = await hands.mobs()
     here = facts.here
     if step.kind == LAND:
+        move = limit("landing_mob_move")
+
         def same_floor(v):
             return abs(v.z - step.point.z) < limit("landing_rise")
     else:
+        move = limit("hop_mob_move")
+
         def same_floor(v):
             return same_level(here, v)
-    point = clear_landing(here, step.point, target, zone_map, mobs, same_floor)
-    if point is step.point:
+    waited, need = 0.0, limit("landing_mob_clear")
+    while True:
+        now_danger = _danger(hands, attempt, facts.zone, target, paths=False)
+        point, how, room_now, room_paths = landing_off_mobs(here, step.point, target, zone_map, danger, same_floor,
+                                                            move, now_danger)
+        walkers = _danger(hands, attempt, facts.zone, target, paths=False, moving=True)
+        if (how != "nearest is best" or waited >= limit("patrol_wait_most") or not walkers
+                or walkers.clearance(_xy(point), need) > need):
+            break
+        if not waited:
+            hands.trail("landing_waits_for_mobs", at=_short(point), mob=_room(room_now))
+        await hands.sleep(2.0)
+        waited += 2.0
+        fresh = await hands.read(target)
+        if fresh is None or fresh.duel or fresh.loading or fresh.zone != attempt.zone:
+            hands.trail("teleport_skipped", reason="a duel or a loading screen came while the landing waited",
+                        to=_short(target))
+            return None
+        await _read_mobs(hands, attempt, hands.now(), force=True)
+        danger = _danger(hands, attempt, facts.zone, target)
+    if how == "clear" and not waited:
         return step
-    nearest = min(math.hypot(step.point.x - m[0], step.point.y - m[1]) for m in mobs)
-    hands.trail("landing_moved_off_mobs", was=_short(step.point), to=_short(point), mob_was=round(nearest),
-                moved=round(flat(point, step.point)))
+    hands.trail("landing_off_mobs", how=how, was=_short(step.point), to=_short(point),
+                moved=round(flat(point, step.point)), mob=_room(room_now), path=_room(room_paths), waited=round(waited, 1))
     return Step(step.kind, step.reason, step.seconds, point, step.count, step.avoid_doors)
 
 
