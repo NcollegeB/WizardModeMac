@@ -53,5 +53,31 @@ class Membership(fakes.EngineTestCase):
         self.assertIn("WizardCity/WC_Streets/Interiors/WC_Colossus", engine.walled_zones())
 
 
+class MemberQuests(fakes.EngineTestCase):
+    """With the Membership toggle on, quests set aside for the paywall count again (2026-11-29)."""
+
+    def setUp(self):
+        super().setUp()
+        self.engine.WALLED_QUESTS.learn("Find the Smiths", "it led behind the membership wall")
+        self.engine.WALLED_QUESTS.learn("Advanced Combat", "the Quest Helper would not follow it")
+        self.addCleanup(self.engine.flags.update, member=self.engine.flags["member"])
+        self.addCleanup(self.engine.state.pop, "member_mismatch", None)
+
+    def test_paywall_quests_come_back_for_a_member(self):
+        engine = self.engine
+        engine.flags["member"] = False
+        self.assertIn("Find the Smiths", engine.walled_quests())
+        engine.flags["member"] = True
+        self.assertNotIn("Find the Smiths", engine.walled_quests())
+        self.assertIn("Advanced Combat", engine.walled_quests(), "a quest the helper refuses stays set aside")
+        self.assertIn("Find the Smiths", engine.WALLED_QUESTS.keys(), "nothing is deleted")
+
+    def test_a_wall_seen_anyway_sets_them_aside_again(self):
+        engine = self.engine
+        engine.flags["member"] = True
+        engine.state["member_mismatch"] = True
+        self.assertIn("Find the Smiths", engine.walled_quests())
+
+
 if __name__ == "__main__":
     unittest.main()

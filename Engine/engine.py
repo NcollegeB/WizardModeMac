@@ -4154,8 +4154,19 @@ def walled_quests() -> list:
     because its step led out of the world was never tracked again, and 17 of the user's Wizard
     City quests sat behind the Quest Finder ("I have a bunch of wcity quests but it chose the
     quest finder instead"). The user's rule: skip other-world quests only while a world is
-    chosen, and do not make paywall skips permanent either."""
-    return list(WALLED_QUESTS.keys()) + dropped_quests()
+    chosen, and do not make paywall skips permanent either.
+
+    With the Membership toggle on, a quest set aside for the paywall counts again (user,
+    2026-11-29: "im gonna get a membership"): the game lets a member in, unless it showed a
+    wall anyway (member_mismatch)."""
+    member = flags.get("member") and not state.get("member_mismatch")
+    kept = [name for name, why in WALLED_QUESTS.reasons().items() if not (member and paywall_reason(why))]
+    return kept + [name for name in dropped_quests() if name not in kept]
+
+
+def paywall_reason(why) -> bool:
+    """True for a quest set aside because it led to the membership wall."""
+    return "membership" in (why or "").lower() or "paywall" in (why or "").lower()
 
 
 def dropped_quests() -> list:
