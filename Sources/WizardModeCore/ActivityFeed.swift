@@ -216,7 +216,12 @@ public enum ActivityText {
             return ActivityLine(.combat, "Learned \(enemy) takes \(factor.map { "\(Int(($0 * 100).rounded()))%" } ?? "?") from \(school.capitalized)",
                                 join([int("expected").map { "expected \($0)" }, int("lost").map { "lost \($0)" }]))
         case "health_recovery_start":
-            return ActivityLine(.health, "Recovering health", ratio(int("health"), int("max")))
+            return ActivityLine(.health, "Recovering health", join([ratio(int("health"), int("max")), int("until").map { "back to \($0)" }]))
+        case "fight_cost":
+            // Only worth a line when this zone's duels make him heal past the usual 70%.
+            guard let to = (event["heal_to"] as? NSNumber)?.doubleValue, to > 0.705 else { return nil }
+            return ActivityLine(.health, "Duels here cost more: he heals to \(Int((to * 100).rounded()))% before going on",
+                                (event["zone"] as? String).flatMap(prettyZone) ?? "")
         case "health_recovery_done":
             return ActivityLine(.health, "Health recovered", ratio(int("health"), int("max")))
         case "health_go_to_dorm":

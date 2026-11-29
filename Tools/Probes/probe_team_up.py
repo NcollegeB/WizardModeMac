@@ -165,7 +165,7 @@ def team_up_test(place):
         entrance = ENTRANCES.get(place.lower())
         previous_teleport = client.__dict__.get("teleport")
         client.teleport = e.walking_teleport(client)
-        # The walk leaves for the health guard below 70% (it hands over to questing, which is off
+        # The walk leaves for the health guard below 60% (it hands over to questing, which is off
         # here), so the guard stands aside for the trip; duels on the way still use potions.
         guard_before, e.flags["healthGuard"] = e.flags["healthGuard"], False
         try:
