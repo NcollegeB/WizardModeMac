@@ -1022,6 +1022,16 @@ class _Hands:
     def landed_spot(zone, xyz):
         remember_landing(zone, xyz)
 
+    async def mobs(self):
+        """Where the mobs of his zone stand, as (x, y, z); [] when they cannot be read."""
+        spots = []
+        with contextlib.suppress(Exception):
+            from src.sprinty_client import SprintyClient
+            for mob in await SprintyClient(self.client).get_mobs():
+                at = await mob.location()
+                spots.append((at.x, at.y, at.z))
+        return spots
+
     async def read(self, target):
         client = self.client
         try:

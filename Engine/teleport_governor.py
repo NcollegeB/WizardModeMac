@@ -273,6 +273,14 @@ LIMITS = {
                         "rules. On 2026-11-29 (03:52-03:58Z) a change of level 20,000 units away was walked the whole way, "
                         "three times."),
     "climbs_most": Limit(4.0, "climbs", "Climbs walked in one move at most."),
+    "hold_walk_from": Limit(10.0, "seconds", "Teleport mode: a hold at least this long (the long-jump minute, the budget) is "
+                            "walked along the route meanwhile, where the walk stays on his level and no mob stands near it "
+                            "(mob_clear). The holds were most of the travel time on 2026-11-29 (\"a long jump was made only "
+                            "now\", 30-45 s each); the user, the same night: \"is there a way to track mob positions? if so "
+                            "we could make it so he could avoid them\"."),
+    "hold_walk_speed": Limit(400.0, "units/s", "...as far as he walks in the hold at about this speed (he walks about 550)..."),
+    "mob_clear": Limit(2000.0, "units", "...and only where every point of that walk is farther than this from every mob of "
+                       "the zone, flat (heal_here's rest-here rule uses the same)."),
     "climb_reached": Limit(120.0, "units", "A climb walk that ends farther than this from its point did not get there, whatever "
                            "the walk reports: on 2026-11-29 (04:55Z) walks up the Chamber of Fire's ramp stopped 160 to 190 "
                            "units short (walk_blocked), counted as arrived, and he went back and forth between two points "
@@ -600,6 +608,7 @@ class Attempt:
     steps: int = 0
     climbs: int = 0            # changes of level walked on the way, after which the move goes on (_level_checked)
     climb_blocked: bool = False   # a climb walk of this move stopped short (climb_reached)
+    hold_walked: bool = False     # this move walked during a hold once (hold_walk_point)
 
 
 @dataclass
@@ -788,6 +797,38 @@ def _hop_walked(step, facts, target, purpose, attempt):
     if attempt.walk is None and not facts.walking:
         return Step(WALK, "the last stretch is walked, not hopped", avoid_doors=True)
     return step
+
+
+def hold_walk_point(here, target, zone_map, seconds, mobs):
+    """Where to walk while a hold of `seconds` runs: the farthest point of the walking route
+    toward target that he reaches in that time (hold_walk_speed) without leaving his level,
+    when every point of the way is farther than mob_clear from every mob; else None."""
+    graph = zone_map.graph if zone_map else None
+    if graph is None or not graph.v or seconds < limit("hold_walk_from"):
+        return None
+    start, goal = graph.nearest(here, height=True), graph.nearest(target, height=True)
+    path = graph.route(start, goal)
+    if not path or len(path) < 2:
+        return None
+    budget = seconds * limit("hold_walk_speed")
+    walked, last, best = 0.0, here, None
+
+    def clear(point):
+        return all(math.hypot(point.x - m[0], point.y - m[1]) > limit("mob_clear") for m in mobs)
+
+    if not clear(here):
+        return None
+    for index in path[1:]:
+        point = graph.v[index]
+        walked += flat(last, point)
+        if walked > budget or not same_level(here, point) or not clear(point):
+            break
+        if flat(point, target) < flat(here, target):
+            best = point
+        last = point
+    if best is None or flat(here, best) < limit("walk_from"):
+        return None
+    return best
 
 
 def climb_jump_point(here, target, zone_map, blocked=lambda point: False):
@@ -1199,6 +1240,21 @@ async def go(hands, target, yaw=None, purpose="move", mode=None, ledger=None, kw
         # The travel mode is read at every step: the user can switch it in the app mid-move.
         how = travel.mode() if mode is None else mode
         step = Step(SKIP, "too many steps") if attempt.steps > 600 else choose(facts, target, purpose, how, ledger, now, attempt)
+        if (step.kind == WAIT and how == "jump" and purpose == "move" and step.seconds >= limit("hold_walk_from")
+                and not facts.indoors and not facts.walking and not attempt.hold_walked and hasattr(hands, "mobs")):
+            attempt.hold_walked = True   # once a move: the next look comes after the walk
+            if attempt.zone_map is None:
+                attempt.zone_map = await hands.zone_map() or ZoneMap()
+            point = hold_walk_point(facts.here, target, attempt.zone_map, step.seconds, await hands.mobs())
+            if point is not None:
+                hands.trail("walked_while_holding", reason=step.reason, seconds=round(step.seconds, 1),
+                            to=_short(point), length=round(flat(facts.here, point)), left=round(flat(point, target)))
+                await hands.walk(point, True)
+                fresh = await hands.read(target)
+                if fresh is None:
+                    return result
+                facts = fresh
+                continue
         if step.kind == WAIT:
             seconds = max(0.25, step.seconds)
             if attempt.waited >= limit("request_wait_most"):
