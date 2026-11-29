@@ -73,11 +73,11 @@ Put a file named `trainer-route-check.txt` in the run folder with school names i
 
 ## Turning it on
 
-Two toggles in the app window: **Learn school spells from the trainer** (off by default) and under it **Dry run: only report what it would learn** (on by default). The line under them shows the last result. From a terminal:
+One toggle in the app window: **Learn school spells**, on by default (since 2026-11-28; settings saved before then have it turned on once, and an off chosen after that stays off). The line under it shows the last result. From a terminal:
 
 ```sh
-WizardModeMac --engine-start spellTraining=on                          # dry run
-WizardModeMac --engine-set spellTrainingDryRun=off                     # buy for real
+WizardModeMac --engine-start                                           # spell training on, as in the window
+WizardModeMac --engine-start spellTraining=off                         # without it
 ```
 
 It only acts while Questing is on, because it runs as a step of the questing loop. That is also what keeps it from overlapping with a deck rebuild.
@@ -99,7 +99,7 @@ It only acts while Questing is on, because it runs as a step of the questing loo
 | `door_seen` | A door learned from a zone change: where it was, the volume, where it led. |
 | `spell_trainer_route_check` | The route check's result for one trainer: arrived or not, and whose prompt showed. |
 | `spell_trainer_nothing_listed` | The trainer's window opened with an empty list. |
-| `spell_trainer_approach` | Where it stood, whether the interact prompt showed and whose it was. |
+| `spell_trainer_approach` | Where it aimed (`position`) and where he really stood (`at`, `away` from the trainer), whether he got there (`arrived`: a trip that ends more than 300 units off is not looked at), whether he stepped right up to the trainer because the prompt was nobody's or someone else's (`stepped`), and whether the interact prompt showed and whose it was. X is pressed only at the trainer's own prompt. |
 | `spell_trainer_menu` | The NPC menu's entries, if one came up, and the one chosen. |
 | `spell_trainer_rows` | Every row as read: name, level, cost, greyed, the raw level and cost text, and the training points. |
 | `spell_trainer_selection` | What the preview pane showed after the row was clicked. |

@@ -13,6 +13,7 @@ import sys
 import tempfile
 import types
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "Engine"))
 import door_map  # noqa: E402
@@ -962,6 +963,149 @@ class InstalledGameTests(unittest.TestCase):
     def test_ravenwood_to_the_commons_uses_the_doors_own_volume(self):
         route = self.doors.route(RAVENWOOD, COMMONS)
         self.assertEqual(route[0]["spot"][:2], [21.6, -2170.2], "the spot walked live, not the navigator's raw gate")
+
+
+
+class ThroughDoor(unittest.IsolatedAsyncioTestCase):
+    """Game.through_door with a stand-in client: positions, the zone, and what it was asked to do."""
+
+    class Client:
+        def __init__(self, at, moves):
+            self.at, self.moves, self.went = at, moves, []
+
+        async def zone_name(self):
+            return "World/Interiors/Home"
+
+        async def is_loading(self):
+            return False
+
+        async def teleport(self, xyz):
+            self.went.append(("teleport", round(xyz.x), round(xyz.y)))
+            if self.moves:
+                self.at = (xyz.x, xyz.y, xyz.z)
+
+        async def goto(self, x, y):
+            self.went.append(("goto", round(x), round(y)))
+
+        @property
+        def body(self):
+            client = self
+
+            class Body:
+                async def position(self):
+                    return types.SimpleNamespace(x=client.at[0], y=client.at[1], z=client.at[2])
+            return Body()
+
+    async def through(self, client):
+        xyz = lambda x, y, z: types.SimpleNamespace(x=x, y=y, z=z)  # noqa: E731
+        sleep = spell_training._sleep
+        spell_training._sleep = lambda _s: asyncio.sleep(0)
+        try:
+            with unittest.mock.patch.dict(sys.modules, {"wizwalker": types.SimpleNamespace(XYZ=xyz)}):
+                return await spell_training.Game(client).through_door((30, 4, 0), "World/Interiors/Home", front=(30, 300, 0))
+        finally:
+            spell_training._sleep = sleep
+
+    async def test_no_walk_past_the_door_from_anywhere_but_its_front(self):
+        # 2026-11-27: the move to the door's front did not happen, and the walk "past the door"
+        # took him through the dorm's walls to (-13336,20899).
+        client = self.Client((-13336, 20899, 0), moves=False)
+        self.assertEqual(await self.through(client), "World/Interiors/Home")
+        self.assertEqual([kind for kind, *_ in client.went], ["teleport"])
+
+    async def test_from_the_front_he_walks_through(self):
+        client = self.Client((500, 500, 0), moves=True)
+        await self.through(client)
+        self.assertIn("goto", [kind for kind, *_ in client.went])
+
+
+class TrainerApproachChecked(unittest.IsolatedAsyncioTestCase):
+    """Game.approach against a stand-in client. 2026-11-28 23:35-23:38Z in the Commons: two
+    trips to Sabrina Greenstar ended 1,000 units short (a jump pulled back, a walk blocked) and
+    were looked at as if he stood at her; the third left him 147 units off, where the game
+    offered the Mini Game Sigil beside her, and nothing was learned."""
+
+    SABRINA = (-3282.5, -541.7, 255.7)
+    SIGIL = (-3420.0, -510.0, 256.0)
+
+    def setUp(self):
+        test = self
+        self.at = types.SimpleNamespace(x=0.0, y=0.0, z=0.0)
+        self.teleports = []
+        self.land = lambda aim: aim   # where a trip to `aim` leaves him
+
+        def point(x, y, z):
+            return types.SimpleNamespace(x=x, y=y, z=z)
+
+        async def teleport(aim):
+            test.teleports.append((round(aim.x), round(aim.y)))
+            test.at = test.land(aim)
+
+        async def position():
+            return test.at
+
+        async def entities(name):
+            return []
+
+        def nearest():
+            """The prompt the game shows: the nearest of the two within 200 units."""
+            spots = [("Sabrina Greenstar", self.SABRINA), ("Mini Game Sigil", self.SIGIL)]
+            name, at = min(spots, key=lambda s: math.dist((s[1][0], s[1][1]), (test.at.x, test.at.y)))
+            return name if math.dist((at[0], at[1]), (test.at.x, test.at.y)) < 200 else ""
+
+        async def visible(_client, _path):
+            return bool(nearest())
+
+        async def window(_root, _path):
+            return nearest() or None
+
+        async def text(window):
+            return window or ""
+        client = types.SimpleNamespace(teleport=teleport, body=types.SimpleNamespace(position=position),
+                                       get_base_entities_with_name=entities, root_window=None)
+        modules = {"wizwalker": types.SimpleNamespace(XYZ=point),
+                   "src": types.ModuleType("src"),
+                   "src.paths": types.SimpleNamespace(npc_range_path=["npc"], popup_title_path=["title"]),
+                   "src.utils": types.SimpleNamespace(get_window_from_path=window, is_visible_by_path=visible)}
+        for patcher in (unittest.mock.patch.dict(sys.modules, modules),
+                        unittest.mock.patch.object(spell_training, "_text", text),
+                        unittest.mock.patch.object(spell_training, "_sleep", unittest.mock.AsyncMock())):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.game = spell_training.Game(client)
+        self.plan = {"trainer": "Sabrina Greenstar", "object": "WC-NPC", "position": self.SABRINA}
+
+    async def test_a_trip_that_ended_short_is_not_a_look_at_the_trainer(self):
+        self.land = lambda aim: types.SimpleNamespace(x=-2480.0, y=364.0, z=235.0)   # walk blocked
+        near = await self.game.approach(self.plan, 1)
+        self.assertEqual((near["arrived"], near["prompt"]), (False, False))
+        self.assertGreater(near["away"], spell_training.TRAINER_ARRIVED)
+        self.assertEqual(near["at"][:2], [-2480.0, 364.0], "where he really stands is logged")
+
+    async def test_someone_elses_prompt_and_he_steps_up_to_the_trainer(self):
+        self.land = lambda aim: aim
+        near = await self.game.approach(self.plan, 2)   # 110 units west of her: the sigil is nearer
+        self.assertTrue(near["stepped"])
+        self.assertEqual(near["title"], "Sabrina Greenstar")
+        self.assertEqual(self.teleports[-1], (round(self.SABRINA[0]), round(self.SABRINA[1])))
+        self.assertLessEqual(near["away"], spell_training.TRAINER_BESIDE)
+
+    async def test_her_prompt_on_landing_needs_no_step(self):
+        near = await self.game.approach(self.plan, 0)
+        self.assertEqual((near["prompt"], near["title"], near["stepped"]), (True, "Sabrina Greenstar", False))
+        self.assertEqual(len(self.teleports), 1)
+
+    async def test_open_trainer_names_a_short_trip_and_never_presses_x(self):
+        game = unittest.mock.AsyncMock()
+        game.trainer_window_open.return_value = False
+        game.npc_menu_options.return_value = None
+        game.prompt.return_value = {"prompt": False, "title": ""}
+        game.approach.return_value = {"prompt": False, "title": "", "arrived": False, "away": 1100}
+        with unittest.mock.patch.object(spell_training, "_emit"):
+            opened, why = await spell_training._open_trainer(game, self.plan)
+        self.assertFalse(opened)
+        self.assertIn("1100 units", why)
+        game.interact.assert_not_called()
 
 
 if __name__ == "__main__":

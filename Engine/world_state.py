@@ -35,11 +35,12 @@ SCENES = ("cinematic", "dialogue",  # what a teleport waits out
           "popup PopupWindow", "popup simplePopup")
 
 UI_QUIET_SECONDS = 8.0        # deck, backpack and trainer work starts only after this long with nothing going on
-TELEPORT_QUIET_SECONDS = 2.0  # a teleport waits this long after a scene ends
-TELEPORT_WAIT_SECONDS = 20.0  # ...but no longer than this for the scene to end
 SAMPLE_FRESH_SECONDS = 3.0
+# How long a teleport waits after a scene, and how long for one to end, are rules of the teleport
+# rulebook (teleport_governor: scene_quiet, scene_wait).
 
-_seen = {"reason": "not sampled", "busy_at": time.time(), "sampled_at": 0.0, "since": time.time()}
+_seen = {"reason": "not sampled", "busy_at": time.time(), "sampled_at": 0.0, "since": time.time(), "scene_at": None,
+         "loading_ended": 0.0, "duel_ended": None}
 _hooks = {"trail": None}
 
 
@@ -118,16 +119,45 @@ async def sample(client):
     _seen["sampled_at"] = now
     if reason is not None:
         _seen["busy_at"] = now
+    if reason in SCENES:
+        _seen["scene_at"] = now
     if reason != _seen["reason"]:
         _trail("world_" + ("idle" if reason is None else "busy"), reason=reason, was=_seen["reason"],
                lasted=round(now - _seen["since"], 1), **details)
+        if _seen["reason"] == "loading":
+            _seen["loading_ended"] = now
+        if _seen["reason"] == "duel":
+            _seen["duel_ended"] = now
         _seen.update(reason=reason, since=now)
     return reason
+
+
+def loading_ended_at() -> float:
+    """When the samples last saw a loading screen end (0 if none was seen). The rulebook's
+    zone clock counts from it too: a door walked through is a zone change no teleport saw
+    (2026-11-26 11:00Z: a 6,951-unit jump 1.5 s after walking out of a house was undone, and
+    the client was lost)."""
+    return _seen["loading_ended"]
 
 
 def quiet_for() -> float:
     """Seconds since anything kept the wizard busy, as far as the samples tell."""
     return time.time() - _seen["busy_at"]
+
+
+def scene_quiet_for() -> float:
+    """Seconds since a sample last saw a scene (a dialogue, a cinematic, the goal popup);
+    infinite when none was seen. The engine samples twice a second, so a scene that ended
+    just before a teleport was asked for still counts (2026-11-26 09:45Z: the jump 2 s after
+    a dialogue was asked for when the dialogue was already gone, and it was refused)."""
+    return float("inf") if _seen["scene_at"] is None else time.time() - _seen["scene_at"]
+
+
+def duel_quiet_for() -> float:
+    """Seconds since a sample last saw a duel end; infinite when none was seen. The rulebook
+    holds teleports for a few seconds after (teleport_governor: duel_quiet): a jump made in the
+    same millisecond a duel ended was refused and the client was lost (2026-11-27 11:23Z)."""
+    return float("inf") if _seen["duel_ended"] is None else time.time() - _seen["duel_ended"]
 
 
 async def settled(client, quiet=UI_QUIET_SECONDS) -> bool:
@@ -142,11 +172,16 @@ async def settled(client, quiet=UI_QUIET_SECONDS) -> bool:
     return quiet_for() >= quiet
 
 
-async def wait_out_scene(client, quiet=TELEPORT_QUIET_SECONDS, timeout=TELEPORT_WAIT_SECONDS):
-    """Before a teleport: wait while a conversation or cinematic plays, and `quiet` seconds
-    after it. Returns None when clear, or the scene still playing after `timeout` seconds."""
+async def wait_out_scene(client, quiet=None, timeout=None):
+    """Before a walk or a walk into a door: wait while a conversation or cinematic plays, and
+    `quiet` seconds after it (teleport_governor's scene_quiet by default; scenes seen by the
+    engine's own samples count too). Returns None when clear, or the scene still playing
+    after `timeout` seconds (scene_wait). Teleports wait for scenes in the rulebook itself."""
+    import teleport_governor
+    quiet = teleport_governor.limit("scene_quiet") if quiet is None else quiet
+    timeout = teleport_governor.limit("scene_wait") if timeout is None else timeout
     deadline = time.time() + timeout
-    last_scene = None
+    last_scene = _seen["scene_at"]
     waited = False
     while True:
         reason = await sample(client)

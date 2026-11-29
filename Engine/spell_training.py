@@ -653,6 +653,9 @@ async def _open_trainer(game, plan):
             if await game.trainer_window_open():
                 return True, None
             if await game.npc_menu_options() is None:
+                if near.get("arrived") is False:
+                    why = f"the trip to the trainer ended {near.get('away')} units from him"
+                    continue
                 if not near.get("prompt"):
                     continue
                 if not _is_trainers_prompt(near, plan) and clean(near.get("title")):
@@ -763,6 +766,18 @@ TRAINER_PATH = ["WorldView", "NPCTrainingGUI"]
 NPC_MENU = ["WorldView", "NPCServicesWin"]
 MESSAGE_BOX_PATHS = (["MessageBoxModalWindow"], ["WorldView", "MessageBoxModalWindow"])
 APPROACH_OFFSETS = ((0, 0), (110, 0), (-110, 0), (0, 110))
+# Checked on arrival (the user, 2026-11-28: "VERIFICATION"). Farther than TRAINER_ARRIVED from
+# the trainer after the trip, he did not get there: no prompt is looked for. Farther than
+# TRAINER_BESIDE with no prompt or someone else's, he steps right up to the trainer and looks
+# again. On 2026-11-28 he stood 147 units from Sabrina Greenstar, the game offered the Mini Game
+# Sigil beside her, and nothing was learned; two trips before had ended 1,000 units short and
+# were counted as tries at the trainer.
+TRAINER_ARRIVED = 300.0
+TRAINER_BESIDE = 60.0
+
+
+def _flat(a, b) -> float:
+    return ((a.x - b.x) ** 2 + (a.y - b.y) ** 2) ** 0.5
 
 
 async def _child(window, *names):
@@ -989,6 +1004,15 @@ class Game:
             else:
                 await self.client.teleport(XYZ(float(front[0]), float(front[1]), float(front[2])))
                 await _sleep(1.0)
+                if await self.zone() == zone_before and not await self.near(front):
+                    # The move to the front of the door did not get him there (the rulebook held or
+                    # walked it): a walk "past the door" from anywhere else goes through the walls.
+                    # On 2026-11-27 it took him out of the dorm's walls to (-13336,20899) and
+                    # (-22239,35504). The caller tries again.
+                    with contextlib.suppress(Exception):
+                        import mac_adapter
+                        mac_adapter.trail("walk_through_door_skipped", zone=zone_before, reason="not in front of the door")
+                    return zone_before
                 if await self.zone() == zone_before:
                     dx, dy = spot[0] - front[0], spot[1] - front[1]
                     length = (dx * dx + dy * dy) ** 0.5 or 1.0
@@ -1002,6 +1026,14 @@ class Game:
                 await _sleep(2)  # let the new zone settle before anything else moves the wizard
                 break
         return here
+
+    async def near(self, point) -> bool:
+        """He stands where a teleport to `point` lands (the rulebook's landing_missed)."""
+        import teleport_governor
+        with contextlib.suppress(Exception):
+            here = await self.client.body.position()
+            return ((here.x - point[0]) ** 2 + (here.y - point[1]) ** 2) ** 0.5 <= teleport_governor.limit("landing_missed")
+        return True   # unreadable: walk on, as before
 
     async def visible_windows(self) -> list:
         """Names of the visible top-level windows, to see what is in the way when a click does nothing."""
@@ -1028,18 +1060,37 @@ class Game:
                 at = await entities[0].location()
                 position, placed = (at.x, at.y, at.z), True
         dx, dy = APPROACH_OFFSETS[attempt % len(APPROACH_OFFSETS)]
+        trainer_at = XYZ(position[0], position[1], position[2])
         await self.client.teleport(XYZ(position[0] + dx, position[1] + dy, position[2]))
-        prompt = False
-        for _ in range(6):  # the prompt can take a moment to come up after landing
-            await _sleep(0.5)
-            prompt = await is_visible_by_path(self.client, npc_range_path)
-            if prompt:
-                break
-        title = ""
-        if prompt:
-            title = await _text(await get_window_from_path(self.client.root_window, popup_title_path) or None)
-        return {"prompt": bool(prompt), "title": clean(title), "foundInZone": placed,
-                "position": [round(position[0] + dx, 1), round(position[1] + dy, 1), round(position[2], 1)]}
+
+        async def look():
+            shown = False
+            for _ in range(6):  # the prompt can take a moment to come up after landing
+                await _sleep(0.5)
+                shown = await is_visible_by_path(self.client, npc_range_path)
+                if shown:
+                    break
+            words = await _text(await get_window_from_path(self.client.root_window, popup_title_path) or None) if shown else ""
+            return bool(shown), clean(words)
+
+        async def where():
+            here = await self.client.body.position()
+            return here, round(_flat(here, trainer_at))
+        here, away = await where()
+        found = {"foundInZone": placed, "position": [round(position[0] + dx, 1), round(position[1] + dy, 1), round(position[2], 1)]}
+        if away > TRAINER_ARRIVED:
+            return {"prompt": False, "title": "", "arrived": False, "away": away,
+                    "at": [round(here.x, 1), round(here.y, 1), round(here.z, 1)], **found}
+        prompt, title = await look()
+        stepped = False
+        if (not prompt or plan["trainer"].casefold() not in title.casefold()) and away > TRAINER_BESIDE:
+            # Nobody's prompt, or another's: right up to the trainer (a short step, walked).
+            stepped = True
+            await self.client.teleport(trainer_at)
+            here, away = await where()
+            prompt, title = await look()
+        return {"prompt": prompt, "title": title, "arrived": True, "away": away, "stepped": stepped,
+                "at": [round(here.x, 1), round(here.y, 1), round(here.z, 1)], **found}
 
     async def prompt(self) -> dict:
         """The interact prompt as it is, without moving."""

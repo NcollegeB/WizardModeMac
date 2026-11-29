@@ -115,6 +115,8 @@ STORES = {spec.name: spec for spec in (
     # The game's map, the same for every wizard.
     Spec("teleport-refusals", SHARED, "spots", 14 * DAY, 300, "teleport-refusals.json",
          "places where the game refused or undid a jump"),
+    Spec("teleport-landings", SHARED, "spots", 30 * DAY, 3000, "teleport-landings.json",
+         "places where a jump landed: landings and hops prefer them"),
     Spec("collectibles", SHARED, "record", None, 2000, "collectibles.json",
          "where quest items were seen, by zone and item"),
 )}
