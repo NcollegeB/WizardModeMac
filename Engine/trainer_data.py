@@ -7,7 +7,10 @@ data, the same files the client loads:
   school, school quests);
 - each spell's template for its school and the name the trainer window shows (Locale/en-US);
 - every downloaded zone's gamedata.bin for where each trainer stands;
-- AccessPass.xml for which zones are free to play.
+- AccessPass.xml for which zones are free to play;
+- every NPC template that carries a PotionShopBehavior, and where each stands: the potion
+  vendors of every world (Hilda Brewer in the Commons, and one in each world after it), so a
+  potion trip can buy in the world he is in.
 So it covers every world the game ships, and a game update needs nothing but a fresh read
 (the result is cached in the run folder and thrown away when the files change).
 
@@ -43,6 +46,7 @@ P_REQ_QUEST = 0x7A80F14E
 LOCATION = b"\xa0\x00\x00\x00\x1b\xdc\x7e\x85"   # a placed object's position in gamedata.bin
 INSTANCE = re.compile(rb"([\x20-\x7e]{3,80}?) instance")
 FREE_PASS = "FreeToPlay"
+POTION_SHOP = "PotionShopBehavior"   # the behavior the potion vendors' templates carry (Root.wad)
 
 
 def zone_of_wad(file_name) -> str:
@@ -152,7 +156,7 @@ class TrainerBook:
     "level", "needs"}]}]; "needs" is the requirement tree from parse_requirements.
     """
 
-    VERSION = 1
+    VERSION = 2   # 2: the potion vendors as well
 
     def __init__(self, game_data=None, cache_file=None):
         self.library = gear_data.GearLibrary(game_data)  # the root archive, the manifest, the text files
@@ -183,7 +187,7 @@ class TrainerBook:
             else:
                 self._data = dict(self.read(), version=self.VERSION, stamp=stamp)
                 self._save_cache()
-        return self._data or {"trainers": [], "free": [], "paid": []}
+        return self._data or {"trainers": [], "free": [], "paid": [], "vendors": []}
 
     def trainers(self) -> list:
         """Every placed trainer. A trainer also placed in a quest's private copy of his building
@@ -192,6 +196,12 @@ class TrainerBook:
         trainers = self.data()["trainers"]
         normal = {(t["npc"], t["zone"]) for t in trainers}
         return [t for t in trainers if not (t["zone"].endswith("_Instanced") and (t["npc"], t["zone"][:-len("_Instanced")]) in normal)]
+
+    def potion_vendors(self) -> list:
+        """Every placed potion vendor: [{"npc", "name", "zone", "position"}]. A vendor placed only
+        in a quest's private copy of a zone (..._Instanced) is left out, as trainers are."""
+        vendors = self.data().get("vendors", [])
+        return [v for v in vendors if not v["zone"].endswith("_Instanced")]
 
     def free_to_play(self, zone):
         """True for a zone the game lists as free, False for one only a pass or membership opens,
@@ -222,7 +232,7 @@ class TrainerBook:
 
     def read(self) -> dict:
         root = self.library._root()
-        templates = {}
+        templates, sellers = {}, {}
         for name in root.files:
             if name.startswith("ObjectData/") and name.endswith(".xml"):
                 raw = root.read(name)
@@ -230,9 +240,19 @@ class TrainerBook:
                     with_entries = self._trainer_template(raw)
                     if with_entries:
                         templates[with_entries["npc"]] = with_entries
+                if POTION_SHOP.encode() in raw:
+                    seller = self._vendor_template(raw)
+                    if seller:
+                        sellers[seller["npc"]] = seller
         spells = self._spells({entry["template"] for t in templates.values() for entry in t["spells"]})
-        trainers = []
-        for npc, places in self._placements(set(templates)).items():
+        trainers, vendors = [], []
+        placed = self._placements(set(templates) | set(sellers))
+        for npc, places in placed.items():
+            if npc in sellers:
+                vendors.extend({"npc": npc, "name": sellers[npc]["name"], "zone": zone, "position": position}
+                               for zone, position in places)
+            if npc not in templates:
+                continue
             template = templates[npc]
             entries = []
             for entry in template["spells"]:
@@ -242,8 +262,23 @@ class TrainerBook:
             for zone, position in places:
                 trainers.append({"npc": npc, "name": template["name"], "zone": zone, "position": position, "spells": entries})
         trainers.sort(key=lambda t: (t["zone"], t["npc"]))
+        vendors.sort(key=lambda v: (v["zone"], v["npc"]))
         free, paid = self._access()
-        return {"trainers": trainers, "free": free, "paid": paid}
+        return {"trainers": trainers, "free": free, "paid": paid, "vendors": vendors}
+
+    def _vendor_template(self, raw):
+        """{"npc", "name"} for an NPC template one of whose behaviors is the potion shop."""
+        try:
+            fields = props(load_object(raw))
+        except ValueError:
+            return None
+        behaviors = fields.get(P_BEHAVIORS)
+        for behavior in behaviors if isinstance(behaviors, list) else []:
+            if isinstance(behavior, dict) and (as_text(props(behavior).get(P_BEHAVIOR_NAME)) or "").startswith("PotionShop"):
+                npc = as_text(fields.get(P_OBJECT_NAME))
+                if npc:
+                    return {"npc": npc, "name": self.library.shown_name(as_text(fields.get(P_DISPLAY_KEY))) or npc}
+        return None
 
     def _trainer_template(self, raw):
         try:

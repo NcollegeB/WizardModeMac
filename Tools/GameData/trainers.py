@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Print what spell training reads from the installed game's files: trainers, spells, doors.
+"""Print what spell training reads from the installed game's files: trainers, spells, doors, and the
+potion vendors the potion trips use.
 
-usage: trainers.py [--school NAME] [--world NAME] [--doors] [--game-data DIR]
+usage: trainers.py [--school NAME] [--world NAME] [--doors | --vendors] [--game-data DIR]
 
 Spell training holds no list of its own. At runtime Engine/trainer_data.py reads every placed
 trainer, the spells each teaches (level, school, what must be known first) and which zones need
@@ -53,6 +54,7 @@ def main():
     parser.add_argument("--school", help="only this school's spells, as the game names it (Fire, Ice, Storm, Myth, Life, Death, Balance)")
     parser.add_argument("--world", help="only trainers in this world, such as WizardCity or Krokotopia")
     parser.add_argument("--doors", action="store_true", help="the doors spell training knows, instead of the trainers")
+    parser.add_argument("--vendors", action="store_true", help="the potion vendors of every world, instead of the trainers")
     parser.add_argument("--game-data", help="the game's Data/GameData folder")
     args = parser.parse_args()
     game_data = gear_data.find_game_data(args.game_data)
@@ -60,7 +62,9 @@ def main():
         sys.exit("The game's data files were not found; pass --game-data or set WIZARD101_GAME_DATA.")
     book = trainer_data.TrainerBook(game_data)
     try:
-        if args.doors:
+        if args.vendors:
+            result = [v for v in book.potion_vendors() if not args.world or trainer_data.world_of(v["zone"]) == args.world]
+        elif args.doors:
             worlds = [args.world] if args.world else sorted({trainer_data.world_of(t["zone"]) for t in book.trainers()})
             result = doors(game_data, worlds)
         else:

@@ -87,6 +87,7 @@ import worlds  # noqa: E402
 import holds  # noqa: E402
 import phrases  # noqa: E402
 import dungeon  # noqa: E402
+import heal_here  # noqa: E402
 
 from loguru import logger  # noqa: E402
 from wizwalker import XYZ, Keycode, utils  # noqa: E402
@@ -113,6 +114,7 @@ from src.utils import (  # noqa: E402
     override_wiz_install_using_handle,
 )
 from src.paths import potion_buy_path, potion_fill_all_path, potion_shop_base_path, potion_usage_path  # noqa: E402
+from src.paths import npc_range_path, popup_title_path  # noqa: E402
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--events", required=True)
@@ -455,6 +457,7 @@ async def health_guard(client) -> bool:
         why = vitals_low(health, maximum, mana, max_mana)
         if why is None:
             recovery["after_defeat"] = False   # nothing to get back after the defeat: on with the quest
+            await back_from_healing(client)   # well again, but a duel or a dialogue held up the Recall
             return False
         recovery.update(active=True, last_hp=health, last_mp=mana, last_gain=now, left_the_street=False, potion_tried=False,
                         fountain_tried=False, resting_inside=False)
@@ -465,6 +468,7 @@ async def health_guard(client) -> bool:
         emit("health_recovery_done", health=health, max=maximum, mana=mana, max_mana=max_mana,
              after_defeat=bool(recovery.get("after_defeat")))
         recovery.update(after_defeat=False, resting_inside=False)
+        await back_from_healing(client)
         return False
     if not await is_free(client):
         return True
@@ -514,7 +518,7 @@ async def health_guard(client) -> bool:
             await asyncio.sleep(1)
         health, maximum, mana, max_mana = await vitals(client)
         if not vitals_restored(health, maximum, mana, max_mana) and await is_free(client):
-            await go_to_safety(client, health)
+            await heal_trip(client, health)
         recovery.update(last_hp=health, last_mp=mana, last_gain=time.time())
         return True
     if health > recovery["last_hp"]:
@@ -544,7 +548,7 @@ async def health_guard(client) -> bool:
     if now - recovery["last_gain"] > patience and now - recovery["dorm_tried"] > 180:
         # Nothing heals here. Home is a zone with no mobs where health comes back; outside
         # home's world the hub is the place (and if he stands in it already, he waits).
-        await go_to_safety(client, health)
+        await heal_trip(client, health)
         recovery["last_gain"] = time.time()
     return True
 
@@ -569,9 +573,9 @@ async def mana_run(client) -> bool:
 
     Where he is first, then the zones of this world nearest on the navigator's zone map, never
     through a walled one (places.py: a zone where wisps were seen counts a step nearer, and one
-    that had none lately is left out). With none found and potions on, Deimos's own potion trip
-    does it instead: home to its vendor, buy, drink one there, and Recall to the mark it set."""
-    from wizwalker.extensions.wizsprinter.wiz_navigator import toZone
+    that had none lately is left out). With none found and potions on, a potion trip does it
+    instead: to this world's vendor (heal_here.py), or Deimos's home to its own, buy, drink one
+    there, and Recall to the mark."""
     health, maximum, mana, max_mana = await vitals(client)
     zone = await client.zone_name()
     emit("mana_run", mana=mana, max_mana=max_mana, zone=zone)
@@ -583,22 +587,7 @@ async def mana_run(client) -> bool:
         if state["stop"] is not None or not questing_running():
             return False
         if target != await client.zone_name():
-            previous_teleport = client.__dict__.get("teleport")
-            client.teleport = walking_teleport(client)
-            try:
-                await asyncio.wait_for(toZone([client], target), 300)
-            except Exception as exc:  # noqa: BLE001
-                emit("mana_run_travel_failed", zone=target, error=type(exc).__name__)
-            finally:
-                if previous_teleport is None:
-                    client.__dict__.pop("teleport", None)
-                else:
-                    client.teleport = previous_teleport
-            for _ in range(20):
-                if not await client.is_loading():
-                    break
-                await asyncio.sleep(0.5)
-            if await client.zone_name() != target:
+            if not await travel_in_world(client, target, "mana_run"):
                 PLACES.note_unreached(target)
                 emit("mana_run_zone_unreached", zone=target, at=await client.zone_name())
                 continue
@@ -609,6 +598,28 @@ async def mana_run(client) -> bool:
         health, maximum, mana, max_mana = await vitals(client)
         return max_mana > 0 and mana / max_mana >= MANA_RECOVER_UNTIL
     return False
+
+
+async def travel_in_world(client, target, why) -> bool:
+    """To zone `target` of the world he is in, by the navigator (Deimos's toZone), passing through
+    zones as travel.py says (walking_teleport). True when he is there."""
+    from wizwalker.extensions.wizsprinter.wiz_navigator import toZone
+    previous_teleport = client.__dict__.get("teleport")
+    client.teleport = walking_teleport(client)
+    try:
+        await asyncio.wait_for(toZone([client], target), 300)
+    except Exception as exc:  # noqa: BLE001
+        emit(f"{why}_travel_failed", zone=target, error=type(exc).__name__)
+    finally:
+        if previous_teleport is None:
+            client.__dict__.pop("teleport", None)
+        else:
+            client.teleport = previous_teleport
+    for _ in range(20):
+        if not await client.is_loading():
+            break
+        await asyncio.sleep(0.5)
+    return await client.zone_name() == target
 
 
 WISP_SURVEY_SETTLE = 3   # seconds in a newly reached zone before its wisps are counted
@@ -802,6 +813,211 @@ async def go_to_safety(client, health, from_the_hub_too=False):
         await go_to_hub(client, health)
     else:
         recovery["dorm_tried"] = time.time()
+
+
+# --- healing in the world he is in, and back to where he was (heal_here.py) ---------------
+# The user, 2026-11-29: "is there a better way to heal rather than going all the way back to the
+# dorm, For example if im in krokotopia the dorm is a far way off, maybe make a waypoint every
+# time before he goes to the dorm". Before a trip to heal or to buy potions he marks the spot
+# with the game's Mark Location, and once he is well (or has his potions) the game's Recall
+# brings him back to it. Potions are bought from the vendor of the world he is in.
+MARK_KEY, RECALL_KEY = Keycode.PAGE_DOWN, Keycode.PAGE_UP   # Mark Location and Recall (InputBindings.xml)
+RECALL_WAIT_SECONDS = 20      # for Recall's loading screen, and for where it put him to show
+VENDOR_OFFSETS = ((0, 0), (80, 0), (-80, 0), (0, 80))   # around the vendor, until his prompt shows
+
+
+async def standing_at(client):
+    with contextlib.suppress(Exception):
+        at = await client.body.position()
+        return (at.x, at.y, at.z)
+    return None
+
+
+async def recall_button(client):
+    """(whether the Recall button shows a mark, the seconds left on its cool-down). The first is
+    None when the button cannot be read."""
+    with contextlib.suppress(Exception):
+        button = await get_window_from_path(client.root_window, heal_here.RECALL_BUTTON)
+        if button:
+            timer = await get_window_from_path(client.root_window, heal_here.RECALL_TIMER)
+            left = heal_here.cool_down_seconds(await timer.maybe_text()) if timer else 0
+            return (not await button.is_control_grayed()), left
+    return None, 0
+
+
+async def recall_ready(client) -> bool:
+    """The Recall button's cool-down is over (a teleport just used starts it; Deimos's potion
+    trip waits it out before marking). False when it lasts past RECALL_WAIT_MOST."""
+    waited = 0.0
+    while True:
+        _mark, left = await recall_button(client)
+        if left <= 0:
+            return True
+        if waited >= heal_here.RECALL_WAIT_MOST:
+            return False
+        step = min(left, 2)
+        await asyncio.sleep(step)
+        waited += step
+
+
+async def set_waypoint(client, why, wait=True) -> bool:
+    """Mark Location where he stands, checked: marking costs mana, and a first mark turns the
+    Recall button on (heal_here.marked). Without either the mark is taken as not made, and no
+    Recall follows the trip (a Recall then would go to an older mark, anywhere). `wait`: the
+    Recall button's cool-down is waited out first; leaving to heal, he does not wait for it."""
+    state["waypoint"] = None
+    zone = await client.zone_name()
+    if (await recall_button(client))[1] > 0 and not wait:
+        emit("waypoint_not_marked", why=why, zone=zone, reason="the Recall cool-down is running")
+        return False
+    if not await recall_ready(client):
+        emit("waypoint_not_marked", why=why, zone=zone, reason="the Recall cool-down did not end")
+        return False
+    had, _left = await recall_button(client)
+    mana, xyz = await client.stats.current_mana(), await standing_at(client)
+    await client.send_key(MARK_KEY, 0.1)
+    await asyncio.sleep(heal_here.MARK_SETTLE)
+    has, _left = await recall_button(client)
+    if had and has is False:
+        # As Deimos's refill_potions: a press that left no mark where there was one is pressed again.
+        await client.send_key(MARK_KEY, 0.1)
+        await asyncio.sleep(1.0)
+        has, _left = await recall_button(client)
+    after = await client.stats.current_mana()
+    if xyz is None or not heal_here.marked(mana, after, had, has):
+        emit("waypoint_not_marked", why=why, zone=zone, reason="no mana spent and no new mark shown", mana=after)
+        return False
+    state["waypoint"] = heal_here.waypoint(zone, xyz, why, time.time())
+    emit("waypoint_marked", why=why, zone=zone, at=state["waypoint"]["xyz"], mana_before=mana, mana=after)
+    return True
+
+
+async def back_to_waypoint(client, why) -> bool | None:
+    """Recall to the waypoint, checked: he must land in its zone near the marked spot. None
+    when there is nothing to go back to (no mark, too old, there already, another world)."""
+    mark = state.get("waypoint")
+    zone, xyz = await client.zone_name(), await standing_at(client)
+    skip = heal_here.worth_recalling(mark, zone, xyz, time.time())
+    if skip:
+        if mark:
+            emit("waypoint_left", why=why, reason=skip, zone=zone, mark=mark["zone"])
+        state["waypoint"] = None
+        return None
+    state["waypoint"] = None
+    if not await recall_ready(client):
+        emit("waypoint_recall_failed", why=why, zone=zone, wanted=mark["zone"], reason="the Recall cool-down did not end")
+        return False
+    start = zone
+    for attempt in range(2):
+        await client.send_key(RECALL_KEY, 0.1)
+        for _ in range(int(RECALL_WAIT_SECONDS * 2)):
+            await asyncio.sleep(0.5)
+            if await client.is_loading():
+                continue
+            zone, xyz = await client.zone_name(), await standing_at(client)
+            if heal_here.back_at(mark, zone, xyz):
+                emit("waypoint_recalled", why=why, zone=zone, away=round(heal_here.flat(xyz, mark["xyz"])), tries=attempt + 1)
+                return True
+            if zone not in (start, None, ""):
+                break   # Recall took him somewhere else: not pressed again
+        if zone != start:
+            break
+    away = round(heal_here.flat(xyz, mark["xyz"])) if xyz is not None and zone == mark["zone"] else None
+    emit("waypoint_recall_failed", why=why, zone=zone, wanted=mark["zone"], away=away, reason="not back at the mark")
+    return False
+
+
+async def heal_trip(client, health):
+    """go_to_safety, with the spot marked first so that Recall brings him back once he is well
+    (back_from_healing). Not marked where the trip would not move him (home, a hub he rests
+    in) or mid-dungeon, where he does not leave (go_to_safety says so)."""
+    zone = await client.zone_name()
+    staying = PLACES.rest_zones() | {recovery.get("hub_zone")}
+    if not mid_dungeon(zone) and not PLACES.is_home(zone) and heal_here.worth_marking(zone, staying):
+        await set_waypoint(client, "health", wait=False)   # low on health where mobs are: no waiting about
+    await go_to_safety(client, health)
+
+
+async def back_from_healing(client):
+    """Well again after a heal trip: Recall to the spot he left from (heal_trip)."""
+    mark = state.get("waypoint")
+    if mark and mark.get("why") == "health" and await is_free(client):
+        await back_to_waypoint(client, "health")
+
+
+class VendorUnreached(Exception):
+    """The potion vendor of this world could not be got to, or never showed his prompt."""
+
+
+def vendor_closed(book, zone) -> bool:
+    """A vendor's zone he cannot use: walled lately, or paid only without a membership."""
+    member = flags.get("member") and not state.get("member_mismatch")
+    return zone in set(walled_zones()) or (not member and book.free_to_play(zone) is False)
+
+
+async def local_vendor(client, zone):
+    """The potion vendor to use from `zone` (heal_here.choose_vendor), or None: the game's files
+    are not read, or this world has none he can get to."""
+    book = spell_training._book()
+    vendors = []
+    with contextlib.suppress(Exception):
+        if book.available():
+            vendors = await asyncio.to_thread(book.potion_vendors)
+    if not vendors:
+        return None
+    world = worlds.world_of(zone)
+    return heal_here.choose_vendor(vendors, zone, await standing_at(client), PLACES.hub_of(world) or recovery.get("hub_zone"),
+                                   zone_map(zone), lambda z: vendor_closed(book, z), state.setdefault("vendors_unreached", {}),
+                                   time.time())
+
+
+async def reach_vendor(client, vendor) -> bool:
+    """To the vendor's zone, then beside him until his prompt shows, checked by its title."""
+    if await client.zone_name() != vendor["zone"] and not await travel_in_world(client, vendor["zone"], "potion_vendor"):
+        return False
+    spot = vendor["position"]
+    with contextlib.suppress(Exception):
+        found = await client.get_base_entities_with_name(vendor["npc"])
+        if found:
+            at = await found[0].location()
+            spot = (at.x, at.y, at.z)
+    title = ""
+    for dx, dy in VENDOR_OFFSETS:
+        await client.teleport(XYZ(spot[0] + dx, spot[1] + dy, spot[2]))
+        for _ in range(8):   # the prompt can take a moment after landing
+            await asyncio.sleep(0.5)
+            if await is_visible_by_path(client, npc_range_path):
+                break
+        else:
+            continue
+        with contextlib.suppress(Exception):
+            window = await get_window_from_path(client.root_window, popup_title_path)
+            title = re.sub(r"<[^>]*>", "", str(await window.maybe_text() if window else "")).strip()
+        if heal_here.names_vendor(title, vendor):
+            emit("potion_vendor_reached", vendor=vendor["name"], zone=vendor["zone"], prompt=title)
+            return True
+    emit("potion_vendor_missed", vendor=vendor["name"], zone=await client.zone_name(), prompt=title)
+    return False
+
+
+async def local_potion_trip(client, vendor, mark=True, recall=True, original_zone=None):
+    """A potion trip in the world he is in: the spot marked (when the caller has not marked it
+    itself), to this world's vendor, #63's checked buy, and Recall back to the mark. A mark the
+    health guard made on its way out (heal_trip) is kept: Recall then takes him back to where he
+    was before both trips, the one spot the game remembers."""
+    current = state.get("waypoint")
+    if mark and not (current and time.time() - current["at"] <= heal_here.WAYPOINT_KEEP):
+        await set_waypoint(client, "potion trip")
+    if not await reach_vendor(client, vendor):
+        raise VendorUnreached(f"{vendor['name']} in {vendor['zone']}")
+    try:
+        await bounded_buy_potions(client, recall=False)
+    finally:
+        if recall:
+            if mark:
+                await back_to_waypoint(client, "potion trip")
+            else:
+                await recall_after_buying(client, original_zone)   # to the mark the caller set
 
 
 # --- the last ways out (last_resort.py) ------------------------------------------------
@@ -2290,6 +2506,7 @@ Quester.auto_collect_rewrite = guarded_auto_collect_rewrite
 # at the vendor pressing Fill All and Buy until the engine was stopped by hand. The trip
 # now gets a time limit, and after a failed trip potions are left alone for a while.
 POTION_TRIP_SECONDS = 120
+LOCAL_POTION_TRIP_SECONDS = 240   # this world's vendor: the navigator's way to his zone, the buy, and Recall
 POTION_RETRY_SECONDS = 20 * 60
 POTION_GOLD_STEP = 100
 POTION_MEMORY = LEARNED.handle("potion-backoff")
@@ -2375,7 +2592,7 @@ async def bounded_refill_potions(client, mark=False, recall=True, original_zone=
     if time.time() < state.get("potions_retry_at", 0):
         return
     if await kept_in_dungeon(client, "potion trip"):
-        return   # the trip goes home to the vendor
+        return   # the trip leaves for a vendor
     price_known = False
     with contextlib.suppress(Exception):
         short = await potion_shortfall(client)
@@ -2395,16 +2612,36 @@ async def bounded_refill_potions(client, mark=False, recall=True, original_zone=
                 return
     before = await client.stats.potion_charge()
     started_in = await client.zone_name()
-    if started_in == POTION_HUB:
+    # Outside the world of Deimos's vendor, this world's own (heal_here.py): Deimos's trip goes
+    # home to the dorm and through Ravenwood to the Commons from anywhere (2026-11-29 03:14Z, from
+    # Krokotopia). In that world his trip is kept as it is.
+    vendor = None if worlds.same_world(started_in, POTION_HUB) else await local_vendor(client, started_in)
+    if vendor is None and started_in == POTION_HUB:
         recall = False  # as Deimos's own auto_potions_force_buy does: there is nowhere to recall to
-    emit("potion_trip", potions=before, zone=started_in, recall=recall)
+    emit("potion_trip", potions=before, zone=started_in, recall=recall,
+         **({"vendor": vendor["name"], "vendor_zone": vendor["zone"]} if vendor else {}))
+    limit = LOCAL_POTION_TRIP_SECONDS if vendor else POTION_TRIP_SECONDS
+    state["potion_trip_from"] = None
+    if vendor is None and mark and recall:
+        xyz = await standing_at(client)
+        if xyz is not None:
+            state["potion_trip_from"] = heal_here.waypoint(started_in, xyz, "potion trip", time.time())
     try:
         # The potion shop and its boxes are the trip's (window_policy.Owners): no closer touches them.
-        with window_policy.OWNERS.holding("potion trip", seconds=POTION_TRIP_SECONDS + 30):
-            await asyncio.wait_for(_refill_potions(client, mark=mark, recall=recall, original_zone=original_zone),
-                                   POTION_TRIP_SECONDS)
+        with window_policy.OWNERS.holding("potion trip", seconds=limit + 30):
+            trip = (local_potion_trip(client, vendor, mark=mark, recall=recall, original_zone=original_zone) if vendor
+                    else _refill_potions(client, mark=mark, recall=recall, original_zone=original_zone))
+            await asyncio.wait_for(trip, limit)
         emit("potion_trip_done", potions=await client.stats.potion_charge())
         POTION_MEMORY.write(None)
+        return
+    except VendorUnreached as exc:
+        # Nothing bought: this vendor is passed over for a while (heal_here.VENDOR_UNREACHED_FOR),
+        # so the next pass tries another, or Deimos's trip once this world has none left.
+        state.setdefault("vendors_unreached", {})[heal_here.vendor_key(vendor)] = time.time()
+        emit("potion_vendor_unreached", vendor=vendor["name"], zone=vendor["zone"], at=await client.zone_name(), error=str(exc)[:160])
+        await back_to_waypoint(client, "potion trip")
+        state["potions_retry_at"] = time.time() + 60
         return
     except PotionsUnaffordable:
         # Nothing bought, the price was on the window and he is back where the trip began (or
@@ -2436,7 +2673,10 @@ async def bounded_refill_potions(client, mark=False, recall=True, original_zone=
     if seen.get("potions", 1) < 1 and "gold" in seen:
         POTION_MEMORY.write({"gold": seen["gold"]})
     emit("potion_trip_gave_up", retry_in_minutes=POTION_RETRY_SECONDS // 60, needs_gold_above=seen.get("gold", 0) + POTION_GOLD_STEP, **seen)
-    if mark and recall and not worlds.same_world(await client.zone_name(), started_in):
+    if vendor is not None:
+        if recall:
+            await back_to_waypoint(client, "potion trip")   # nothing to go back to if the trip's own finally did
+    elif mark and recall and not worlds.same_world(await client.zone_name(), started_in):
         # The trip left another world for the potion vendor's and stopped before Deimos's
         # Recall. Without it he would stay in that world, and only the Spiral door leads back.
         await recall_to_mark(client, started_in)
@@ -2565,10 +2805,27 @@ async def recall_after_buying(client, original_zone, tries=3):
         await client.send_key(Keycode.PAGE_UP, 0.1)
         try:
             await deimos_utils.safe_wait_for_zone_change(client, name=zone, handle_hooks_if_needed=True)
-            return
         except Exception:  # noqa: BLE001  (Deimos retries on LoadingScreenNotFound)
             continue
+        await check_potion_trip_landing(client)
+        return
     emit("potion_trip_recall_failed", zone=zone, wanted=original_zone)
+
+
+async def check_potion_trip_landing(client):
+    """Where Deimos's Recall put him, held against where the trip began (bounded_refill_potions
+    keeps it): the mark is Deimos's, so only the place is known, not that the mark was made."""
+    began = state.pop("potion_trip_from", None)
+    if not began:
+        return
+    for _ in range(20):
+        if not await client.is_loading():
+            break
+        await asyncio.sleep(0.5)
+    zone, xyz = await client.zone_name(), await standing_at(client)
+    back = heal_here.back_at(began, zone, xyz)
+    emit("potion_trip_recalled", zone=zone, back_at_start=back,
+         away=round(heal_here.flat(xyz, began["xyz"])) if xyz is not None and zone == began["zone"] else None)
 
 
 async def bounded_buy_potions(client, recall=True, original_zone=None):
