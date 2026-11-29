@@ -3491,6 +3491,11 @@ async def popup_loop(client):
                     emit("activity_quest_skipped", activity=activity, objective=(await read_objective(client) or "")[:80])
                     await _side_quest_instead(client, after_wall=True, keep=True,
                                               why=f"it is a {activity} quest, which the engine does not play")
+        if (questing_running() and not flags.get("stayInWorld")
+                and time.time() - state.get("main_quest_checked", 0) >= MAIN_QUEST_CHECK_SECONDS):
+            state["main_quest_checked"] = time.time()
+            with contextlib.suppress(Exception):
+                await back_to_main_quest(client)
         if time.time() - state.get("wall_checked", 0) >= 2:
             state["wall_checked"] = time.time()
             with contextlib.suppress(Exception):
@@ -3757,6 +3762,87 @@ async def tracked_quest_facts(client) -> dict:
             out["goal_zones"] = zones
             out["goal_worlds"] = sorted({worlds.world_of(z) for z in zones if worlds.world_of(z)})
     return out
+
+
+async def main_quest_facts(client):
+    """The main quest he has open, from the game's quest data: {"id", "tracked", "zones", "worlds"},
+    or None when he has none (or it cannot be read)."""
+    with contextlib.suppress(Exception):
+        registry = await client.character_registry()
+        active = await registry.active_quest_id()
+        for quest_id, quest in (await (await client.quest_manager()).quest_data()).items():
+            with contextlib.suppress(Exception):
+                if not await quest.mainline():
+                    continue
+                zones = []
+                for goal in (await quest.goal_data()).values():
+                    with contextlib.suppress(Exception):
+                        if not await goal.goal_status():
+                            zone = await goal.goal_destination_zone()
+                            if zone:
+                                zones.append(zone)
+                return {"id": quest_id, "tracked": quest_id == active, "zones": zones,
+                        "worlds": sorted({worlds.world_of(z) for z in zones if worlds.world_of(z)})}
+    return None
+
+
+# Main questing ("side quests in one world only" off): the game can track a side quest again,
+# and with the main quest in another world the book's page of this world does not show it
+# (live, 2026-11-29: a Wizard City side quest was tracked and the main quest was in Krokotopia;
+# it was switched by hand through the book's World Select). Then the main quest is tracked from
+# the book again, through World Select when it is in another world, and checked in the quest data.
+MAIN_QUEST_CHECK_SECONDS = 30
+MAIN_QUEST_TRIES = 3            # tries per main quest before it is left alone...
+MAIN_QUEST_PAUSE = 1800         # ...for this long, and the user is told
+MAIN_QUEST_AFTER_SWITCH = 900   # a side quest the engine itself chose (the stall doctor) is left this long
+MAIN_QUEST_SETTLE = 2           # seconds for the Quest Helper to show the quest the book tracked
+
+
+async def back_to_main_quest(client) -> bool:
+    """With main questing on and a side quest tracked, track the main quest again. True when the
+    quest data then shows the main quest tracked."""
+    if (flags.get("stayInWorld") or not questing_running() or state.get("side_quest_lock") or state.get("hunt_task")
+            or state.get("world_trip") or state.get("side_task") or team_up["waiting"] or recovery["active"]
+            or time.time() - state.get("side_quest_switched", 0) < MAIN_QUEST_AFTER_SWITCH or not await is_free(client)):
+        return False
+    tracked = await tracked_quest_facts(client)
+    if tracked.get("mainline") is not False:
+        return False   # the main quest already, or nothing known
+    main = await main_quest_facts(client)
+    if main is None or main["tracked"]:
+        return False
+    if any(zone in walled_zones() for zone in main["zones"]):
+        return False   # behind the membership wall (never with the Membership toggle on)
+    tries = state.setdefault("main_quest_tries", {})
+    count, last = tries.get(main["id"], (0, 0.0))
+    if count >= MAIN_QUEST_TRIES:
+        if time.time() - last < MAIN_QUEST_PAUSE:
+            return False
+        count = 0
+    here = worlds.world_of(await client.zone_name() or "")
+    there = next((w for w in main["worlds"] if w != here), None)
+    label = world_words(there) if there else None
+    before = await read_objective(client) or ""
+    seen, options, refused = [], [], []
+    entry = None
+    with contextlib.suppress(Exception):
+        entry = await asyncio.wait_for(quest_book.track_main_quest(client, world=label, seen_out=seen, options_out=options,
+                                                                    refused_out=refused), 90)
+    await asyncio.sleep(MAIN_QUEST_SETTLE)
+    now = await main_quest_facts(client)
+    tracked_now = bool(now and now["tracked"])
+    details = dict(world=label or world_words(here), quest=(entry or {}).get("name"), was=before[:80],
+                   now=(await read_objective(client) or "")[:80], options=options[:12], refused=refused)
+    if tracked_now:
+        tries.pop(main["id"], None)
+        emit("main_quest_tracked", **details)
+        return True
+    tries[main["id"]] = (count + 1, time.time())
+    emit("main_quest_not_tracked", tries=count + 1, entries=[e["name"] for e in seen][:12], **details)
+    if count + 1 >= MAIN_QUEST_TRIES:
+        notify(f"Your wizard could not track his main quest from the quest book ({count + 1} tries). He goes on with "
+               f"the quest that is tracked and tries again in {MAIN_QUEST_PAUSE // 60} minutes.")
+    return False
 
 
 async def stall_facts(client, now, reason, stalls) -> dict:
