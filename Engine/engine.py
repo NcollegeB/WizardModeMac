@@ -1128,8 +1128,8 @@ class CollectibleTaken(Exception):
 
 
 class CollectStepHopeless(CollectibleTaken):
-    """Ends a zone search early too: this step's pickups keep failing where they were checked
-    (COLLECT_GIVE_UP_FAILED), so the next round drops it (_collect_step_hopeless)."""
+    """Ends a zone search early too: this side quest step's checked pickups are past their limits
+    (_collect_past_limits) and it is being dropped for another (_collect_step_hopeless)."""
 
 
 class SearchLeftZone(Exception):
@@ -1374,7 +1374,11 @@ async def collect_by_name(quester, client, walker):
                 note_pickup(objective_key=before, taken=taken, pressed=pressed, refused=refused)
             if taken:
                 raise CollectibleTaken()
-            if _collect_tally(before)["failed"] >= COLLECT_GIVE_UP_FAILED:
+            if _collect_past_limits(_collect_tally(before)) and await _collect_step_hopeless(client, (before or "").lower()):
+                # A side quest's step is dropped now, not after the next stall: on 2026-11-28 the
+                # second mound with no prompt was at 23:28 and the step was dropped at 23:41,
+                # after a trip to the spell trainer and another visit to a mound found wanting.
+                # A main quest's step keeps its search going.
                 raise CollectStepHopeless()
 
 
@@ -1699,19 +1703,22 @@ async def travel_to_quest_zone(client, objective, arrow=False):
         return
     state.setdefault("travel_tried", {})[place] = time.time()
     target = worlds.zone_for_place(display_zones(), worlds.world_of(zone), place)
+    if flags.get("stayInWorld") and target and target != zone and target in _load_json(WALLED_ZONES, []):
+        # A zone known to be behind the paywall: no trip there. The side quest that leads
+        # there is dropped for another (2026-11-26: the Colossus Boulevard smith; the trip
+        # to its gate got stuck at a door for 3 minutes before the wall was even reached).
+        # A step the arrow leads too: on 2026-11-28 "Go To Colossus Boulevard Smith in
+        # Colossus Boulevard" was left to the arrow, which led nowhere, and he stood still in
+        # Triton Avenue for five minutes.
+        emit("travel_to_walled_zone_skipped", place=place, target=target, step="arrow" if arrow else "no arrow")
+        await _side_quest_instead(client, after_wall=True)
+        return True if arrow else None
     if arrow and (target is None or target == zone or target in _load_json(WALLED_ZONES, [])):
         state["travel_tried"].pop(place, None)
         return False
     if target is None:
         emit("travel_to_quest_zone_unknown", place=place, zone=zone)
         state["travel_unknown"] = {"place": place, "at": time.time()}
-        return
-    if flags.get("stayInWorld") and target in _load_json(WALLED_ZONES, []):
-        # A zone known to be behind the paywall: no trip there. The side quest that leads
-        # there is dropped for another (2026-11-26: the Colossus Boulevard smith; the trip
-        # to its gate got stuck at a door for 3 minutes before the wall was even reached).
-        emit("travel_to_walled_zone_skipped", place=place, target=target)
-        await _side_quest_instead(client, after_wall=True)
         return
     # Both kinds go door to door with the navigator: a step the arrow leads, and one with no arrow.
     emit("travel_to_quest_zone", place=place, start=zone, target=target, by="doors", step="arrow" if arrow else "no arrow")
@@ -1930,15 +1937,28 @@ async def _search_keeps_restarting(client, objective) -> bool:
 # this many searches of the zone took nothing. The user, 2026-11-28, on "Collect Dirt Mound in
 # Cyclops Lane": "seems like it can't do it or something" "its still been stuck on it".
 COLLECT_GIVE_UP_FAILED = 3
+COLLECT_GIVE_UP_NO_PROMPT = 2    # beside one with no prompt at all: the game does not offer it to him
 COLLECT_GIVE_UP_SEARCHES = 2
 
 
 def _collect_tally(objective):
-    tally = state.setdefault("collect_tally", {"key": None, "failed": 0, "empty": 0})
+    tally = state.setdefault("collect_tally", {"key": None, "failed": 0, "empty": 0, "refused": 0})
     key = step_key(objective or "")
     if tally["key"] != key:
-        tally.update(key=key, failed=0, empty=0)
+        tally.update(key=key, failed=0, empty=0, refused=0)
+    tally.setdefault("refused", 0)
     return tally
+
+
+def _collect_past_limits(tally) -> str:
+    """Why this collect step is past its limits, or "" while it is not."""
+    if tally.get("refused", 0) >= COLLECT_GIVE_UP_NO_PROMPT:
+        return f"he stood beside it {tally['refused']} times and the game showed no pickup prompt"
+    if tally["failed"] >= COLLECT_GIVE_UP_FAILED:
+        return f"{tally['failed']} checked pickups did not count"
+    if tally["empty"] >= COLLECT_GIVE_UP_SEARCHES:
+        return f"{tally['empty']} searches of the zone picked nothing up"
+    return ""
 
 
 def note_pickup(objective_key, taken, pressed, refused=False):
@@ -1947,9 +1967,10 @@ def note_pickup(objective_key, taken, pressed, refused=False):
     showed no prompt at all (`refused`)."""
     tally = _collect_tally(objective_key)
     if taken:
-        tally.update(failed=0, empty=0)
+        tally.update(failed=0, empty=0, refused=0)
     elif pressed or refused:
         tally["failed"] += 1
+        tally["refused"] += 1 if refused else 0
 
 
 async def note_search_done(client, objective):
@@ -1961,22 +1982,19 @@ async def note_search_done(client, objective):
             return
         tally = _collect_tally(objective)
         if now != objective:
-            tally.update(failed=0, empty=0)
+            tally.update(failed=0, empty=0, refused=0)
         else:
             tally["empty"] += 1
 
 
 async def _collect_step_hopeless(client, objective) -> bool:
-    """True once this collect step is past COLLECT_GIVE_UP_FAILED or COLLECT_GIVE_UP_SEARCHES:
-    a side quest's step is then dropped for another side quest (stuck_doctor's way out, as for
+    """True once this collect step is past its limits (_collect_past_limits: refused, failed or
+    empty searches): a side quest's step is then dropped for another side quest (stuck_doctor's way out, as for
     a search that keeps coming straight back). A main quest's step cannot be dropped: the user
     is told once and the searches go on."""
     tally = _collect_tally(objective)
-    if tally["failed"] >= COLLECT_GIVE_UP_FAILED:
-        why = f"{tally['failed']} checked pickups did not count (prompt pressed with no effect, or none shown beside it)"
-    elif tally["empty"] >= COLLECT_GIVE_UP_SEARCHES:
-        why = f"{tally['empty']} searches of the zone picked nothing up"
-    else:
+    why = _collect_past_limits(tally)
+    if not why:
         return False
     key = tally["key"]
     if state.get("collect_given_up") == key:
@@ -1990,7 +2008,8 @@ async def _collect_step_hopeless(client, objective) -> bool:
     if state.get("pet_windows_logged") == key:
         why += "; the game names it a pet's thing, which may need playing as the pet (not done yet)"
     words = why + ("; dropping it for another side quest" if side else "; it is a main quest step, so he keeps looking")
-    emit("collect_step_given_up", objective=objective[:100], failed=tally["failed"], empty=tally["empty"], side=side)
+    emit("collect_step_given_up", objective=objective[:100], failed=tally["failed"], empty=tally["empty"],
+         refused=tally["refused"], side=side)
     record_incident("stuck", "Stuck: " + words, cause="collect_hopeless", action="switch_side_quest" if side else "none",
                     zone=await client.zone_name() or "", objective=objective[:120], lines=mac_adapter.last_actions())
     notify(f"Your wizard could not do \u201c{objective.split('<')[0].strip()[:80]}\u201d: {words}.")

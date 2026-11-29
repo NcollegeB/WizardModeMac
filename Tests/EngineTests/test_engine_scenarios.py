@@ -880,6 +880,8 @@ class VerifiedPickup(InZone):
                 self.collect()
             self.assertEqual(engine.state["collect_tally"]["failed"], engine.COLLECT_GIVE_UP_FAILED)
             self.assertEqual(len(self.pressed), 3 * engine.COLLECT_TRIES * 5, "three presses of X, five keys each, per item")
+            self.assertEqual(len(self.events("collect_step_given_up")), 1, "dropped right after the third, not at a stall")
+            self.assertEqual(len(spawned), 1)
             with self.assertRaises(engine.CollectStepHopeless):
                 self.run_async(engine.collect_by_name(self.quester, self.watched, engine.SearchTally()))
             hopeless = self.run_async(engine._collect_step_hopeless(self.watched, self.OBJECTIVE.lower()))
@@ -888,6 +890,44 @@ class VerifiedPickup(InZone):
         self.assertEqual(len(spawned), 1, "the side quest is switched (stuck_doctor's way out)")
         doctor.assert_called_once()
         self.assertEqual(doctor.call_args.args[1]["action"], "switch_side_quest")
+
+    def beside_but_no_prompt(self, mainline):
+        """Two mounds, each 10 units off once he steps up, and never a prompt (2026-11-28 23:27
+        and 23:28Z); returns how each visit ended and the switches spawned."""
+        engine, ends, spawned = self.engine, [], []
+
+        async def goto(x, y):
+            self.where["at"] = fakes.XYZ(x - 10, y, 0)
+        self.watched.goto = goto
+
+        async def facts(_client):
+            return {"mainline": mainline}
+        with mock.patch.object(engine, "tracked_quest_facts", facts), \
+                mock.patch.object(engine, "doctor_action", mock.Mock(return_value=None)), \
+                mock.patch.object(engine.lifecycle, "spawn", lambda coro, **kw: spawned.append(coro) or coro.close()):
+            for x in (-12045, -8830):
+                self.items = [("WC_PetDirtMound-Cyclops", fakes.XYZ(x, 0, 0))]
+                self.where["at"] = fakes.XYZ(x + 100, 0, 0)
+                try:
+                    self.run_async(engine.collect_by_name(self.quester, self.watched, engine.SearchTally()))
+                    ends.append("searching on")
+                except engine.CollectStepHopeless:
+                    ends.append("dropped")
+        return ends, spawned
+
+    def test_beside_two_with_no_prompt_drops_a_side_quest_step_at_once(self):
+        ends, spawned = self.beside_but_no_prompt(mainline=False)
+        self.assertEqual(ends, ["searching on", "dropped"])
+        given_up = self.events("collect_step_given_up")
+        self.assertEqual([(e["refused"], e["side"]) for e in given_up], [(2, True)])
+        self.assertEqual(len(spawned), 1, "switched to another side quest straight away")
+        self.assertEqual(self.pressed, [])
+
+    def test_beside_two_with_no_prompt_keeps_a_main_quest_search_going(self):
+        ends, spawned = self.beside_but_no_prompt(mainline=True)
+        self.assertEqual(ends, ["searching on", "searching on"])
+        self.assertEqual([e["side"] for e in self.events("collect_step_given_up")], [False])
+        self.assertEqual(spawned, [])
 
     def test_a_main_quest_step_is_kept_and_the_user_told(self):
         engine = self.engine
@@ -899,6 +939,47 @@ class VerifiedPickup(InZone):
             hopeless = self.run_async(engine._collect_step_hopeless(self.watched, self.OBJECTIVE.lower()))
         self.assertFalse(hopeless, "the searches go on")
         self.assertEqual(self.events("collect_step_given_up")[-1]["side"], False)
+
+
+class WalledZoneSideQuest(InZone):
+    """2026-11-28 23:49-23:54Z: "Go To Colossus Boulevard Smith in Colossus Boulevard", a side
+    quest into a zone known to be behind the paywall, was left to the quest arrow, which led
+    nowhere; he stood still in Triton Avenue for five minutes until the stall check."""
+
+    COLOSSUS = "World/Streets/Colossus"
+    OBJECTIVE = "Go To Colossus Boulevard Smith in Colossus Boulevard"
+
+    def setUp(self):
+        super().setUp()
+        engine = self.engine
+        self.watched = self.standing()
+        self.swapped = mock.AsyncMock(return_value=True)
+        walled = [self.COLOSSUS]
+        real_load = engine._load_json
+        for patcher in (mock.patch.object(engine, "known_travel_zones", lambda zone: {zone}),
+                        mock.patch.object(engine, "display_zones", lambda: []),
+                        mock.patch.object(engine.worlds, "zone_for_place", lambda zones, world, place: self.COLOSSUS),
+                        mock.patch.object(engine, "_load_json",
+                                          lambda store, default: walled if store is engine.WALLED_ZONES else real_load(store, default)),
+                        mock.patch.object(engine, "_side_quest_instead", self.swapped),
+                        mock.patch.dict(engine.state, {"travel_tried": {}})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_a_step_the_arrow_leads_is_swapped_at_once(self):
+        engine = self.engine
+        with mock.patch.dict(engine.flags, {"stayInWorld": True}):
+            moved_on = self.run_async(engine.travel_to_quest_zone(self.watched, self.OBJECTIVE, arrow=True))
+        self.assertTrue(moved_on, "the arrow is not followed this round")
+        self.swapped.assert_awaited_once()
+        self.assertEqual([e["step"] for e in self.events("travel_to_walled_zone_skipped")], ["arrow"])
+
+    def test_without_side_quests_in_one_world_the_arrow_is_left_to_it(self):
+        engine = self.engine
+        with mock.patch.dict(engine.flags, {"stayInWorld": False}):
+            moved_on = self.run_async(engine.travel_to_quest_zone(self.watched, self.OBJECTIVE, arrow=True))
+        self.assertFalse(moved_on)
+        self.swapped.assert_not_awaited()
 
 
 if __name__ == "__main__":
