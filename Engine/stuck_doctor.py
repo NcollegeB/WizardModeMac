@@ -16,7 +16,8 @@ Facts are a dict; any key may be missing:
   battle, loading, dialogue
   objective              the tracked step; goal_worlds the worlds of its open goals
   mainline               the tracked quest is the main quest
-  activity               "fishing", "gardening"... for a quest the engine cannot play
+  activity               "fishing", "gardening"... for a quest the engine cannot play (else the
+                         step's icon is read: activity_from_objective)
   box_text, box_buttons  a message box and its button labels
   windows                open windows that have a close-like button (their names)
   reason                 stuck_policy's reason; stalls how often this step stalled
@@ -28,9 +29,31 @@ Nothing here imports wizwalker, so the choices are tested on any Python.
 """
 from __future__ import annotations
 
+import re
+
 import window_policy
 
-UNDOABLE_ACTIVITIES = ("fishing", "gardening", "crafting", "pet")
+UNDOABLE_ACTIVITIES = ("fishing", "gardening", "crafting", "pet", "photomancy")
+# Activities the game's quest data has no type for (wizwalker's ActivityType stops at pet), told
+# by the icon the game puts on the step instead: "Practice Photomancy in Golem Court" shows
+# GUI/QuestButtons/Art_Quest_Photomancy.dds. On 2026-11-29 that step ("Say Cheese!") cost about
+# ten minutes in each of two runs, X pressed where nothing answered, until two stalls dropped it.
+# (Fishing and the rest have a type in the quest data. A portrait icon names a person, so a
+# "talk to" step is never taken for an activity.)
+ICON_ACTIVITIES = ("photomancy",)
+
+
+def activity_from_objective(objective) -> str:
+    """The activity the step's own icon names ("photomancy"), or ""."""
+    for icon in re.findall(r"<image;([^;>]+)", objective or ""):
+        path = icon.replace("\\", "/").casefold()
+        if "portrait" in path:
+            continue
+        name = path.rsplit("/", 1)[-1]
+        for activity in ICON_ACTIVITIES:
+            if activity in name:
+                return activity
+    return ""
 # Which button answers a message box is window_policy.py's (the one never-press list).
 
 # What the engine does about each cause (engine.py carries them out).
@@ -99,8 +122,9 @@ def diagnose(facts) -> dict:
     if facts.get("stay_in_world") and world and goal_worlds and world not in goal_worlds:
         return verdict("other_world_step", "switch_side_quest",
                        f"the tracked step is in {_words(goal_worlds[0])}, not {_words(world)}")
-    if facts.get("activity") in UNDOABLE_ACTIVITIES:
-        return verdict("activity", "switch_side_quest", f"the tracked quest is a {facts['activity']} quest, which the engine does not play")
+    activity = facts.get("activity") or activity_from_objective(objective)
+    if activity in UNDOABLE_ACTIVITIES:
+        return verdict("activity", "switch_side_quest", f"the tracked quest is a {activity} quest, which the engine does not play")
     if facts.get("dead_end"):
         return verdict("dead_end", "switch_side_quest", "the person this step names had nothing to say to him")
     if facts.get("place_unknown"):
