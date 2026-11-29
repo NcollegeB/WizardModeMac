@@ -23,6 +23,7 @@ the same choice (engine.walking_teleport).
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import heapq
 
@@ -34,6 +35,7 @@ DEFAULT = "hops"
 ARRIVED = 200.0
 OFF_GRAPH = 1500.0     # farther than this from every navigation point, walking is not tried
 BLOCKED_IN_A_ROW = 2
+LOOK_MOST = 60.0       # a walk's look-ahead never holds one stretch longer than this (its own limit is shorter)
 
 current = {"mode": DEFAULT}
 _graphs = {}
@@ -74,8 +76,10 @@ class Graph:
             return min(range(len(self.v)), key=lambda i: flat(self.v[i], xyz) ** 2 + (self.v[i].z - xyz.z) ** 2)
         return min(range(len(self.v)), key=lambda i: flat(self.v[i], xyz))
 
-    def route(self, start, goal):
-        """Shortest chain of point indexes from start to goal, or None if they do not connect."""
+    def route(self, start, goal, extra=None):
+        """Shortest chain of point indexes from start to goal, or None if they do not connect.
+        `extra(a, b)`, when given, adds to the length of the link from point a to point b: how a
+        walk is routed around the mobs' patrol paths (teleport_governor.route_extra)."""
         best, back, queue = {start: 0.0}, {}, [(0.0, start)]
         while queue:
             cost, here = heapq.heappop(queue)
@@ -85,6 +89,8 @@ class Graph:
                 continue
             for other in self.links[here]:
                 step = cost + flat(self.v[here], self.v[other])
+                if extra is not None:
+                    step += extra(self.v[here], self.v[other])
                 if step < best.get(other, float("inf")):
                     best[other], back[other] = step, here
                     heapq.heappush(queue, (step, other))
@@ -162,14 +168,18 @@ def _segment_distance(ax, ay, bx, by, px, py) -> float:
     return ((px - (ax + t * dx)) ** 2 + (py - (ay + t * dy)) ** 2) ** 0.5
 
 
-async def walk(client, xyz, trail=None, doors=()) -> str:
+async def walk(client, xyz, trail=None, doors=(), extra=None, look=None, check=None) -> str:
     """Walk to xyz along the zone's graph.
 
     Returns "arrived", "interrupted" (a duel, a loading screen or another zone), or why
     walking could not get there ("off the graph", "no way there", "blocked", "mode changed",
     "door in the way"): the caller then does the rest by teleport. `doors` are (x, y, clearance)
     of door volumes the walk must not pass through (a walk to the Myth school area went in
-    through Bartleby's door, again and again: 2026-11-26 09:28Z)."""
+    through Bartleby's door, again and again: 2026-11-26 09:28Z). `extra` is the route's added
+    cost (Graph.route). `look(here, point)`, when given, is asked before each stretch: the
+    seconds to wait before walking it (a patrol on the way ahead), 0 to walk now. `check(here,
+    points)`, when given, is asked once about the whole route: a reason not to walk it (it goes
+    through a mob's patrol path), and the walk is then not made ("patrol in the way")."""
     note = trail or (lambda *_a, **_k: None)
     mode_at_start = current["mode"]
     zone = await client.zone_name()
@@ -180,9 +190,14 @@ async def walk(client, xyz, trail=None, doors=()) -> str:
     start, goal = graph.nearest(here), graph.nearest(xyz)
     if flat(graph.v[start], here) > OFF_GRAPH:
         return "off the graph"
-    path = graph.route(start, goal)
+    path = graph.route(start, goal, extra)
     if path is None:
         return "no way there"
+    if check is not None:
+        reason = check(here, [graph.v[i] for i in path] + [xyz])
+        if reason:
+            note("walk_stopped", reason=reason)
+            return "patrol in the way"
     blocked = 0
     for index in path + [None]:
         if current["mode"] != mode_at_start:
@@ -200,6 +215,16 @@ async def walk(client, xyz, trail=None, doors=()) -> str:
         if any(_segment_distance(here.x, here.y, point.x, point.y, dx, dy) < clearance for dx, dy, clearance in doors):
             note("walk_stopped", reason="a door is in the way")
             return "door in the way"
+        if look is not None:
+            waited = 0.0
+            pause = await look(here, point)
+            while pause > 0 and waited < LOOK_MOST:
+                await asyncio.sleep(pause)
+                waited += pause
+                if await client.in_battle() or await client.is_loading() or await client.zone_name() != zone:
+                    return "interrupted"
+                here = await client.body.position()
+                pause = await look(here, point)
         note("walk", start=f"({here.x:.0f},{here.y:.0f})", to=f"({point.x:.0f},{point.y:.0f})")
         await client.goto(point.x, point.y)
         if await client.in_battle() or await client.is_loading() or await client.zone_name() != zone:

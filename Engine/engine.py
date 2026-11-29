@@ -62,6 +62,7 @@ import traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bootstrap  # noqa: E402,F401
 import mac_adapter  # noqa: E402,F401
+import patrols  # noqa: E402
 import lifecycle  # noqa: E402
 import autologin  # noqa: E402
 import screen_watch  # noqa: E402
@@ -2702,6 +2703,20 @@ def mid_dungeon(zone) -> bool:
     return bool(zone) and (INSIDE.holds(zone) or team_instance(zone))
 
 
+def fight_wanted():
+    """What the quest step wants fought, from its live objective ("Flame Guardian" for "Defeat
+    Flame Guardian in Palace of Fire (0 of 3)"), or None."""
+    return patrols.fight_target(state.get("quest_objective") or "", phrases.DEFEAT)
+
+
+# Moves keep clear of the mobs and their patrol paths (mac_adapter.avoiding_mobs), except in a
+# dungeon, whose guards are fought; on a "Defeat <X>" step, X's mobs are not avoided, every other
+# mob is (the user, 2026-11-29: "unless he needs the monster for a quest or something", "he
+# should know when he needs the fight vs an unnecessary one").
+mac_adapter.mid_dungeon = mid_dungeon
+mac_adapter.fight_wanted = fight_wanted
+
+
 async def kept_in_dungeon(client, what, zone=None) -> bool:
     """True when `what` (the dorm, the hub key, a relog, a world trip, a potion trip...) would take
     him out of the dungeon he is in, and so is not done. The user, 2026-11-29: "do not leave mid
@@ -3863,7 +3878,9 @@ async def combat_loop(client):
                 # For a defeat: where the duel was, and whether it was inside and with a team.
                 before.update(at=await position_of(client), inside=await inside_reason(client, before["zone"]),
                               teamed=team_instance(before["zone"]))
-            emit("combat_start", health=await client.stats.current_hitpoints(), position=str(await client.body.position()))
+            duel_at = await client.body.position()
+            emit("combat_start", health=await client.stats.current_hitpoints(), position=str(duel_at),
+                 **mac_adapter.duel_note(before["zone"], duel_at))
             battle = make_battle(client)
             report = asyncio.create_task(report_combat_reads(client))
             timeline = asyncio.create_task(card_timeline(client)) if CARD_TIMELINE else None

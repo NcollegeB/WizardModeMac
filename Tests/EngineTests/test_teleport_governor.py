@@ -14,6 +14,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "Engine"))
+import patrols  # noqa: E402
 import teleport_governor as gov  # noqa: E402
 import travel  # noqa: E402
 
@@ -56,6 +57,8 @@ class World:
         self.walking_works = True
         self.walk_outcome = "arrived"   # what a walk along the graph comes to when it does not work
         self.jumps, self.walks, self.steps, self.lines, self.walked_in = [], [], [], [], []
+        self.avoided = []               # what each walk was asked to keep clear of (None: nothing)
+        self.refuse_patrol_walks = True   # as mac_adapter: a straight walk through a patrol path is not made
 
     # -- the hands ----------------------------------------------------------------------
     def now(self):
@@ -96,8 +99,13 @@ class World:
             self.here = P(xyz.x, xyz.y, xyz.z)
         return self.walking_works
 
-    async def walk(self, xyz, avoid_doors):
+    async def walk(self, xyz, avoid_doors, avoid=None):
         self.walks.append((self.t, gov.flat(self.here, xyz), avoid_doors))
+        self.avoided.append(avoid)
+        if avoid is not None and self.refuse_patrol_walks:
+            room = gov.crosses_patrols(self.here, [P(xyz.x, xyz.y, xyz.z)], avoid)
+            if room is not None:
+                return "patrol in the way"
         if self.walking_works:
             self.t += gov.flat(self.here, xyz) / 500
             self.here = P(xyz.x, xyz.y, xyz.z)
@@ -1365,8 +1373,10 @@ class NeverPastTheTarget(unittest.IsolatedAsyncioTestCase):
         await w.go(P(800, 0), mode="jump")
         self.assertEqual(w.jumps[-1][3].x, 800, "nearer than short_from: onto it")
         w = settled(World(zone_map=line_map(length=20000, spacing=100)))
-        await w.go(P(9000, 0, 800), mode="jump")
-        self.assertEqual((w.jumps[0][3].x, w.jumps[0][3].z), (9000, 800), "high above the paths: onto it")
+        self.assertTrue(await arrive(w, P(9000, 0, 800)))
+        # A long jump onto another level is not made (level_change, 2026-11-29): he jumps to the
+        # route point on his own level under it, then the short lift onto the ledge.
+        self.assertEqual([(j[3].x, j[3].z) for j in w.jumps], [(9000, 0), (9000, 800)], "his level first, then onto it")
         self.assertEqual(w.walks, [])
 
     async def test_a_refused_landing_is_a_refused_jump(self):
@@ -1384,6 +1394,381 @@ class NeverPastTheTarget(unittest.IsolatedAsyncioTestCase):
         street.landed = []
         hop = gov.plan_hop(P(0, 0), P(20000, 0), street, 5100)
         self.assertEqual((hop.x, hop.y), (5000, 0))
+
+
+async def arrive(w, target, mode="jump", most=10):
+    """Moves to target the way questing makes them: one go() after another (Teleport mode makes
+    one jump per move), until he is there or `most` moves were made."""
+    for _ in range(most):
+        await w.go(target, mode=mode)
+        if gov.flat(w.here, target) < 50 and abs(w.here.z - target.z) < 50:
+            return True
+    return False
+
+
+def two_floor_map():
+    """A street at z -610 along y from -15,000 to -22,000, whose route climbs to a floor at z 0
+    over its last stretch (Krokotopia's Chamber of Fire, 2026-11-29)."""
+    vertices = [P(-7400, -15000 - i * 500, -610) for i in range(11)]            # -15,000 .. -20,000, low floor
+    vertices += [P(-7400, -20000 - i * 500, -610 + i * 152.5) for i in range(1, 5)]  # a stair up to z 0
+    vertices += [P(-6500, -22000, 0)]
+    return gov.ZoneMap(vertices, travel.Graph(vertices, [(i, i + 1) for i in range(len(vertices) - 1)]))
+
+
+class EveryLandingChecked(unittest.IsolatedAsyncioTestCase):
+    """2026-11-29 03:22-03:23Z, Chamber of Fire: a 6,307-unit jump climbing 613 units was pulled
+    back, then a hop climbing 609 "landed", the client logged "CAMERA BUG: CAMERA DISTANCE IS
+    HUGE" and was lost. No teleport longer than level_near lands more than level_change above or
+    below him now; the farthest route point on his level is used, and the climb is walked."""
+
+    def test_the_route_point_on_his_level(self):
+        zone_map = two_floor_map()
+        hop = gov.same_level_hop(P(-7400, -15000, -610), P(-6500, -22000, 0), zone_map, 10000)
+        self.assertIsNotNone(hop)
+        self.assertLessEqual(abs(hop.z + 610), gov.limit("level_change"))
+        self.assertGreater(-hop.y, 19000, "as far along as his level goes")
+
+    async def test_a_jump_onto_the_upper_floor_goes_to_his_level_then_walks(self):
+        w = settled(World(at=P(-7400, -15000, -610), zone_map=two_floor_map()))
+        self.assertTrue(await arrive(w, P(-6500, -22000, 0)))
+        for _, length, start, point in w.jumps:
+            self.assertFalse(length > gov.limit("level_near") and abs(point.z - start.z) > gov.limit("level_change"),
+                             f"a long teleport onto another level: {start} -> {point}")
+        self.assertTrue(w.walks, "the climb is walked")
+
+    async def test_short_hops_mode_never_hops_onto_another_floor(self):
+        w = settled(World(at=P(-7400, -15000, -610), zone_map=two_floor_map()))
+        await w.go(P(-6500, -22000, 0), mode="hops")
+        here = P(-7400, -15000, -610)
+        for _, _, _, point in w.jumps:
+            self.assertFalse(gov.flat(here, point) > gov.limit("level_near") and abs(point.z - here.z) > gov.limit("level_change"))
+            here = point
+
+    def test_the_last_stretch_is_walked_not_hopped(self):
+        ledger = gov.Ledger()
+        ledger.see_zone(STREET, 0.0)
+        attempt = gov.Attempt(zone=STREET, zone_map=line_map())
+        step = gov.choose(facts(), P(3000, 0), "move", "hops", ledger, 1000.0, attempt)
+        self.assertEqual((step.kind, step.reason), (gov.WALK, "the last stretch is walked, not hopped"))
+        done = gov.Attempt(zone=STREET, zone_map=line_map(), walk="arrived")
+        self.assertEqual(gov.choose(facts(), P(3000, 0), "move", "hops", ledger, 1000.0, done).kind, gov.DONE)
+        far = gov.choose(facts(), P(8000, 0), "move", "hops", ledger, 1000.0, gov.Attempt(zone=STREET, zone_map=line_map()))
+        self.assertEqual(far.kind, gov.HOP, "farther out, hops as before")
+
+
+def low_climb_high_map():
+    """40,000 units of street: z 0 to x 12,000, a climb to z 2,500 over 2,000 units, then the
+    upper street to x 40,000 (the 2026-11-29 03:50-03:58Z trip in Krokotopia, simplified)."""
+    vertices = [P(x, 0, 0) for x in range(0, 12001, 500)]
+    vertices += [P(12000 + i * 250, 0, i * 312.5) for i in range(1, 9)]
+    vertices += [P(x, 0, 2500) for x in range(14500, 40001, 500)]
+    return gov.ZoneMap(vertices, travel.Graph(vertices, [(i, i + 1) for i in range(len(vertices) - 1)]))
+
+
+class ClimbsOnTheWay(unittest.IsolatedAsyncioTestCase):
+    async def test_teleport_mode_makes_one_jump_per_move(self):
+        # 2026-11-29 04:18Z: five same-level hops 6 s apart in Teleport mode.
+        w = settled(World(zone_map=low_climb_high_map()))
+        await arrive(w, P(30000, 0, 2500))
+        long_ones = [t for t, length, _, _ in w.jumps if length > gov.limit("long_jump")]
+        for before, after in zip(long_ones, long_ones[1:]):
+            self.assertGreaterEqual(after - before, gov.limit("long_jump_every") - 1, "long jumps a long-jump minute apart, not a chain")
+        times = [t for t, _, _, _ in w.jumps]
+        for i in range(len(times) - 2):
+            self.assertGreater(times[i + 2] - times[i], gov.limit("budget_window") - 1, "at most two teleports in 30 s")
+
+    """2026-11-29 03:50-03:58Z: hops of 1,100 units climbing 700 each, a 15,659-unit hop chosen
+    by the level check, and a change of level 20,000 units away walked the whole way."""
+
+    async def test_no_hop_climbs_and_none_is_longer_than_a_jump(self):
+        w = settled(World(zone_map=low_climb_high_map()))
+        await arrive(w, P(30000, 0, 2500))
+        for _, length, start, point in w.jumps:
+            self.assertLessEqual(length, gov.limit("jump_reach") + 1, f"too long: {start} -> {point}")
+            if length > gov.limit("level_near"):
+                self.assertLessEqual(abs(point.z - start.z), gov.limit("level_change"), f"climbed: {start} -> {point}")
+
+    async def test_only_the_climb_is_walked(self):
+        w = settled(World(zone_map=low_climb_high_map()))
+        self.assertTrue(await arrive(w, P(30000, 0, 2500)))
+        self.assertTrue(w.walks, "the climb is walked")
+        self.assertLessEqual(w.walks[0][1], gov.limit("climb_walk"), "only the climb, not the 18,000 units to the target")
+        self.assertEqual((w.here.x, w.here.z), (30000, 2500), "and the move went on to the target")
+
+
+class BlockedClimb(unittest.IsolatedAsyncioTestCase):
+    """2026-11-29 04:55Z, the Chamber of Fire's ramp: each climb walk stopped 160-190 units short,
+    counted as arrived, and he went back and forth between two points."""
+
+    async def test_a_climb_that_stops_short_is_blocked_and_jumped_once(self):
+        w = settled(World(zone_map=low_climb_high_map(), at=P(12000, 0, 0)))
+        real_walk = w.walk
+
+        async def short_walk(xyz, avoid_doors):
+            w.walks.append((w.t, gov.flat(w.here, xyz), avoid_doors))
+            span = gov.flat(w.here, xyz)
+            part = max(0.0, (span - 180) / span) if span else 0.0
+            w.here = P(w.here.x + (xyz.x - w.here.x) * part, w.here.y, w.here.z + (xyz.z - w.here.z) * part * 0.5)
+            w.t += span / 500
+            return "arrived"   # what the walker reported on the ramp
+
+        w.walk = short_walk
+        await w.go(P(30000, 0, 2500), mode="jump")
+        self.assertLessEqual(len(w.walks), 1, "no back and forth: one walk, then it is blocked")
+        self.assertTrue(any(kind == "climb_blocked" for _, kind, _ in w.lines))
+        if w.jumps:
+            _, length, start, point = w.jumps[-1]
+            self.assertLessEqual(length, gov.limit("climb_jump") + 1)
+            self.assertLessEqual(abs(point.z - start.z), gov.limit("climb_jump_rise") + 1)
+        w.walk = real_walk
+
+
+class GentleRamp(unittest.IsolatedAsyncioTestCase):
+    """2026-11-29 05:14Z: up the Chamber of Fire's ramp, the level check made jumps of about 500
+    units every 8 to 22 s. A ramp that climbs a little at every point is walked."""
+
+    async def test_a_ramp_is_walked_not_jumped_in_short_steps(self):
+        vertices = [P(i * 500, 0, i * 120) for i in range(41)]   # 20,000 units rising 4,800
+        zone_map = gov.ZoneMap(vertices, travel.Graph(vertices, [(i, i + 1) for i in range(len(vertices) - 1)]))
+        w = settled(World(zone_map=zone_map))
+        await arrive(w, P(20000, 0, 4800))
+        short = [length for _, length, _, _ in w.jumps if 300 < length < gov.limit("level_near")]
+        self.assertEqual(short, [], "no short jumps up the ramp")
+        self.assertTrue(w.walks)
+
+
+class WalkWhileHolding(unittest.IsolatedAsyncioTestCase):
+    """2026-11-29: the long-jump holds (30-45 s) were most of the travel time. While one runs he
+    walks the route on his level, only where no mob stands within mob_clear of the way. On by
+    default since the user's yes that night ("sure ... yeah I like that idea")."""
+
+    async def test_on_by_default_and_can_be_turned_off(self):
+        self.assertEqual(gov.limit("hold_walk_from"), 10.0)
+        self.assertEqual(gov.limit("mob_clear"), 2000.0, "the user's pick: \"keep it to be 2000\"")
+        gov.set_limit("hold_walk_from", 1e9)
+        self.addCleanup(gov.set_limit, "hold_walk_from", 10.0)
+        w = self.world([])
+        await arrive(w, P(30000, 0))
+        self.assertFalse(any(kind == "walked_while_holding" for _, kind, _ in w.lines))
+
+    def world(self, mobs):
+        w = settled(World())
+        w.mob_spots = mobs
+
+        async def mobs_now():
+            return list(w.mob_spots)
+
+        w.mobs = mobs_now
+        return w
+
+    async def test_a_clear_route_is_walked_while_the_long_jump_minute_runs(self):
+        w = self.world([])
+        await arrive(w, P(30000, 0))
+        self.assertTrue(any(kind == "walked_while_holding" for _, kind, _ in w.lines), "walked during a hold")
+
+    async def test_not_past_mobs(self):
+        w = self.world([(x, 300.0, 0.0) for x in range(2000, 30001, 2000)])   # mobs all along the street
+        await arrive(w, P(30000, 0))
+        self.assertFalse(any(kind == "walked_while_holding" for _, kind, _ in w.lines), "mobs near the way: he waits")
+
+    def test_the_walk_point(self):
+        zone_map = line_map()
+        point = gov.hold_walk_point(P(0, 0), P(30000, 0), zone_map, 40.0, [])
+        self.assertIsNotNone(point)
+        self.assertLessEqual(point.x, 40.0 * gov.limit("hold_walk_speed") + 1)
+        self.assertIsNone(gov.hold_walk_point(P(0, 0), P(30000, 0), zone_map, 5.0, []), "a short hold is waited")
+        self.assertIsNone(gov.hold_walk_point(P(0, 0), P(30000, 0), zone_map, 40.0, [(100.0, 100.0, 0.0)]), "a mob beside him")
+
+
+class LandingsOffMobs(unittest.IsolatedAsyncioTestCase):
+    """The user, 2026-11-29: avoid the mobs. A hop's spot with a mob beside it is moved to the
+    nearest walkable point clear of every mob."""
+
+    def test_the_spot_moves_off_a_mob(self):
+        zone_map = line_map(length=20000, spacing=250)
+        here, point, target = P(0, 0), P(5000, 0), P(15000, 0)
+        move = gov.limit("hop_mob_move")
+        moved = gov.clear_landing(here, point, target, zone_map, [(5000.0, 200.0, 0.0)], lambda v: True, move)
+        self.assertGreater(math.hypot(moved.x - 5000, moved.y - 200), gov.limit("landing_mob_clear"))
+        self.assertLessEqual(gov.flat(moved, point), move)
+        self.assertIs(gov.clear_landing(here, point, target, zone_map, [], lambda v: True), point, "no mobs: as planned")
+
+    async def test_a_hop_lands_clear_of_mobs(self):
+        w = settled(World(zone_map=line_map(length=40000, spacing=250)))
+        w.mob_spots = [(10000.0, 100.0, 0.0)]
+
+        async def mobs_now():
+            return list(w.mob_spots)
+
+        w.mobs = mobs_now
+        await w.go(P(30000, 0), mode="jump")
+        for _, _, _, point in w.jumps:
+            if gov.flat(point, P(30000, 0)) > 100:   # not the jump onto the target itself
+                self.assertGreater(math.hypot(point.x - 10000, point.y - 100), gov.limit("landing_mob_clear"))
+
+
+def patrolled(w, mobs):
+    """w with mobs whose spots `mobs(t)` gives as [(key, x, y, z)], read through hands.mobs and
+    hands.danger as mac_adapter reads them: each read goes into a patrols.Patrols."""
+    tracker = patrols.Patrols()
+
+    async def read():
+        seen = mobs(w.t)
+        tracker.see(w.zone, w.t, seen, (w.here.x, w.here.y, w.here.z))
+        return [(x, y, z) for _key, x, y, z in seen]
+
+    def danger(zone, target, paths=True, moving=False):
+        return tracker.danger(zone, w.t, spare=(target.x, target.y), spare_radius=gov.limit("target_mob_room"),
+                              paths=paths, moving=moving)
+
+    w.mobs, w.danger, w.tracker = read, danger, tracker
+    return w
+
+
+async def watch_for(w, seconds, every=3.0):
+    """The mobs read every few seconds for a while before the move, as earlier moves read them."""
+    end = w.t + seconds
+    while w.t < end:
+        await w.mobs()
+        w.t += every
+
+
+def ladder_map():
+    """Two streets 6,000 apart (y=0 and y=6,000) from x=0 to x=20,000, joined at both ends."""
+    low = [P(x, 0) for x in range(0, 20001, 500)]
+    high = [P(x, 6000) for x in range(0, 20001, 500)]
+    left = [P(0, y) for y in range(500, 6000, 500)]
+    right = [P(20000, y) for y in range(500, 6000, 500)]
+    vertices = low + high + left + right
+    index = {(v.x, v.y): i for i, v in enumerate(vertices)}
+    edges = []
+    for street in (low, high):
+        edges += [(index[(a.x, a.y)], index[(b.x, b.y)]) for a, b in zip(street, street[1:])]
+    for x, side in ((0, left), (20000, right)):
+        column = [P(x, 0)] + side + [P(x, 6000)]
+        edges += [(index[(a.x, a.y)], index[(b.x, b.y)]) for a, b in zip(column, column[1:])]
+    return gov.ZoneMap(vertices, travel.Graph(vertices, edges))
+
+
+def crossing(x, low=-3000.0, high=3000.0, speed=200.0, key="golem"):
+    """A mob walking back and forth across the street along x=`x`, from y=low to y=high."""
+    span = high - low
+
+    def mobs(t):
+        walked = (t * speed) % (2 * span)
+        y = low + (walked if walked <= span else 2 * span - walked)
+        return [(key, x, y, 0.0)]
+    return mobs
+
+
+class NeverThroughAPatrolPath(unittest.IsolatedAsyncioTestCase):
+    """The user, 2026-11-29: "As long as he isn't walking in paths of monsters which should be a no
+    no unless he needs the monster for a quest or something" "just avoid those at all costs"."""
+
+    def test_a_way_through_a_path_is_found_out(self):
+        beat = patrols.Danger([(5000.0, y) for y in range(-3000, 3001, 250)])
+        way = [P(x, 0) for x in range(500, 10001, 500)]
+        self.assertIsNotNone(gov.crosses_patrols(P(0, 0), way, beat))
+        self.assertIsNone(gov.crosses_patrols(P(0, 0), way[:4], beat), "the way stops 3,000 short of it")
+        beside_him = patrols.Danger([(200.0, 300.0)])
+        self.assertIsNone(gov.crosses_patrols(P(0, 0), [P(400, 0)], beside_him), "leaving where he stands")
+        self.assertIsNotNone(gov.crosses_patrols(P(0, 0), [P(400, 0), P(2000, 0)], beside_him))
+
+    def test_a_hold_walk_goes_around_a_patrol(self):
+        zone_map = ladder_map()
+        beat = patrols.Danger([(x, 0.0) for x in range(8000, 12001, 250)])   # a beat on the low street
+        point = gov.hold_walk_point(P(0, 0), P(20000, 0), zone_map, 40.0, beat)
+        self.assertIsNotNone(point)
+        self.assertEqual(point.y, 6000, "along the high street, around the beat")
+        self.assertGreater(beat.clearance((point.x, point.y)), gov.limit("mob_clear"))
+
+    def test_a_hold_walk_stops_short_of_a_patrol_it_cannot_go_around(self):
+        zone_map = line_map()
+        beat = patrols.Danger([(6000.0, y) for y in range(-3000, 3001, 250)])   # across the only street
+        point = gov.hold_walk_point(P(0, 0), P(30000, 0), zone_map, 40.0, beat)
+        self.assertIsNotNone(point)
+        self.assertLessEqual(point.x, 6000 - gov.limit("mob_clear"), "stops clear of it, never through")
+
+    async def test_the_last_stretch_is_not_walked_through_a_path(self):
+        w = patrolled(settled(World()), crossing(2000.0))
+        await watch_for(w, 45)
+        target = P(3200, 0)
+        await arrive(w, target, mode="hops")
+        self.assertTrue(w.walks, "a walk was asked for...")
+        self.assertTrue(all(a is not None for a in w.avoided), "...asked to keep clear of the patrol...")
+        self.assertTrue(w.jumps, "...and refused: the move went on by jumps")
+        self.assertLess(gov.flat(w.here, target), 50, "and got there")
+
+
+class LandingsOffPatrolPaths(unittest.IsolatedAsyncioTestCase):
+    """The user, 2026-11-29: "and then after jumping make sure hes not in line with the parth"."""
+
+    async def test_a_hop_does_not_land_on_a_patrol_path(self):
+        w = patrolled(settled(World(zone_map=line_map(length=40000, spacing=250))), crossing(9500.0))
+        await watch_for(w, 60)
+        w.ledger = gov.Ledger()
+        settled(w)
+        await w.go(P(30000, 0), mode="jump")
+        hops = [point for _, _, _, point in w.jumps if gov.flat(point, P(30000, 0)) > gov.limit("target_mob_room")]
+        self.assertTrue(hops)
+        for point in hops:
+            self.assertGreater(abs(point.x - 9500.0), gov.limit("landing_mob_clear") - 1, "clear of the beat")
+        self.assertIn("landing_off_mobs", w.kinds())
+
+    async def test_not_in_line_with_where_a_mob_heads(self):
+        def heading_east(t):
+            return [("golem", 4000.0 + 150.0 * t, 1500.0, 0.0)]   # walks east along y=1,500
+        tracker = patrols.Patrols()
+        for t in (0.0, 3.0, 6.0):
+            tracker.see("Z", t, heading_east(t))
+        ahead = tracker.danger("Z", 6.0, paths=False)
+        x_now = 4000.0 + 150.0 * 6
+        self.assertLess(ahead.clearance((x_now + 1400.0, 1500.0)), 200, "the way it heads is in its line")
+        zone_map = line_map(length=40000, spacing=250)
+        planned = P(x_now + 1200.0, 0)
+        point, how, room_now, _paths = gov.landing_off_mobs(P(0, 0), planned, P(30000, 0), zone_map, ahead,
+                                                            lambda v: True, gov.limit("hop_mob_move"), ahead)
+        self.assertEqual(how, "moved")
+        self.assertGreater(room_now, gov.limit("landing_mob_clear"))
+
+    async def test_a_landing_waits_for_a_walking_mob_to_move_off(self):
+        def walking_north(t):   # across the street at x=8,700, where every landing within reach is
+            return [("golem", 8700.0, -2200.0 + 200.0 * (t - start), 0.0)]
+        w = settled(World(zone_map=line_map(length=40000, spacing=250)))
+        start = w.t
+        patrolled(w, walking_north)
+        await w.mobs()
+        w.t += 3.0
+        await w.go(P(30000, 0), mode="jump")
+        self.assertIn("landing_waits_for_mobs", w.kinds(), "every landing had the mob on it or ahead of it")
+        hop_at, _length, _start, point = w.jumps[0]
+        mob = (8700.0, -2200.0 + 200.0 * (hop_at - start))
+        self.assertGreater(math.hypot(point.x - mob[0], point.y - mob[1]), gov.limit("landing_mob_clear"),
+                           "it jumped once the mob had moved off")
+        waited = [data for _, kind, data in w.lines if kind == "landing_off_mobs"][0]["waited"]
+        self.assertGreater(waited, 0)
+        self.assertLessEqual(waited, gov.limit("patrol_wait_most"))
+
+
+class NotInDungeonsOrFights(unittest.IsolatedAsyncioTestCase):
+    """In a dungeon its guards are fought, and a "Defeat" step wants a fight: no mob is avoided
+    (mac_adapter.avoiding_mobs)."""
+
+    async def test_no_mob_is_avoided(self):
+        w = patrolled(settled(World(zone_map=line_map(length=40000, spacing=250))), crossing(9500.0))
+        await watch_for(w, 60)
+        reads = []
+        real = w.mobs
+
+        async def counted():
+            reads.append(w.t)
+            return await real()
+        w.mobs = counted
+        w.avoiding = lambda zone: False
+        await w.go(P(30000, 0), mode="jump")
+        self.assertEqual(reads, [], "the mobs are not even read")
+        self.assertNotIn("landing_off_mobs", w.kinds())
+        self.assertTrue(all(a is None for a in w.avoided))
 
 
 if __name__ == "__main__":

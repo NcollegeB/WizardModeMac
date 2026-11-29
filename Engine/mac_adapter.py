@@ -395,6 +395,7 @@ from wizwalker.client import Client
 
 import last_resort
 import lifecycle
+import patrols
 import teleport_governor
 import travel
 
@@ -956,6 +957,63 @@ Client.send_key = _send_key_recorded
 
 _walking = {"on": False}
 
+# The mobs' patrol paths, from every read of them during a move (patrols.py). The user,
+# 2026-11-29: "I thought we were mapping enenmy paths" "and going around them".
+PATROLS = patrols.Patrols()
+_mob_reads = {"zone": None, "at": 0.0}
+_mob_names = {}                        # mob key -> [object name, display name], read once per mob
+fight_wanted = lambda: None            # noqa: E731 -- the engine sets its own: what the step wants fought
+mid_dungeon = lambda zone: False       # noqa: E731 -- the engine sets its own (engine.mid_dungeon)
+
+
+def avoiding_mobs(zone) -> bool:
+    """Whether moves keep clear of the mobs and their patrol paths: everywhere but in a dungeon,
+    whose guards are fought, as before."""
+    try:
+        return not mid_dungeon(zone)
+    except Exception:
+        return True
+
+
+def wanted_mobs():
+    """On a "Defeat <X>" step, the test that tells X's mobs (by their names) from the rest: those are
+    not avoided, every other mob is (the user, 2026-11-29: "he should know when he needs the fight
+    vs an unnecessary one"). None on any other step."""
+    with contextlib.suppress(Exception):
+        wanted = fight_wanted()
+        if wanted:
+            return lambda names: patrols.named(wanted, names)
+    return None
+
+
+async def _mob_names_of(client, mob):
+    """[object name, display name] of a mob, as far as they can be read."""
+    names = []
+    with contextlib.suppress(Exception):
+        template = await mob.object_template()
+        names.append(str(await template.object_name()))
+        with contextlib.suppress(Exception):
+            names.append(await client.cache_handler.get_langcode_name(await template.display_name()))
+    return names
+
+
+def duel_note(zone, duel_at) -> dict:
+    """For combat_start: where he stood at the last read of the mobs before the duel, the nearest
+    mob then, how long before, and how far from that spot the duel began (how far mobs pull him
+    in, which mob_clear has to beat)."""
+    with contextlib.suppress(Exception):
+        seen = PATROLS.before_duel(zone, time.time())
+        if seen is not None:
+            me, nearest, ago = seen
+            return {"stood_at": f"({me[0]:.0f},{me[1]:.0f})", "nearest_mob": None if nearest == float("inf") else round(nearest),
+                    "mobs_read_s_before": round(ago, 1), "pulled_from": round(travel.flat(duel_at, _Point(*me)))}
+    return {}
+
+
+class _Point:
+    def __init__(self, x, y, z=0.0):
+        self.x, self.y, self.z = x, y, z
+
 
 # Every move, key and click asks lifecycle.gate first. A trip the navigator was on kept
 # teleporting after the engine had stopped and closed (2026-11-26 07:25Z: teleports 2 and 8 s
@@ -1022,6 +1080,88 @@ class _Hands:
     def landed_spot(zone, xyz):
         remember_landing(zone, xyz)
 
+    async def mobs(self):
+        """Where the mobs of his zone stand, as (x, y, z); [] when they cannot be read. Every read
+        also goes into PATROLS, the zone's patrol paths."""
+        started, spots, seen = time.monotonic(), [], []
+        zone = me = None
+        with contextlib.suppress(Exception):
+            zone = await self.client.zone_name()
+            at = await self.client.body.position()
+            me = (at.x, at.y, at.z)
+        if zone != _mob_reads["zone"]:
+            _mob_names.clear()   # a key is a memory address: in another zone it may be another mob
+        named = {}
+        with contextlib.suppress(Exception):
+            from src.sprinty_client import SprintyClient
+            for mob in await SprintyClient(self.client).get_mobs():
+                with contextlib.suppress(Exception):
+                    at = await mob.location()
+                    spots.append((at.x, at.y, at.z))
+                    key = getattr(mob, "base_address", None) or ("at", round(at.x), round(at.y))
+                    seen.append((key, at.x, at.y, at.z))
+                    if key not in _mob_names:
+                        _mob_names[key] = named[key] = await _mob_names_of(self.client, mob)
+        with contextlib.suppress(Exception):
+            PATROLS.see(zone, time.time(), seen, me, names=named)
+        took = time.monotonic() - started
+        _mob_reads["at"] = time.monotonic()
+        if zone != _mob_reads["zone"] or took > 2.0 or named:
+            kinds = sorted({(names[-1] if names else "?") for names in named.values()})
+            trail("mobs_read", zone=zone, count=len(spots), ms=round(took * 1000), new=len(named),
+                  **({"kinds": ",".join(kinds)[:160]} if kinds else {}))
+        _mob_reads["zone"] = zone
+        return spots
+
+    @staticmethod
+    def avoiding(zone):
+        return avoiding_mobs(zone)
+
+    @staticmethod
+    def danger(zone, target, paths=True, moving=False):
+        """What a move keeps clear of (patrols.Danger): the zone's mobs where they stand and head,
+        with `paths` their patrol paths, with `moving` only the walking ones; the ones within
+        target_mob_room of the target and the ones a "Defeat" step wants (wanted_mobs) left out.
+        None when moves avoid no mobs (avoiding_mobs)."""
+        if not avoiding_mobs(zone):
+            return None
+        spare = (target.x, target.y) if target is not None else None
+        return PATROLS.danger(zone, time.time(), spare=spare, spare_radius=teleport_governor.limit("target_mob_room"),
+                              paths=paths, moving=moving, wanted=wanted_mobs())
+
+    def _patrol_look(self, zone, goal):
+        """travel.walk's look: wait while a walking mob is within mob_clear of the way ahead
+        (patrol_wait_ahead of it, from 300 units out), for it to pass; at most patrol_wait_most
+        in one walk. The mobs are read again at most every patrol_sample seconds."""
+        limit = teleport_governor.limit
+        waited = {"s": 0.0, "said": False}
+
+        async def look(here, point):
+            if waited["s"] >= limit("patrol_wait_most"):
+                return 0.0
+            if time.monotonic() - _mob_reads["at"] >= limit("patrol_sample"):
+                await self.mobs()
+            walkers = self.danger(zone, goal, paths=False, moving=True)
+            span = travel.flat(here, point)
+            room = float("inf")
+            if walkers and span > 1:
+                ux, uy = (point.x - here.x) / span, (point.y - here.y) / span
+                out, reach = min(300.0, span), min(span, limit("patrol_wait_ahead"))
+                room = walkers.way_clearance((here.x + ux * out, here.y + uy * out),
+                                             (here.x + ux * reach, here.y + uy * reach), limit("mob_clear"))
+            if room > limit("mob_clear"):
+                if waited["said"]:
+                    trail("patrol_passed", waited=round(waited["s"], 1))
+                    waited["said"] = False
+                return 0.0
+            if not waited["said"]:
+                trail("patrol_wait", at=_short(here), toward=_short(point), mob=round(room))
+                waited["said"] = True
+            waited["s"] += 1.5
+            return 1.5
+
+        return look
+
     async def read(self, target):
         client = self.client
         try:
@@ -1076,9 +1216,10 @@ class _Hands:
             return travel.flat(await self.client.body.position(), xyz) < teleport_governor.limit("step_arrived")
         return False
 
-    async def walk(self, xyz, avoid_doors):
-        """On foot along the zone's graph (travel.walk), once any scene is over. Returns the
-        walk's outcome, "scene" when one kept playing, or "failed"."""
+    async def walk(self, xyz, avoid_doors, avoid=None):
+        """On foot along the zone's graph (travel.walk), once any scene is over. With `avoid` (a
+        patrols.Danger) the route is steered around it and the walk waits for a patrol to pass.
+        Returns the walk's outcome, "scene" when one kept playing, or "failed"."""
         client = self.client
         try:
             import world_state
@@ -1093,9 +1234,18 @@ class _Hands:
                     for name, (cx, cy, _cz) in zone_volumes.volumes(await client.zone_name()).items():
                         if zone_volumes.is_door_name(name) and ((cx - xyz.x) ** 2 + (cy - xyz.y) ** 2) ** 0.5 > mine:
                             doors.append((cx, cy, clearance))
+            extra = look = check = None
+            if avoid is not None:
+                extra = teleport_governor.route_extra(avoid)
+                look = self._patrol_look(await client.zone_name(), xyz)
+
+                def check(here, points):
+                    room = teleport_governor.crosses_patrols(here, points, avoid)
+                    return None if room is None else f"the way goes {round(room)} units from a mob's patrol path"
             _walking["on"] = True
             try:
-                outcome = await asyncio.wait_for(travel.walk(client, xyz, trail, doors), teleport_governor.limit("walk_most"))
+                outcome = await asyncio.wait_for(travel.walk(client, xyz, trail, doors, extra=extra, look=look, check=check),
+                                                 teleport_governor.limit("walk_most"))
             except asyncio.TimeoutError:
                 outcome = "too slow"
             finally:
