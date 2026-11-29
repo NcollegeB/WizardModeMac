@@ -15,25 +15,28 @@ NOW = 1_000_000.0
 
 
 class TeamUpRulesTest(unittest.TestCase):
-    def test_off_by_default(self):
+    def test_solo_unless_team_up_is_picked(self):
         self.assertFalse(rules.enabled({}))
         self.assertFalse(rules.due({}, None, set(), BOSS, NOW, entering=True))
 
-    def test_after_loss_only_for_the_lost_objective(self):
-        flags = {"teamUpAfterLoss": True}
+    def test_solo_never_queues_not_even_after_a_loss(self):
+        # The user, 2026-11-29: "gotta get rid of team up after a boss loss and instead have it be
+        # a toggle between team up or solo".
+        solo = {"teamUpAlways": False, "teamUpAfterLoss": True}   # an old setting no longer counts
+        self.assertFalse(rules.enabled(solo))
+        self.assertFalse(rules.due(solo, {"objective": BOSS, "at": NOW}, set(), BOSS, NOW, entering=True))
+        self.assertFalse(rules.due(solo, None, set(), BOSS, NOW, entering=True))
+
+    def test_team_up_rematch_only_for_the_lost_objective(self):
+        flags = {"teamUpAlways": True}
+        spent = {rules.objective_key(BOSS), rules.objective_key("Defeat Foulgaze in Olde Town")}   # both tried once
         armed = {"objective": BOSS + "<color;ff0000>", "at": NOW - 60}
-        self.assertTrue(rules.due(flags, armed, set(), BOSS, NOW))
-        self.assertFalse(rules.due(flags, armed, set(), "Defeat Foulgaze in Olde Town", NOW, entering=True))
-        self.assertFalse(rules.due(flags, None, set(), BOSS, NOW, entering=True), "no loss, no Team Up")
+        self.assertTrue(rules.due(flags, armed, spent, BOSS, NOW))
+        self.assertFalse(rules.due(flags, armed, spent, "Defeat Foulgaze in Olde Town", NOW, entering=True))
 
-    def test_after_loss_expires(self):
-        flags = {"teamUpAfterLoss": True}
+    def test_the_rematch_expires(self):
         armed = {"objective": BOSS, "at": NOW - rules.ARMED_FOR - 1}
-        self.assertFalse(rules.due(flags, armed, set(), BOSS, NOW))
-
-    def test_armed_loss_needs_its_option(self):
-        armed = {"objective": BOSS, "at": NOW}
-        self.assertFalse(rules.due({"teamUpAlways": False}, armed, set(), BOSS, NOW))
+        self.assertFalse(rules.due({"teamUpAlways": True}, armed, {rules.objective_key(BOSS)}, BOSS, NOW))
 
     def test_always_first_without_a_loss(self):
         flags = {"teamUpAlways": True}
@@ -51,14 +54,12 @@ class TeamUpRulesTest(unittest.TestCase):
         self.assertFalse(rules.due({"teamUpAlways": True}, None, spent, BOSS + "<color;00ff00>", NOW, entering=True))
         self.assertTrue(rules.due({"teamUpAlways": True}, None, spent, "Defeat Foulgaze in Olde Town", NOW))
 
-    def test_a_loss_after_a_spent_try_still_rearms_with_both_options(self):
-        flags = {"teamUpAlways": True, "teamUpAfterLoss": True}
+    def test_a_loss_after_a_spent_try_still_rearms(self):
         spent = {rules.objective_key(BOSS)}
-        self.assertTrue(rules.due(flags, {"objective": BOSS, "at": NOW}, spent, BOSS, NOW))
+        self.assertTrue(rules.due({"teamUpAlways": True}, {"objective": BOSS, "at": NOW}, spent, BOSS, NOW))
 
     def test_no_objective(self):
-        self.assertFalse(rules.due({"teamUpAlways": True, "teamUpAfterLoss": True}, {"objective": "", "at": NOW},
-                                   set(), "", NOW, entering=True))
+        self.assertFalse(rules.due({"teamUpAlways": True}, {"objective": "", "at": NOW}, set(), "", NOW, entering=True))
 
     def test_objective_key_strips_markup(self):
         self.assertEqual(rules.objective_key("Defeat Foulgaze <image;quest> in Olde Town"), "Defeat Foulgaze")

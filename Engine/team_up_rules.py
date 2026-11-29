@@ -1,13 +1,15 @@
 """When to enter a boss or dungeon entrance through Team Up (pure rules, no game access).
 
-Two options (Team Up is the one exception to playing solo):
+One setting, "Dungeons and bosses": Team Up or Solo (teamUpAlways; Team Up by default). The user,
+2026-11-29: "gotta get rid of team up after a boss loss and instead have it be a toggle between
+team up or solo". The separate after-a-loss option is gone.
 
-- After a loss (teamUpAfterLoss, off by default): once the wizard has lost a duel, the next entrance on the
-  same objective is entered through Team Up, for up to ARMED_FOR seconds.
-- Always first (teamUpAlways, on by default; user 2026-11-26): Team Up is tried first, once per objective,
-  without waiting for a loss. It applies when questing itself enters a sigil (it pressed X),
-  and on the way to a fight ("Defeat ..." objectives) so walk-in entrances are caught too.
-  An objective that only passes an entrance is left alone.
+- Team Up (teamUpAlways on): Team Up is tried first, once per objective, without waiting for a
+  loss. It applies when questing itself enters a sigil (it pressed X), and on the way to a fight
+  ("Defeat ..." objectives) so walk-in entrances are caught too. An objective that only passes an
+  entrance is left alone. A lost duel frees its objective again, and the next entrance on it, for
+  up to ARMED_FOR seconds, is entered through Team Up too (the rematch).
+- Solo (teamUpAlways off): he never queues.
 
 Whether an entrance offers Team Up at all is read from the game (its Team Up button); there
 is no list of bosses here.
@@ -34,7 +36,8 @@ def looks_like_a_fight(objective) -> bool:
 
 
 def enabled(flags) -> bool:
-    return bool(flags.get("teamUpAfterLoss") or flags.get("teamUpAlways"))
+    """Team Up, not Solo, is picked for dungeons and bosses."""
+    return bool(flags.get("teamUpAlways"))
 
 
 def due(flags, armed, spent, objective, now, entering=False) -> bool:
@@ -43,9 +46,8 @@ def due(flags, armed, spent, objective, now, entering=False) -> bool:
     spent holds the objective keys Always mode already had its one try on (queued, no button
     at the entrance, or a duel came first); a loss on an objective takes it out again.
     """
-    if not objective:
-        return False
-    if flags.get("teamUpAfterLoss") and armed_for(armed, objective, now):
-        return True
-    return (bool(flags.get("teamUpAlways")) and objective_key(objective) not in spent
-            and (entering or looks_like_a_fight(objective)))
+    if not objective or not enabled(flags):
+        return False   # Solo: never queued
+    if armed_for(armed, objective, now):
+        return True    # the rematch after a loss
+    return objective_key(objective) not in spent and (entering or looks_like_a_fight(objective))
