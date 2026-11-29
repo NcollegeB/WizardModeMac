@@ -273,6 +273,15 @@ LIMITS = {
                         "rules. On 2026-11-29 (03:52-03:58Z) a change of level 20,000 units away was walked the whole way, "
                         "three times."),
     "climbs_most": Limit(4.0, "climbs", "Climbs walked in one move at most."),
+    "climb_reached": Limit(120.0, "units", "A climb walk that ends farther than this from its point did not get there, whatever "
+                           "the walk reports: on 2026-11-29 (04:55Z) walks up the Chamber of Fire's ramp stopped 160 to 190 "
+                           "units short (walk_blocked), counted as arrived, and he went back and forth between two points "
+                           "for minutes. Such a point is left alone for a while (target_block_seconds)."),
+    "climb_jump": Limit(700.0, "units", "Where walking up a change of level is blocked, one short jump up the route instead: "
+                        "to the farthest route point at most this far, flat..."),
+    "climb_jump_rise": Limit(500.0, "units", "...and at most this much higher or lower. Short climbing jumps along a route "
+                             "landed on 2026-11-29 (03:50-03:52Z, 1,100 units each, about 700 up); the client losses that "
+                             "night came at long ones (2,999 and 3,035 units)."),
     "walk_last": Limit(3500.0, "units", "Outside buildings, no hop is made toward a target this close: the rest is walked "
                        "along the zone's route (the user, 2026-11-29: \"once its like 30-40 he could just walk\", after two "
                        "hops of about 3,000 units lost the client). About 6 s of walking. One jump onto the target, checked "
@@ -590,6 +599,7 @@ class Attempt:
     scene_since: float = None
     steps: int = 0
     climbs: int = 0            # changes of level walked on the way, after which the move goes on (_level_checked)
+    climb_blocked: bool = False   # a climb walk of this move stopped short (climb_reached)
 
 
 @dataclass
@@ -780,7 +790,26 @@ def _hop_walked(step, facts, target, purpose, attempt):
     return step
 
 
-def climb_end(here, target, zone_map):
+def climb_jump_point(here, target, zone_map, blocked=lambda point: False):
+    """The farthest point of the walking route toward target within climb_jump of here, flat,
+    and climb_jump_rise in height, not one that failed lately; None when there is none."""
+    graph = zone_map.graph if zone_map else None
+    if graph is None or not graph.v:
+        return None
+    start, goal = graph.nearest(here, height=True), graph.nearest(target, height=True)
+    path = graph.route(start, goal)
+    best = None
+    for index in path or []:
+        point = graph.v[index]
+        if flat(here, point) > limit("climb_jump"):
+            break
+        if (abs(point.z - here.z) <= limit("climb_jump_rise") and flat(point, target) < flat(here, target)
+                and flat(here, point) > limit("short_step") / 2 and not blocked(point)):
+            best = point
+    return best
+
+
+def climb_end(here, target, zone_map, blocked=lambda point: False):
     """Where a walk up (or down) a change of level ends: the first point of the walking route
     toward target past the point where it leaves his level, once the route stays level again
     for a stretch, at most climb_walk along the route; the target itself when it is that near.
@@ -798,6 +827,8 @@ def climb_end(here, target, zone_map):
         walked += flat(last, point)
         if walked > limit("climb_walk"):
             break
+        if blocked(point):
+            break   # walking there was blocked lately: no further
         if not same_level(here, point):
             left_level = True
         elif left_level:
@@ -843,10 +874,20 @@ def _level_checked(step, facts, target, purpose, attempt, mode="jump", ledger=No
             return Step(JUMP, why, point=hop)
         attempt.been.append(here)
         return Step(HOP, why, point=hop)
+    def failed_lately(point):
+        return ledger is not None and ledger.failures_at(point, now) > 0
+
+    if attempt.climb_blocked:
+        up = climb_jump_point(here, target, attempt.zone_map, failed_lately)
+        if up is not None:
+            return Step(JUMP, "a short jump up the climb (walking was blocked)", point=up)
+        return Step(DONE, "the climb is blocked here")
     if attempt.walk in WALK_ENDED:
         return Step(DONE, "walked")
     if attempt.walk is None and not facts.walking and attempt.climbs < limit("climbs_most"):
-        end = climb_end(here, target, attempt.zone_map) or target
+        end = climb_end(here, target, attempt.zone_map, failed_lately) or target
+        if end is not target and failed_lately(end):
+            end = target
         return Step(WALK, f"a change of level ({rise:+d}) is walked", point=None if end is target else end,
                     avoid_doors=purpose != "door")
     return Step(DONE, "walked as far as walking goes")
@@ -1206,10 +1247,18 @@ async def go(hands, target, yaw=None, purpose="move", mode=None, ledger=None, kw
                 # Up a change of level only (climb_end); then the move goes on by the rules.
                 attempt.climbs += 1
                 outcome = await hands.walk(step.point, step.avoid_doors)
-                attempt.walk = None if outcome == "arrived" else outcome
                 fresh = await hands.read(target)
                 if fresh is None:
                     return result
+                short = flat(fresh.here, step.point) > limit("climb_reached") or not same_level(fresh.here, step.point)
+                if outcome == "arrived" and short:
+                    outcome = "blocked"
+                    hands.trail("climb_blocked", at=_short(fresh.here), to=_short(step.point),
+                                left=round(flat(fresh.here, step.point)))
+                if outcome != "arrived":
+                    ledger.failed(step.point, hands.now())
+                    attempt.climb_blocked = True
+                attempt.walk = None
                 facts = fresh
                 continue
             attempt.walk = await hands.walk(target, step.avoid_doors)

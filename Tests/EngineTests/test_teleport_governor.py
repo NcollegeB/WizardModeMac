@@ -1488,5 +1488,32 @@ class ClimbsOnTheWay(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((w.here.x, w.here.z), (30000, 2500), "and the move went on to the target")
 
 
+class BlockedClimb(unittest.IsolatedAsyncioTestCase):
+    """2026-11-29 04:55Z, the Chamber of Fire's ramp: each climb walk stopped 160-190 units short,
+    counted as arrived, and he went back and forth between two points."""
+
+    async def test_a_climb_that_stops_short_is_blocked_and_jumped_once(self):
+        w = settled(World(zone_map=low_climb_high_map(), at=P(12000, 0, 0)))
+        real_walk = w.walk
+
+        async def short_walk(xyz, avoid_doors):
+            w.walks.append((w.t, gov.flat(w.here, xyz), avoid_doors))
+            span = gov.flat(w.here, xyz)
+            part = max(0.0, (span - 180) / span) if span else 0.0
+            w.here = P(w.here.x + (xyz.x - w.here.x) * part, w.here.y, w.here.z + (xyz.z - w.here.z) * part * 0.5)
+            w.t += span / 500
+            return "arrived"   # what the walker reported on the ramp
+
+        w.walk = short_walk
+        await w.go(P(30000, 0, 2500), mode="jump")
+        self.assertLessEqual(len(w.walks), 1, "no back and forth: one walk, then it is blocked")
+        self.assertTrue(any(kind == "climb_blocked" for _, kind, _ in w.lines))
+        if w.jumps:
+            _, length, start, point = w.jumps[-1]
+            self.assertLessEqual(length, gov.limit("climb_jump") + 1)
+            self.assertLessEqual(abs(point.z - start.z), gov.limit("climb_jump_rise") + 1)
+        w.walk = real_walk
+
+
 if __name__ == "__main__":
     unittest.main()
