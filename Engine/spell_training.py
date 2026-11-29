@@ -1008,11 +1008,19 @@ class Game:
                     # The move to the front of the door did not get him there (the rulebook held or
                     # walked it): a walk "past the door" from anywhere else goes through the walls.
                     # On 2026-11-27 it took him out of the dorm's walls to (-13336,20899) and
-                    # (-22239,35504). The caller tries again.
+                    # (-22239,35504). So no walk past it: the door is taken the way questing takes
+                    # doors (land beside it, walk in). On 2026-11-29 01:24Z the move to the front of
+                    # the Shopping District's door to the Commons ended "no way there" 600 units off,
+                    # the trip gave up, and questing walked through that same door 5 s later.
                     with contextlib.suppress(Exception):
                         import mac_adapter
                         mac_adapter.trail("walk_through_door_skipped", zone=zone_before, reason="not in front of the door")
-                    return zone_before
+                    await self.walk_in_at_door(spot)
+                    here = await self.wait_for_zone_change(zone_before, 12)
+                    if here != zone_before:
+                        await _sleep(2)
+                        break
+                    continue
                 if await self.zone() == zone_before:
                     dx, dy = spot[0] - front[0], spot[1] - front[1]
                     length = (dx * dx + dy * dy) ** 0.5 or 1.0
@@ -1026,6 +1034,22 @@ class Game:
                 await _sleep(2)  # let the new zone settle before anything else moves the wizard
                 break
         return here
+
+    async def walk_in_at_door(self, spot):
+        """Through a door as questing goes through one: the teleport rulebook lands him beside it
+        and walks him in (mac_adapter.walk_last_stretch, purpose "door")."""
+        from wizwalker import XYZ
+        try:
+            import mac_adapter
+        except Exception:  # noqa: BLE001  (a stand-in client in the tests)
+            mac_adapter = None
+        if mac_adapter is not None:
+            mac_adapter.walk_last_stretch = True
+        try:
+            await self.client.teleport(XYZ(float(spot[0]), float(spot[1]), float(spot[2])))
+        finally:
+            if mac_adapter is not None:
+                mac_adapter.walk_last_stretch = False
 
     async def near(self, point) -> bool:
         """He stands where a teleport to `point` lands (the rulebook's landing_missed)."""
