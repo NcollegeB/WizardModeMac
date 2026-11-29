@@ -83,5 +83,20 @@ class Paths(unittest.TestCase):
         self.assertIsNone(adapter.off_paths([], [], XYZ(0.0, 0.0, 0.0)))
 
 
+class TargetOnThePaths(fakes.EngineTestCase):
+    """The rulebook's check that a target is on this zone's map (teleport_governor's off_graph)
+    is measured to the paths too: every trip into the Chamber of Fire on 2026-11-29 ended
+    "stood still for 45 s", the boss's spot lying 2,000 units from both points of its path."""
+
+    def test_a_target_on_the_ramp_top_is_on_the_map(self):
+        adapter = self.mac_adapter
+        import teleport_governor
+        target = XYZ(-18838.0, -17997.0, 2500.0)   # midway along the ramp's top
+        paths = adapter._segments(POINTS, PATHS)
+        self.assertGreater(adapter._off_graph(POINTS, target), teleport_governor.limit("off_graph") * 0.8,
+                           "by the points alone it looks far from the map")
+        self.assertLess(adapter.off_paths(POINTS, paths, target), 50, "on the path it is on the map")
+
+
 if __name__ == "__main__":
     unittest.main()
