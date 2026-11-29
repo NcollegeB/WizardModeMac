@@ -507,11 +507,9 @@ async def health_guard(client) -> bool:
         sprinter = SprintyClient(client)
         wisps = await safe_wisps(sprinter, health, maximum, mana, max_mana)
         emit("health_wisps", count=len(wisps), health=health, mana=mana)
-        for wisp in wisps[:8]:
-            if not await is_free(client):
-                return True
-            await client.teleport(await wisp.location())
-            await asyncio.sleep(0.4)
+        await take_wisps(client, wisps)
+        if not await is_free(client):
+            return True
         if wisps:
             await asyncio.sleep(1)
         health, maximum, mana, max_mana = await vitals(client)
@@ -529,11 +527,7 @@ async def health_guard(client) -> bool:
     wisps = await safe_wisps(sprinter, health, maximum, mana, max_mana)
     if wisps:
         emit("health_wisps", count=len(wisps), health=health, mana=mana)
-        for wisp in wisps[:8]:
-            if not await is_free(client):
-                break
-            await client.teleport(await wisp.location())
-            await asyncio.sleep(0.4)
+        await take_wisps(client, wisps)
         recovery["last_gain"] = now - 3  # give the wisps a moment before trying anything else
         return True
     if health / maximum >= RECOVER_UNTIL and max_mana > 0 and mana / max_mana < MANA_RECOVER_UNTIL:
@@ -583,7 +577,9 @@ async def mana_run(client) -> bool:
     emit("mana_run", mana=mana, max_mana=max_mana, zone=zone)
     sprinter = SprintyClient(client)
     walled = set(walled_zones())   # zones the engine met a membership wall in, as the hunt skips them
-    for target in [zone] + PLACES.wisp_zones(zone_map(zone), zone, "mana", avoid=walled.__contains__, most=MANA_RUN_ZONES):
+    stay = await kept_in_dungeon(client, "mana run", zone)   # this zone's wisps only
+    for target in [zone] + ([] if stay else PLACES.wisp_zones(zone_map(zone), zone, "mana", avoid=walled.__contains__,
+                                                               most=MANA_RUN_ZONES)):
         if state["stop"] is not None or not questing_running():
             return False
         if target != await client.zone_name():
@@ -679,12 +675,42 @@ async def take_mana_wisps(client, sprinter, zone) -> bool:
         if not wisps:
             await asyncio.sleep(10)  # only near mobs now: they move, and wisps come back
             continue
-        spots = sorted([await wisp.location() for wisp in wisps], key=lambda w: w.distance(here))
+        spots = sorted([spot for spot in [await wisp_spot(wisp) for wisp in wisps] if spot is not None],
+                       key=lambda w: w.distance(here))
+        if not spots:
+            await asyncio.sleep(2)   # every one was gone by the time it was read
+            continue
         await client.teleport(spots[0])
         taken += 1
         await asyncio.sleep(1.5)
     emit("mana_run_street_done", zone=zone, mana=mana, wisps=taken)
     return False
+
+
+async def wisp_spot(wisp):
+    """Where a wisp is now, read just before going for it, or None when it is gone: a wisp
+    taken already reads as nowhere or as the map's origin (live, 2026-11-29: the jump to such a
+    wisp in Krokotopia's hub went for the Spiral door room beside the origin)."""
+    with contextlib.suppress(Exception):
+        at = await wisp.location()
+        if at is not None and not teleport_governor.unread(at):
+            return at
+    return None
+
+
+async def take_wisps(client, wisps, most=8) -> int:
+    """Teleport to each wisp still there, in turn, while he is free. Returns how many were gone to."""
+    taken = 0
+    for wisp in wisps[:most]:
+        if not await is_free(client):
+            break
+        at = await wisp_spot(wisp)
+        if at is None:
+            continue
+        await client.teleport(at)
+        taken += 1
+        await asyncio.sleep(0.4)
+    return taken
 
 
 async def safe_wisps(sprinter, health, maximum, mana, max_mana):
@@ -727,9 +753,11 @@ async def note_home(client, why):
 
 async def go_to_dorm(client, health, why="health_go_to_dorm"):
     """The game's own home teleport: out of wherever this is, into a zone with no mobs. Where it
-    lands is home (note_home)."""
+    lands is home (note_home). Never mid-dungeon (kept_in_dungeon)."""
     recovery["dorm_tried"] = time.time()
     zone = await client.zone_name()
+    if await kept_in_dungeon(client, why, zone):
+        return
     emit(why, health=health, zone=zone)
     await click_window_by_path(client, DORM_BUTTON, True)
     for _ in range(40):
@@ -745,6 +773,8 @@ async def go_to_hub(client, health):
     remembered as the place to rest in that world (places.py)."""
     recovery["dorm_tried"] = time.time()
     zone = await client.zone_name()
+    if await kept_in_dungeon(client, "hub", zone):
+        return
     emit("health_go_to_hub", health=health, zone=zone)
     await client.send_key(GO_HUB_KEY, 0.1)
     for _ in range(40):
@@ -873,6 +903,13 @@ async def take_last_resort(client, why, sign="off_map"):
     meanwhile; when the hold ends, questing plans from where he is."""
     clock = time.time()
     zone = await client.zone_name()
+    if await kept_in_dungeon(client, "last resort", zone):
+        # Every way out here (the hub, the dorm, a relog) leaves the dungeon.
+        if clock - LAST_RESORT["told"] > last_resort.RETRY_WINDOW:
+            LAST_RESORT["told"] = clock
+            notify(f"Your wizard looks stuck ({why}) inside a dungeon. The ways out would lose the dungeon, "
+                   "so he stays. He may need a hand.")
+        return False
     world = worlds.world_of(zone)
     rungs = last_resort.left_to_try(LAST_RESORT["history"],
                                     last_resort.ladder(sign, at_home(zone), bool(PLACES.home_in(world)) or not world), clock)
@@ -1035,7 +1072,8 @@ async def guarded_auto_quest_solo(self, *args_, **kwargs):
     if at_home(await self.client.zone_name()):
         await leave_dorm(self.client)
         return
-    if state.pop("reset_position", False) and await is_free(self.client):
+    if (state.pop("reset_position", False) and await is_free(self.client)
+            and not await kept_in_dungeon(self.client, "restart from the dorm")):
         # Second restart on the same objective: go home (the world's hub outside Wizard
         # City) and come back out, so the next attempt does not start from the spot that
         # led nowhere.
@@ -2238,6 +2276,8 @@ POTION_HUB = next(iter(places.zones_in(_refill_potions)), None)
 async def bounded_refill_potions(client, mark=False, recall=True, original_zone=None):
     if time.time() < state.get("potions_retry_at", 0):
         return
+    if await kept_in_dungeon(client, "potion trip"):
+        return   # the trip goes home to the vendor
     # A trip that failed for lack of gold is not repeated until there is clearly more gold.
     # The amount is kept in a file so a restart of the engine does not forget it.
     with contextlib.suppress(Exception):
@@ -2621,6 +2661,39 @@ def spiral_door_room(zone) -> bool:
             rooms = set(worlds.spiral_door_zones(navigator_data("uniqueObjectLocations.txt")).values())
         state["spiral_rooms"] = rooms
     return bool(zone) and zone in state["spiral_rooms"]
+
+
+def defeated_lately() -> bool:
+    """A lost duel he has not got back from yet (note_duel_outcome, after_defeat_step)."""
+    return bool(state.get("after_defeat") or recovery.get("after_defeat"))
+
+
+DUNGEON_STAY_SAY_SECONDS = 60   # one dungeon_stay line per way out per minute
+
+
+async def kept_in_dungeon(client, what, zone=None) -> bool:
+    """True when `what` (the dorm, the hub key, a relog, a world trip, a potion trip...) would take
+    him out of the dungeon he is in, and so is not done. The user, 2026-11-29: "do not leave mid
+    dungeon" "never" "unless he dies". After a defeat he may leave; walking out through the
+    dungeon's own exit is never stopped."""
+    with contextlib.suppress(Exception):
+        zone = zone or await client.zone_name()
+    if not zone or not (INSIDE.holds(zone) or team_instance(zone)) or defeated_lately():
+        return False
+    said = state.setdefault("dungeon_stay_said", {})
+    if time.time() - said.get(what, 0) >= DUNGEON_STAY_SAY_SECONDS:
+        said[what] = time.time()
+        emit("dungeon_stay", what=what, zone=zone, why=INSIDE.why if INSIDE.holds(zone) else "team up")
+    return True
+
+
+async def dungeon_key_veto(client, key):
+    """mac_adapter.key_veto: the go-home and go-to-hub keys are not pressed mid-dungeon, whoever
+    presses them (Deimos's questing and wizsprinter's navigator press them too)."""
+    return "mid-dungeon" if await kept_in_dungeon(client, f"key {key}") else None
+
+
+mac_adapter.key_veto = dungeon_key_veto
 
 
 async def zone_size(zone):
@@ -4398,6 +4471,8 @@ async def watch_for_stall(client, now):
                     **{k: facts[k] for k in FACTS_LOGGED if k in facts}, lines=mac_adapter.last_actions())
     action = stuck_policy.escalation(stuck["count"], flags["restartFrozenGame"] and bool(state.get("autoLogin")),
                                      stuck["game_restarts"])
+    if action == "restart_game" and await kept_in_dungeon(client, "game restart", now.get("zone")):
+        action = "give_up"   # a restart of the game leaves the dungeon: the loops restart and the user is told
     if action == "restart_game":
         # Restarting questing, combat and dialogue did not help, so the game itself is closed
         # and automatic login starts it again (the user's "Restart the game" setting).
@@ -5019,6 +5094,8 @@ async def go_back_to_home_world(client) -> bool:
         return bool(home)
     if state.get("world_trip"):
         return True
+    if await kept_in_dungeon(client, "back to the home world"):
+        return True   # after the dungeon
     state["home_return_busy"] = True
     try:
         zone = await client.zone_name()
@@ -5071,6 +5148,8 @@ async def world_trip(client, world):
     zone of that world's Spiral door (wizsprinter's uniqueObjectLocations.txt), the door, the
     world's button on its map ("wbtn" + the world's key, as the game names them) and Teleport.
     Questing waits meanwhile (a hold, holds.py) and comes back on whatever ends the trip."""
+    if await kept_in_dungeon(client, "world trip"):
+        return
     mine = hold_questing("world_trip", detail=world_words(world), task=asyncio.current_task())
     tries = state.setdefault("world_trip_tries", {})
     tries[world] = tries.get(world, 0) + 1
@@ -5545,6 +5624,8 @@ async def hunt_side_quests(client) -> bool:
 
     The book had no Wizard City side quest left (2026-11-26). The user: switch to a new side
     quest, and do every quest in Wizard City, found from the game, not a hard-coded list."""
+    if await kept_in_dungeon(client, "side quest hunt"):
+        return False
     level = await client.stats.reference_level()
     visits = _load_json(NPC_VISITS, {})
     if visits.get("level") != level:

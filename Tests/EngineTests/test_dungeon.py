@@ -620,6 +620,84 @@ class WatchingTheZones(RoomCase):
         self.assertTrue(self.engine.INSIDE.holds(TOWER))
 
 
+class StayingInTheDungeon(RoomCase):
+    """The user, 2026-11-29: "do not leave mid dungeon" "never" "unless he dies"."""
+
+    def setUp(self):
+        super().setUp()
+        self.client_ = self.game()
+        self.engine.INSIDE.enter(TOWER, "team up", outside=STREET)
+
+    def test_the_dorm_and_the_hub_are_not_used_mid_dungeon(self):
+        engine = self.engine
+        with mock.patch.object(engine, "click_window_by_path", mock.AsyncMock()) as click:
+            self.run_async(engine.go_to_dorm(self.client_, 300))
+            self.run_async(engine.go_to_hub(self.client_, 300))
+        click.assert_not_awaited()
+        self.assertEqual(self.room.keys, [], "no Go To Hub key")
+        self.assertEqual(sorted(e["what"] for e in self.events("dungeon_stay")), ["health_go_to_dorm", "hub"])
+
+    def test_after_a_defeat_he_may_leave(self):
+        engine = self.engine
+        engine.recovery["after_defeat"] = True
+        self.addCleanup(engine.recovery.update, after_defeat=False)
+        with mock.patch.object(engine, "click_window_by_path", mock.AsyncMock()) as click:
+            self.run_async(engine.go_to_dorm(self.client_, 300))
+        click.assert_awaited()
+
+    def test_out_of_the_dungeon_nothing_is_kept(self):
+        self.room.zone = STREET
+        self.assertFalse(self.run_async(self.engine.kept_in_dungeon(self.client_, "hub")))
+
+    def test_no_world_trip_potion_trip_or_relog(self):
+        engine = self.engine
+        with mock.patch.object(engine, "hold_questing") as hold, \
+                mock.patch.object(engine, "_refill_potions", mock.AsyncMock()) as refill, \
+                mock.patch.object(engine, "_last_resort_rung", mock.AsyncMock()) as rung:
+            self.run_async(engine.world_trip(self.client_, "Krokotopia"))
+            self.run_async(engine.bounded_refill_potions(self.client_))
+            self.assertFalse(self.run_async(engine.take_last_resort(self.client_, "off the map")))
+        hold.assert_not_called()
+        refill.assert_not_awaited()
+        rung.assert_not_awaited()
+        self.assertIn("inside a dungeon", engine.state["notice"]["text"])
+
+    def test_the_go_home_keys_are_held_back_whoever_presses_them(self):
+        engine, Keycode = self.engine, sys.modules["wizwalker"].Keycode
+        client = self.client()   # the real key wrapper (mac_adapter), as Deimos's questing presses keys
+        client.zone_name = mock.AsyncMock(return_value=TOWER)
+        client.is_loading = mock.AsyncMock(return_value=False)
+        self.run_async(client.send_key(Keycode.END, 0.1))
+        self.run_async(client.send_key(Keycode.HOME, 0.1))
+        self.run_async(client.send_key(Keycode.W, 0.1))
+        sent = [call.args[1].name for call in fakes.calls("Client.send_key")]
+        self.assertEqual(sent, ["W"])
+
+
+class UnreadTargets(RoomCase):
+    """Live, 2026-11-29 (Krokotopia's hub): a wisp already taken read as (0,0,0), the jump to it
+    went for the Spiral door room's entrance beside the origin, and he walked into that room."""
+
+    def test_a_gone_wisp_is_skipped(self):
+        engine, client = self.engine, self.game()
+
+        class Wisp:
+            def __init__(self, at):
+                self.at = at
+
+            async def location(self):
+                return fakes.XYZ(*self.at)
+        taken = self.run_async(engine.take_wisps(client, [Wisp((-3672.0, 4674.0, 1.0)), Wisp((0.0, 0.0, 0.0)),
+                                                          Wisp((-3879.0, 5319.0, 1.0))]))
+        self.assertEqual(taken, 2)
+        self.assertEqual(self.room.jumped, [(-3672, 4674), (-3879, 5319)])
+
+    def test_the_rulebook_never_jumps_to_the_origin(self):
+        import teleport_governor
+        self.assertTrue(teleport_governor.unread(fakes.XYZ(0.0, -0.0, 0.0)))
+        self.assertFalse(teleport_governor.unread(fakes.XYZ(24.0, -93.0, -59.0)), "the Spiral room's door is a real spot")
+
+
 class DungeonBox(RoomCase):
     def test_the_leave_a_dungeon_warning_marks_where_he_is(self):
         client = self.game()

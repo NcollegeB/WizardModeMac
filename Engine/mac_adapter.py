@@ -897,6 +897,10 @@ def seconds_in_zone():
 
 
 before_key = None  # the engine may set an async callback(client, key_name) that runs before every key
+# The engine may set an async callback(client, key_name) -> reason or None for the keys that take
+# him out of where he is: with a reason the key is not pressed (mid-dungeon, the user 2026-11-29).
+key_veto = None
+_LEAVE_KEYS = ("HOME", "END")
 
 _plain_send_key = Client.send_key
 
@@ -923,6 +927,14 @@ async def _send_key_recorded(self, key, seconds: float = 0):
             if wait > 0:
                 trail("zone_change_held", key=name, seconds=round(wait, 1))
                 await asyncio.sleep(wait)
+    if key_veto is not None and name in _LEAVE_KEYS:
+        reason = None
+        with contextlib.suppress(Exception):
+            reason = await key_veto(self, name)
+        if reason:
+            trail("key_held_back", key=name, reason=reason)
+            await asyncio.sleep(0.5)   # a caller pressing it in a loop does not spin
+            return None
     if before_key is not None:
         with contextlib.suppress(Exception):
             await before_key(self, name)
