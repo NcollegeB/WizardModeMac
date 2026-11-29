@@ -3828,6 +3828,33 @@ def step_key(objective) -> str:
     return (objective or "").split("<")[0].strip().lower()
 
 
+def goal_matches(goal, objective) -> bool:
+    """True when a quest book entry's goal is the step he is on (the book and the HUD word it
+    alike, give or take the place)."""
+    g, o = step_key(goal), step_key(objective)
+    if not g or not o:
+        return False
+    return g == o or o.startswith(g) or g.startswith(o) or g.split(" in ")[0] == o.split(" in ")[0]
+
+
+def quests_to_drop(read, picked, objective) -> list:
+    """The side quests a switch drops: the one the book marks as tracked, the one the engine
+    picked last, and the one whose goal is the step he was on.
+
+    The book does not always mark the tracked quest. On 2026-11-28 five drops after stalls left
+    no trace, and he went round the same five quests for 10 hours, so the engine's own pick is
+    dropped too. On 2026-11-29 the quest he started the run on ("Say Cheese!", Practice
+    Photomancy) was neither marked nor picked by the engine, so its stall drop named nothing;
+    the step he was on finds it by its goal in the book."""
+    names = [e["name"] for e in read if e.get("active") and not e["main"]]
+    if picked and picked not in names:
+        names.append(picked)
+    for e in read:
+        if not e["main"] and not e.get("finder") and e["name"] not in names and goal_matches(e.get("goal"), objective):
+            names.append(e["name"])
+    return names
+
+
 def given_up_steps() -> list:
     """Side quest steps dropped after stalls. The hunt counted the one just dropped as a new
     quest when the game tracked it again (2026-11-26 10:17Z, "Read The History of Magic")."""
@@ -4641,12 +4668,7 @@ async def _side_quest_instead(client=None, after_wall=False, why=None, keep=Fals
                 # and one the Quest Helper refuses cannot be followed
                 for name in refused:   # cannot be followed: kept
                     WALLED_QUESTS.learn(name, "the Quest Helper would not follow it")
-                tracked = [e["name"] for e in read if e.get("active") and not e["main"]]
-                # The book does not always mark the tracked quest (2026-11-28: five drops after
-                # stalls left no trace, and the wizard went round the same five quests for
-                # 10 hours): the one the engine itself picked last is dropped too.
-                if state.get("side_quest_picked") and state["side_quest_picked"] not in tracked:
-                    tracked.append(state["side_quest_picked"])
+                tracked = quests_to_drop(read, state.get("side_quest_picked"), before)
                 for name in tracked:
                     if name in refused:
                         continue
