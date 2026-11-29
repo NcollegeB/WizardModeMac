@@ -79,7 +79,8 @@ class Pacing(fakes.EngineTestCase):
 
         with mock.patch.object(self.engine, "exit_menus", exit_menus):
             self.run_async(self.engine.close_open_windows(self.client(root_window=object())))
-        self.assertEqual(self.looks, [True], "one look, from nothing cached")
+        self.assertEqual(self.looks[:1], [True], "the first look is from nothing cached")
+        self.assertEqual(self.looks.count(True), 1, "one fresh read: the tutorial step starts from it (2026-11-29)")
 
     def test_a_slow_look_is_logged(self):
         self.idle = 300.0

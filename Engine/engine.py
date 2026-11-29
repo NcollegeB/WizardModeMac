@@ -4337,7 +4337,7 @@ async def _looked_again(client, key):
     return None
 
 
-async def step_through_tutorials(client, by="tutorial closer", force=False) -> int:
+async def step_through_tutorials(client, by="tutorial closer", force=False, fresh=None) -> int:
     """Step through every tutorial, tip and help page over the world (window_policy.TUTORIAL):
     Next while each press turns the page, then its Close, Exit or X; SKIP TUTORIAL never. The
     user, 2026-11-29, after a tutorial sat on screen with nothing pressing it: "either hit next and
@@ -4358,7 +4358,7 @@ async def step_through_tutorials(client, by="tutorial closer", force=False) -> i
     state["tutorials_busy"] = True
     try:
         ensure_window_owners(client)
-        found = await _tutorials_now(client, fresh=force or looks % TUTORIAL_FRESH_LOOKS == 0)
+        found = await _tutorials_now(client, fresh=(force or looks % TUTORIAL_FRESH_LOOKS == 0) if fresh is None else fresh)
         keys = {key for key, _tree, _window in found}
         tutorial_steps.open_now(keys)
         tutorial_seen.seen(keys, clock)
@@ -5176,7 +5176,12 @@ async def close_open_windows(client):
         await asyncio.sleep(0.5)
     away["windows"], away["menu"] = [], None
     with contextlib.suppress(Exception):
-        await step_through_tutorials(client, by="sweep", force=True)
+        # The windows were read afresh just above (menu_left_open): one look, not a second (each
+        # read held the engine up to 31 s during a stall on 2026-11-29). The tutorial step starts
+        # from what that read found.
+        if not tutorial_cache:
+            tutorial_cache.update(sweep_cache)
+        await step_through_tutorials(client, by="sweep", force=True, fresh=False)
 
 
 # The bank (and other "shopGUI" windows) keep their exit button at different depths. On
