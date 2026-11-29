@@ -3866,6 +3866,20 @@ async def read_objective(client):
     return None
 
 
+# A spot far from every navigation point of the zone is off the map only if he is not getting
+# anywhere there. On 2026-11-29 (03:52Z) the Chamber of Fire's ramp, where its quest target stands
+# at a height of 2500, has no navigation points: walking up it read as off the map, and the rescue
+# sent him to the hub, from where he climbed again. Off the real edge nothing moves him on.
+OFF_MAP_IDLE_SECONDS = 30
+
+
+async def off_map_rescue_due(client) -> bool:
+    """Off the map, with nothing moving him on for OFF_MAP_IDLE_SECONDS, and no rescue in the last minute."""
+    if idle_seconds() < OFF_MAP_IDLE_SECONDS or time.time() - state.get("off_map_rescue", 0) <= 60:
+        return False
+    return bool(await mac_adapter.off_the_map(client))
+
+
 async def watchdog(client):
     last = {}
     first_objective = None
@@ -3891,11 +3905,12 @@ async def watchdog(client):
                     lifted = await mac_adapter.rescue_if_underground(client)
                     if lifted is not None:
                         emit("lifted_from_under_the_map", to_height=round(lifted.z, 1))
-                    elif await mac_adapter.off_the_map(client) and time.time() - state.get("off_map_rescue", 0) > 60:
+                    elif await off_map_rescue_due(client):
                         # Off the edge of the map: no teleport works from there, the game's own
                         # dorm teleport does (its Go To Hub outside Wizard City).
                         state["off_map_rescue"] = time.time()
-                        emit("off_the_map", zone=await client.zone_name(), at=str(await client.body.position()))
+                        emit("off_the_map", zone=await client.zone_name(), at=str(await client.body.position()),
+                             idle=round(idle_seconds()))
                         await go_to_safety(client, await client.stats.current_hitpoints(), from_the_hub_too=True)
         if time.time() > deadline:
             request_stop("time limit")

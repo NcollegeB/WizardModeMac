@@ -119,5 +119,26 @@ class NoDormBeforeASwap(fakes.EngineTestCase):
             self.assertTrue(self.restart(then), then)
 
 
+class OffTheMap(fakes.EngineTestCase):
+    """2026-11-29 03:52Z: walking up the Chamber of Fire's ramp (no navigation points up there)
+    read as off the map, and the rescue sent him to the hub at full health."""
+
+    def due(self, idle, off=True, rescued_ago=600):
+        engine = self.engine
+        engine.state["off_map_rescue"] = time.time() - rescued_ago
+        self.addCleanup(engine.state.pop, "off_map_rescue", None)
+        with mock.patch.object(engine, "idle_seconds", lambda: idle), \
+                mock.patch.object(engine.mac_adapter, "off_the_map", mock.AsyncMock(return_value=off)):
+            return self.run_async(engine.off_map_rescue_due(self.client()))
+
+    def test_not_while_he_is_getting_somewhere(self):
+        self.assertFalse(self.due(idle=4))
+
+    def test_once_nothing_moves_him_on(self):
+        self.assertTrue(self.due(idle=self.engine.OFF_MAP_IDLE_SECONDS))
+        self.assertFalse(self.due(idle=120, off=False))
+        self.assertFalse(self.due(idle=120, rescued_ago=30), "one rescue a minute at most")
+
+
 if __name__ == "__main__":
     unittest.main()
