@@ -148,9 +148,11 @@ class PotionPrice(fakes.EngineTestCase):
     def vendor(self, **kwargs):
         vendor = Vendor(self.engine, **kwargs)
         engine = self.engine
+        # Deimos's trip to the Commons' vendor: no vendor of this world from the installed game's
+        # files (on the Mac they are there, and these tests read them; test_heal_here has those trips).
         for name, value in (("is_visible_by_path", vendor.is_visible), ("click_window_by_path", vendor.click),
                             ("get_window_from_path", vendor.window), ("_refill_potions", vendor.deimos_refill),
-                            ("exit_menus", mock.AsyncMock())):
+                            ("exit_menus", mock.AsyncMock()), ("local_vendor", mock.AsyncMock(return_value=None))):
             patcher = mock.patch.object(engine, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)

@@ -10,7 +10,9 @@ Two things here, both decided from what the game shows, with nothing listed by h
 - the potion vendor to use: one in the world he is in (trainer_data.potion_vendors, read from
   the game's files), in the zone he stands in, else the world's hub, else the nearest on the
   navigator's zone map. Never one in a zone he cannot enter (walled, or paid without a
-  membership), and never one he failed to reach lately;
+  membership), and never one he failed to reach lately. On the installed game of 2026-11-29
+  the only one is the Commons' Hilda Brewer (Krokotopia's shopkeepers sell other things), so
+  outside Wizard City the trip is still Deimos's to her, now with the mark and Recall below;
 - the waypoint: the spot he marks with the game's Mark Location (Page Down) before he leaves to
   heal or buy, so the game's Recall (Page Up) brings him back to it afterwards. A mark is
   checked when it is made (his mana went down, or the Recall button came on) and a Recall

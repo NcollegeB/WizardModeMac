@@ -378,7 +378,7 @@ class Trips(fakes.EngineTestCase):
 class InstalledGame(unittest.TestCase):
     """The vendors as read from the installed game's files."""
 
-    def test_hilda_stands_where_deimoss_trip_goes_and_krokotopia_has_a_vendor(self):
+    def test_hilda_stands_where_deimoss_trip_goes(self):
         book = trainer_data.TrainerBook(GAME_DATA)
         try:
             vendors = book.potion_vendors()
@@ -387,7 +387,11 @@ class InstalledGame(unittest.TestCase):
         commons = [v for v in vendors if v["zone"] == "WizardCity/WC_Hub"]
         # Deimos's navigate_to_potions teleports to (-4398.7, 1016.2) in the Commons.
         self.assertTrue(any(heal_here.flat(v["position"], (-4398.7, 1016.2)) < 300 for v in commons), commons)
-        self.assertTrue(any(v["zone"].startswith("Krokotopia/") for v in vendors), vendors)
+        # On the installed game of 2026-11-29 she was the only one: Krokotopia's 21 shopkeepers
+        # carry ShoppingBehavior or TreasureShopBehavior, not the potion shop. A world with none
+        # gets Deimos's trip to her, with Mark and Recall around it.
+        for vendor in vendors:
+            self.assertTrue(vendor["npc"] and vendor["zone"] and len(vendor["position"]) == 3, vendor)
 
 
 if __name__ == "__main__":

@@ -966,9 +966,13 @@ async def local_vendor(client, zone):
     if not vendors:
         return None
     world = worlds.world_of(zone)
-    return heal_here.choose_vendor(vendors, zone, await standing_at(client), PLACES.hub_of(world) or recovery.get("hub_zone"),
-                                   zone_map(zone), lambda z: vendor_closed(book, z), state.setdefault("vendors_unreached", {}),
-                                   time.time())
+    try:
+        return heal_here.choose_vendor(vendors, zone, await standing_at(client), PLACES.hub_of(world) or recovery.get("hub_zone"),
+                                       zone_map(zone), lambda z: vendor_closed(book, z), state.setdefault("vendors_unreached", {}),
+                                       time.time())
+    except Exception as exc:   # noqa: BLE001 - a vendor that cannot be chosen is Deimos's trip, not a failed refill
+        emit("potion_vendor_unchosen", zone=zone, error=repr(exc)[:200])
+        return None
 
 
 async def reach_vendor(client, vendor) -> bool:
@@ -1863,9 +1867,9 @@ def navigator_data(name):
     """The lines of one of wizsprinter's traversalData files (zoneMap.txt, displayZones.txt)."""
     key = "navigator_" + name
     if key not in state:
-        import wizwalker.extensions.wizsprinter.wiz_navigator as navigator
         state[key] = []
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, ImportError, AttributeError):   # no navigator: no lines
+            import wizwalker.extensions.wizsprinter.wiz_navigator as navigator
             path = os.path.join(os.path.dirname(os.path.abspath(navigator.__file__)), "traversalData", name)
             with open(path, encoding="utf-8", errors="replace") as f:
                 state[key] = f.readlines()
