@@ -20,7 +20,7 @@ In **dry run** (the default) step 6 stops after selecting the row: it reports wh
 
 - Spend a training point. Your own school's spells cost none (the game's tutorial: "you may train spells in your School of Focus for free"), and the cost column is read every time anyway.
 - Learn another school's spell, even from a trainer who teaches several schools.
-- Use the Spiral door, or walk into a zone the game's `AccessPass.xml` lists as needing a membership or a pass. A trainer standing in one is reported ("teaches in an area that needs a membership or a pass") and skipped.
+- Use the Spiral door, or, without a membership, walk into a zone the game's `AccessPass.xml` lists as needing a membership or a pass. A trainer standing in one is reported ("teaches in an area that needs a membership or a pass") and skipped. With the app's Membership switch on, those zones are on the way like any other, until the game shows a membership wall anyway (then the engine goes back to treating the account as free, as questing does).
 - Go to another world for training. A trainer outside his home world is visited only while the wizard is already in that world.
 
 ## What keeps a training point from being spent by mistake
@@ -50,10 +50,10 @@ Nothing is written down by hand. When spell training first looks, `Engine/traine
 `Engine/door_map.py` works out the doors. The zone files say where each door is, but not where it leads (the server decides), so:
 
 1. **Names.** Exits are named after the building and where they lead (`FireSchool Ravenwood Exit`), entrances after the place they lead to (`to FireSchool`) or by the trigger that fires them (`TriggerTeleportLifeSchool`). These match up for most buildings. All five Ravenwood school doors and their exits, as walked live, come out of this.
-2. **The navigator's gates** (wizsprinter's `gates_list.txt`), each moved onto the door-like volume nearest to it.
+2. **The navigator's gates** (wizsprinter's `gates_list.txt`). A walk-through gate (`standard`) is moved onto the door-like volume nearest to it. A gate that wants X pressed (`xNoWait`, and the rides `xSkipRideKrok1` and the like) keeps its own spot: he lands there, the interact prompt must show, and X is pressed while it does. A ride changes zone twice, once when it starts and once when it is skipped with X (Krokotopia's boat from the Bazaar to the Sphinx, the way to Mortis in the Balance school). Every wait is bounded (8 s for a prompt, 60 s for a ride). Dungeon gates are left to questing.
 3. **Doors seen.** `door_watch_loop` runs alongside the engine and notes each zone change: the door-like volume the wizard stood at just before is put down as leading to the new zone, and kept in `doors-seen.json` in the run folder. This is how doors the files do not name are learned (into Nightside, Krokotopia's school, the dorm's door), whatever moved the wizard through them, questing included.
 
-A door seen beats a named one, and a named one beats the navigator's.
+A door seen beats a named one, and a named one beats the navigator's, except that the navigator's X door for a pair of zones beats any other door between them: walking at a boat does nothing.
 
 To look at what the engine reads:
 
@@ -111,9 +111,9 @@ It only acts while Questing is on, because it runs as a step of the questing loo
 ## Limits
 
 - **Only Malorn Ashthorn has sold a spell live.** Every school building in Ravenwood has been walked into and out of and each professor's prompt read (see "Live runs"). Reading trainers and doors from the game's files, learning doors from zone changes, and the mark, home and recall trip are covered by the tests and checked against the installed game's files, not yet by a live run.
-- **Doors the files do not name are only known once walked.** In Wizard City that is the waterfall into Nightside (so Dworgyn waits until the wizard has been to Nightside, which the main story does) and the dorm's door. In Krokotopia the door into the Balance school (Alhazred) is learned the same way. Until then the planner says "no way there is known yet".
+- **Doors the files do not name are only known once walked.** In Wizard City that is the waterfall into Nightside (so Dworgyn waits until the wizard has been to Nightside, which the main story does) and the dorm's door. In Krokotopia the way into the Balance school (Alhazred) is the navigator's: the boat to the Sphinx and the X door from there, which needs a membership or the area's pass. Until then the planner says "no way there is known yet".
 - **Some worlds have no trainer of a school.** Marleybone, MooShu and Dragonspyre place few or no professors of the wizard's own school; their spells are taught in Wizard City and Krokotopia, and a wizard in those worlds goes home to Wizard City for them (mark, home, recall). He never leaves Wizard City for a trainer in another world.
-- **Paid areas are never entered.** Niles in the Krokotopia Sphinx area, for example, stands where a pass or membership is needed, so a free wizard never visits him.
+- **Paid areas are entered only with the Membership switch on.** Niles in the Krokotopia Sphinx area, and Alhazred beyond it, stand where a pass or membership is needed, so a free wizard never visits them.
 - Spells that need a school quest are tried only when the wizard is at that trainer anyway, and the game decides.
 - English client only: "Free", "Yes" and the confirmation text are matched as shown.
 

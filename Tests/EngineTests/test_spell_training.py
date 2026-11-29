@@ -196,9 +196,9 @@ class FakeGame:
             self.zone_now = self.marked
         return self.zone_now
 
-    async def through_door(self, spot, zone_before, front=None):
-        assert front is not None, "a door is walked through from the point in front of it"
-        self.calls.append(("door", zone_before, tuple(spot)))
+    async def through_door(self, spot, zone_before, front=None, press=False, ride=False, expected=None):
+        assert front is not None or press, "a door is walked through from the point in front of it"
+        self.calls.append(("door", zone_before, tuple(spot)) + (("press", ride, expected),) * bool(press))
         leads_to = self.doors.get((self.zone_now, tuple(spot)))
         if leads_to and self.zone_now not in self.closed_doors:
             self.zone_now = leads_to
@@ -588,6 +588,30 @@ class SpellTrainingTests(unittest.TestCase):
         self.assertFalse(self.run_step(balance))
         self.assertEqual(balance.calls, [])
         self.assertIn("Niles: teaches in an area that needs a membership or a pass", self.note())
+
+    def test_with_a_membership_a_paid_area_is_visited(self):
+        # 2026-11-29: a member's wizard never went to Mortis, as the paid zones were kept out of every trip.
+        self.flags["member"] = True
+        balance = FakeGame(level=15, known=("Scarab", "Scorpion"), school_id=BALANCE, zone=KT_HUB)
+        self.assertTrue(self.run_step(balance))
+        self.assertEqual(self.event("spell_training_visit")["trainer"], "Niles")
+        self.assertIn(("door", KT_HUB, (500.0, 500.0, 0.0)), balance.calls)
+
+    def test_a_membership_wall_closes_the_paid_areas_again(self):
+        self.flags["member"] = True
+        self.state["member_mismatch"] = True   # the game showed a wall although the switch is on
+        balance = FakeGame(level=15, known=("Scarab", "Scorpion"), school_id=BALANCE, zone=KT_HUB)
+        self.assertFalse(self.run_step(balance))
+        self.assertIn("Niles: teaches in an area that needs a membership or a pass", self.note())
+
+    def test_an_x_door_is_pressed_not_walked(self):
+        doors = spell_training._run["doors"]
+        doors.fixed = [d for d in DOORS if (d["from"], d["to"]) != (KT_HUB, KT_SCHOOL)] + [
+            dict(door(KT_HUB, KT_SCHOOL, (10.0, 10.0, 0.0), ""), source="navigator", press=True, ride=True, kind="xSkipRideKrok1")]
+        balance = FakeGame(level=26, known=("Scarab", "Scorpion"), school_id=BALANCE, zone=KT_HUB)
+        self.assertTrue(self.run_step(balance))
+        self.assertIn(("door", KT_HUB, (10.0, 10.0, 0.0), ("press", True, KT_SCHOOL)), balance.calls)
+        self.assertEqual(self.event("spell_training_door")["gate"], "xSkipRideKrok1")
 
     def test_in_another_world_he_trains_there_without_going_home(self):
         balance = FakeGame(level=26, known=("Scarab", "Scorpion"), school_id=BALANCE, zone=KT_HUB)
@@ -1017,6 +1041,144 @@ class ThroughDoor(unittest.IsolatedAsyncioTestCase):
         client = self.Client((500, 500, 0), moves=True)
         await self.through(client)
         self.assertIn("goto", [kind for kind, *_ in client.went])
+
+
+class PressDoor(unittest.IsolatedAsyncioTestCase):
+    """Game.press_door against a stand-in client: an X door and Krokotopia's boat, a ride that
+    changes zone twice (Deimos's wiz_navigator presses X at the boat, then again to skip it)."""
+
+    BOAT = (4524.3, 3189.2, 25.8)
+    RIDE = "Krokotopia/KT_BoatRide"   # whatever zone the ride itself is
+
+    def setUp(self):
+        test = self
+        self.clock, self.presses, self.zone, self.at = [0.0], [], KT_HUB, (0.0, 0.0, 0.0)
+        self.prompt_in = {KT_HUB: True, self.RIDE: True}   # zones where the game offers X
+        self.after_x = {KT_HUB: self.RIDE, self.RIDE: SPHINX}
+
+        class Client:
+            async def zone_name(self): return test.zone
+            async def is_loading(self): return False
+
+            async def teleport(self, xyz):
+                test.at = (xyz.x, xyz.y, xyz.z)
+
+        class Game(spell_training.Game):
+            async def prompt(self):
+                return {"prompt": test.prompt_in.get(test.zone, False), "title": "", "foundInZone": None, "position": None}
+
+            async def interact(self):
+                test.presses.append(test.zone)
+                if test.zone in test.after_x:
+                    test.zone = test.after_x[test.zone]
+
+            async def near(self, point):
+                return math.dist(test.at[:2], point[:2]) < 50
+
+        async def sleep(seconds):
+            self.clock[0] += seconds
+        patches = [unittest.mock.patch.object(spell_training, "_sleep", sleep),
+                   unittest.mock.patch.object(spell_training, "_now", lambda: self.clock[0]),
+                   unittest.mock.patch.dict(sys.modules, {"wizwalker": types.SimpleNamespace(
+                       XYZ=lambda x, y, z: types.SimpleNamespace(x=x, y=y, z=z))})]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.game = Game(Client())
+
+    async def test_the_boat_is_pressed_and_its_ride_skipped(self):
+        arrived = await self.game.press_door(self.BOAT, KT_HUB, ride=True, expected=SPHINX)
+        self.assertEqual(arrived, SPHINX)
+        self.assertEqual(self.presses, [KT_HUB, self.RIDE], "X at the boat, then X to skip the ride")
+        self.assertEqual(self.at[:2], self.BOAT[:2], "stood at the boat, not walked past it")
+
+    async def test_an_x_door_changes_zone_once(self):
+        self.after_x = {SPHINX: KT_SCHOOL}
+        self.prompt_in = {SPHINX: True}
+        self.zone = SPHINX
+        self.assertEqual(await self.game.press_door((14154.8, 1937.5, 1139.2), SPHINX, expected=KT_SCHOOL), KT_SCHOOL)
+        self.assertEqual(self.presses, [SPHINX])
+
+    async def test_no_prompt_no_press(self):
+        self.prompt_in = {}
+        self.assertEqual(await self.game.press_door(self.BOAT, KT_HUB, ride=True, expected=SPHINX), KT_HUB)
+        self.assertEqual(self.presses, [])
+        self.assertLess(self.clock[0], 20, "gives up soon when nothing is offered")
+
+    async def test_a_ride_with_no_skip_is_waited_out(self):
+        self.prompt_in = {KT_HUB: True}   # the ride offers no skip: it arrives by itself
+        self.after_x = {KT_HUB: self.RIDE}
+        arrive_at = []
+
+        async def sleep(seconds):
+            self.clock[0] += seconds
+            if self.zone == self.RIDE and self.clock[0] > 30 and not arrive_at:
+                arrive_at.append(self.clock[0])
+                self.zone = SPHINX
+        with unittest.mock.patch.object(spell_training, "_sleep", sleep):
+            self.assertEqual(await self.game.press_door(self.BOAT, KT_HUB, ride=True, expected=SPHINX), SPHINX)
+        self.assertEqual(self.presses, [KT_HUB])
+
+    async def test_a_stuck_ride_ends_in_time(self):
+        self.prompt_in = {KT_HUB: True}
+        self.after_x = {KT_HUB: self.RIDE}
+        self.assertEqual(await self.game.press_door(self.BOAT, KT_HUB, ride=True, expected=SPHINX), self.RIDE)
+        self.assertLessEqual(self.clock[0], spell_training.RIDE_SECONDS + 10)
+
+    async def test_not_at_the_door_nothing_is_pressed(self):
+        async def teleport(_xyz):
+            pass   # the jump was held: he is still where he was
+        self.game.client.teleport = teleport
+        self.assertEqual(await self.game.press_door(self.BOAT, KT_HUB, ride=True, expected=SPHINX), KT_HUB)
+        self.assertEqual(self.presses, [])
+
+
+class NavigatorGateKinds(unittest.TestCase):
+    """door_map reads the navigator's X doors and rides as well as its walk-through doors."""
+
+    LINES = [
+        "WORLD - Krokotopia",
+        "standard;24.05;-93.11;-59.30;Krokotopia/KT_Hub;Krokotopia/KT_WorldTeleporter",
+        "xSkipRideKrok1;4524.328125;3189.2158203125;25.792236328125;Krokotopia/KT_Hub;Krokotopia/KT_Hub_Sphinx",
+        "xNoWait;14154.7939453125;1937.5133056640625;1139.239013671875;Krokotopia/KT_Hub_Sphinx;Krokotopia/Interiors/KT_School",
+        "dungeon;100.0;200.0;0.0;Krokotopia/KT_Hub;Krokotopia/Interiors/KT_SomeDungeon",
+        "END",
+    ]
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        with open(os.path.join(self.directory.name, "gates_list.txt"), "w") as f:
+            f.write("\n".join(self.LINES) + "\n")
+        self.doors = door_map.DoorMap(game_data=os.path.join(self.directory.name, "no game here"),
+                                      store_file=os.path.join(self.directory.name, "seen.json"), navigator_dir=self.directory.name)
+        self.doors.game_data = None
+
+    def test_kinds_read(self):
+        kinds = [kind for *_rest, kind in door_map.read_gates(os.path.join(self.directory.name, "gates_list.txt"))]
+        self.assertEqual(kinds, ["standard", "xSkipRideKrok1", "xNoWait"], "dungeon doors are left to questing")
+
+    def test_the_way_to_mortis(self):
+        route = self.doors.route(KT_HUB, KT_SCHOOL)
+        self.assertEqual([(d["to"], d.get("press"), d.get("ride")) for d in route],
+                         [(SPHINX, True, True), (KT_SCHOOL, True, False)])
+        self.assertEqual(route[0]["spot"], [4524.328125, 3189.2158203125, 25.792236328125], "an X door keeps its own spot")
+
+    def test_an_x_door_wins_over_a_walked_one(self):
+        self.doors._seen = [{"from": KT_HUB, "to": SPHINX, "spot": [4400.0, 3100.0, 25.0], "volume": "Dock", "source": "seen"}]
+        self.assertTrue(self.doors.route(KT_HUB, SPHINX)[0].get("press"))
+
+    def test_the_installed_navigator_has_the_boat(self):
+        folder = door_map.navigator_folder() or next((d for d in (
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".build", "deimos-src", "libs", "wizsprinter", "wizwalker", "extensions", "wizsprinter", "traversalData"),)
+            if os.path.isdir(d)), None)
+        if not folder:
+            self.skipTest("Deimos's navigator data is not here")
+        doors = door_map.DoorMap(game_data=os.path.join(self.directory.name, "no game here"), navigator_dir=folder)
+        doors.game_data = None
+        route = doors.route(KT_HUB, KT_SCHOOL)
+        self.assertIsNotNone(route)
+        self.assertTrue(all(d.get("press") for d in route))
 
 
 class TrainerApproachChecked(unittest.IsolatedAsyncioTestCase):

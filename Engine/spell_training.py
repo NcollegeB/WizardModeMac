@@ -51,6 +51,10 @@ VISIT_SECONDS = 150.0   # under the engine's 180 s "nothing changed" limit, so a
 RECORD_FILE = "spell-training.json"
 BOOK_CACHE = "trainers-cache.json"   # what trainer_data read from the game's files
 DOORS_SEEN = "doors-seen.json"       # doors the engine has walked through
+PROMPT_WAIT = 8.0       # seconds an X door's prompt may take to show after he lands at it
+PRESS_EVERY = 0.4       # between presses of X while the prompt shows, as Deimos's navigator does
+PRESSES = 8             # presses of X per stage before the door is taken as not working
+RIDE_SECONDS = 60.0     # a ride (Krokotopia's boat) from the first press to its second zone change
 
 _engine = {"emit": lambda kind, **data: None, "state": {}, "flags": {}, "run_dir": None,
            "dorm_button": None, "leave_dorm": None, "home": None}
@@ -224,15 +228,27 @@ def _templates_of(book, names) -> set:
     return {shown.get(name, name) for name in names}
 
 
+def _member() -> bool:
+    """The Membership switch is on and the game has not shown a membership wall since
+    (engine.py's member_mismatch): the paid zones are open to him."""
+    return bool(_engine["flags"].get("member")) and not _engine["state"].get("member_mismatch")
+
+
+def _closed(book, place) -> bool:
+    """Not on a trip: a zone the game lists as paid only (unless he has a membership), and home,
+    which is reached with its own button and left by its own door, never on a route."""
+    return (book.free_to_play(place) is False and not _member()) or _at_home(place)
+
+
 def _trip(book, doors, trainer, here, home_landing):
     """How the wizard would get to a trainer from where he is: {"cost", "route", "home", "recall"},
-    or {"why"} when he cannot. Never into a zone the game lists as paid only, never to another
-    world but his home one, and never through the Spiral door."""
+    or {"why"} when he cannot. Never into a zone the game lists as paid only (unless the
+    Membership switch is on), never to another world but his home one, and never through the
+    Spiral door."""
     zone = trainer["zone"]
 
     def paid(place):
-        # Home is reached with its own button and left by its own door, never on a route.
-        return book.free_to_play(place) is False or _at_home(place)
+        return _closed(book, place)
 
     if paid(zone):
         return {"why": "teaches in an area that needs a membership or a pass"}
@@ -364,7 +380,9 @@ def _time_allowed(plan) -> float:
     """The window part of a visit stays under the engine's stall limit; getting there is on top:
     home and out of the dorm (that walk alone took 50 s once), then a zone change per door."""
     way = plan["way"]
-    return VISIT_SECONDS + (100 if way["home"] else 0) + 45 * (len(way["route"] or ()) or (4 if way["home"] else 0))
+    rides = sum(1 for door in way["route"] or () if door.get("ride"))
+    return (VISIT_SECONDS + (100 if way["home"] else 0) + 45 * (len(way["route"] or ()) or (4 if way["home"] else 0))
+            + RIDE_SECONDS * rides)
 
 
 async def _leave(game, plan):
@@ -383,7 +401,7 @@ async def _leave(game, plan):
         return
     _engine["state"]["side_task"] = "spell training"
     try:
-        arrived = await asyncio.wait_for(game.through_door(door["spot"], here, _doors().front(door)), 90)
+        arrived = await asyncio.wait_for(_through(game, door, here), 90 + (RIDE_SECONDS if door.get("ride") else 0))
         _emit("spell_training_left", trainer=plan["trainer"], zone=arrived)
     except Exception:
         pass
@@ -522,7 +540,7 @@ async def _travel(game, plan, outcome):
             return False, "could not get home"
         outcome["landing"] = landing
         here = landing
-        route = _doors().route(here, plan["zone"], avoid=lambda z: _book().free_to_play(z) is False or _at_home(z))
+        route = _doors().route(here, plan["zone"], avoid=lambda z: _closed(_book(), z))
         if here == plan["zone"]:
             return True, None
         if route is None:
@@ -530,15 +548,23 @@ async def _travel(game, plan, outcome):
     for door in route or ():
         if door["from"] != here:
             return False, f"expected to be in {_place(door['from'])}, but he is in {_place(here)}"
-        arrived = await game.through_door(door["spot"], here, _doors().front(door))
+        arrived = await _through(game, door, here)
         _emit("spell_training_door", trainer=plan["trainer"], zone=here, volume=door["volume"], source=door["source"],
-              spot=list(door["spot"]), arrived=arrived, expected=door["to"])
+              spot=list(door["spot"]), arrived=arrived, expected=door["to"], gate=door.get("kind", ""))
         if arrived != door["to"]:
             _emit("spell_training_travel_blocked", zone=arrived, windows=await game.visible_windows())
             return False, f"could not get from {_place(here)} into {_place(door['to'])}"
         plan["came_from"] = here
         here = arrived
     return here == plan["zone"], None if here == plan["zone"] else f"ended in {_place(here)}"
+
+
+async def _through(game, door, here):
+    """Through one door of a route: walked through from in front of it, or, for a door the
+    navigator lists as an X door or a ride (door_map.pressed), stood at and X pressed."""
+    if door.get("press"):
+        return await game.through_door(door["spot"], here, press=True, ride=bool(door.get("ride")), expected=door["to"])
+    return await game.through_door(door["spot"], here, _doors().front(door))
 
 
 async def _go_home(game, here):
@@ -988,14 +1014,18 @@ class Game:
                 return arrived
         return here
 
-    async def through_door(self, spot, zone_before, front=None) -> str:
+    async def through_door(self, spot, zone_before, front=None, press=False, ride=False, expected=None) -> str:
         """Walk through a door and return the zone the wizard is in afterwards.
 
         He lands on the point in front of the door and walks on past the door's spot, as a
         player does. Standing on the spot after a teleport does not reliably trigger a door,
         and landing on a trigger mid-teleport has cost the client (mac_adapter's
         walk_last_stretch is there for the same reason). The second try walks further.
+
+        `press`: a door used with X (door_map.pressed): see press_door.
         """
+        if press:
+            return await self.press_door(spot, zone_before, ride=ride, expected=expected)
         from wizwalker import XYZ
         here = zone_before
         for beyond in (250.0, 450.0):
@@ -1025,6 +1055,48 @@ class Game:
             if here != zone_before:
                 await _sleep(2)  # let the new zone settle before anything else moves the wizard
                 break
+        return here
+
+    async def press_door(self, spot, zone_before, ride=False, expected=None) -> str:
+        """An X door: land at its spot, check that the game offers X there, press X while it
+        does, and return the zone he is in once it has changed (zone_before if it did not).
+
+        Deimos's navigator uses these doors the same way (wiz_navigator.gateTypeDifferentiation),
+        with no limit on its loops; here every wait is bounded and each step is checked. A
+        ride (`ride`, Krokotopia's boat to the Sphinx) changes zone twice: once when it starts,
+        and again when it is skipped with X or arrives. Until he is in `expected`, or the ride's
+        time is up, he goes on watching for the skip prompt.
+        """
+        from wizwalker import XYZ
+
+        def say(kind, **data):
+            with contextlib.suppress(Exception):
+                import mac_adapter
+                mac_adapter.trail(kind, zone=zone_before, **data)
+        await self.client.teleport(XYZ(float(spot[0]), float(spot[1]), float(spot[2])))
+        await _sleep(1.5)   # Deimos waits too: a vendor stands by Krokotopia's boat, and the boat's prompt takes over
+        if await self.zone() == zone_before and not await self.near(spot):
+            say("press_door_skipped", reason="not at the door")
+            return zone_before
+        here, stage, presses, started = zone_before, _now(), 0, _now()
+        last = started + (RIDE_SECONDS if ride else PROMPT_WAIT + PRESSES * PRESS_EVERY + 20.0)
+        while _now() < last:
+            zone = await self.zone()
+            if zone not in (here, None) and not await self.client.is_loading():
+                say("press_door_zone", to=zone, ride=ride, presses=presses)
+                here, stage, presses = zone, _now(), 0
+                if not ride or expected is None or here == expected:
+                    break
+                continue   # the ride is under way: its skip prompt comes next
+            if (await self.prompt())["prompt"] and presses < PRESSES:
+                await self.interact()
+                presses += 1
+            elif not presses and _now() - stage > PROMPT_WAIT and here == zone_before:
+                say("press_door_no_prompt", waited=round(_now() - stage))
+                return zone_before   # nothing offered at the spot: the caller sees the door did not work
+            await _sleep(PRESS_EVERY)
+        if here != zone_before:
+            await _sleep(2)   # let the new zone settle before anything else moves the wizard
         return here
 
     async def near(self, point) -> bool:
