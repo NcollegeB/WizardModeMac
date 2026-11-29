@@ -101,6 +101,37 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(wall.detail, "Nothing was bought. Get a membership or switch to side quests.")
     }
 
+    func testEventsDescribePotionsSkippedForGold() throws {
+        var memory = ActivityText.Memory()
+        let skipped = try XCTUnwrap(ActivityText.describeEvent(["kind": "potion_buy_skipped", "gold": 39, "price": 45, "level": 12,
+                                                                "where": "before the trip", "bought": 0], memory: &memory))
+        XCTAssertEqual(skipped.category, .health)
+        XCTAssertEqual(skipped.title, "Not enough gold for potions")
+        XCTAssertEqual(skipped.detail, "39 gold · a potion costs 45 · before the trip")
+        let partly = try XCTUnwrap(ActivityText.describeEvent(["kind": "potion_buy_skipped", "gold": 10, "price": 50, "level": 12,
+                                                               "where": "at the vendor", "bought": 1.0], memory: &memory))
+        XCTAssertEqual(partly.title, "Bought 1 potion, no gold for more")
+        let price = try XCTUnwrap(ActivityText.describeEvent(["kind": "potion_price_seen", "price": 45, "level": 12, "source": "shop"], memory: &memory))
+        XCTAssertEqual(price.title, "Potion price: 45 gold")
+        XCTAssertEqual(price.detail, "level 12")
+    }
+
+    func testEventsDescribeTripsInThisWorldAndTheWaypoint() throws {
+        var memory = ActivityText.Memory()
+        let trip = try XCTUnwrap(ActivityText.describeEvent(["kind": "potion_trip", "zone": "Krokotopia/KT_Hub", "vendor": "Some Vendor",
+                                                             "vendor_zone": "Krokotopia/KT_Hub", "potions": 0, "recall": true], memory: &memory))
+        XCTAssertEqual(trip.category, .health)
+        XCTAssertEqual(trip.title, "Going to buy potions from Some Vendor")
+        let marked = try XCTUnwrap(ActivityText.describeEvent(["kind": "waypoint_marked", "why": "health", "zone": "Krokotopia/KT_Hub"], memory: &memory))
+        XCTAssertEqual(marked.title, "Marked this spot to come back to")
+        let back = try XCTUnwrap(ActivityText.describeEvent(["kind": "waypoint_recalled", "why": "health", "zone": "Krokotopia/KT_Hub"], memory: &memory))
+        XCTAssertEqual(back.title, "Recalled back to the marked spot")
+        let failed = try XCTUnwrap(ActivityText.describeEvent(["kind": "waypoint_recall_failed", "zone": "Krokotopia/KT_Hub",
+                                                               "reason": "not back at the mark"], memory: &memory))
+        XCTAssertEqual(failed.category, .problem)
+        XCTAssertNil(ActivityText.describeEvent(["kind": "potion_vendor_reached", "vendor": "Some Vendor"], memory: &memory))
+    }
+
     func testEventsDescribeGearChanges() throws {
         var memory = ActivityText.Memory()
         let equipped = try XCTUnwrap(ActivityText.parseEvent(#"{"changes": ["Death flat damage 2 \u2192 5", "Resist 0.3% \u2192 0.4%"], "gain": 46.0, "item": "Helm of Nightmares", "page": 0, "presses": 1, "replaced": "Martyr's Hat", "row": 3, "slot": "Hat", "kind": "gear_equipped", "t": "2026-11-24T20:36:35.960Z", "verdict": "better"}"#))

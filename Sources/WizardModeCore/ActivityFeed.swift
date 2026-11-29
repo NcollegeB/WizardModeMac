@@ -274,12 +274,38 @@ public enum ActivityText {
         case "gear_stats", "gear_row":
             return nil  // the same swap is told by "Equipped ..." a moment later
         case "potion_trip":
+            if let vendor = text("vendor") {
+                // This world's own vendor (Engine/heal_here.py), not the Commons'.
+                return ActivityLine(.health, "Going to buy potions from \(vendor)", (event["vendor_zone"] as? String).flatMap(prettyZone) ?? "")
+            }
             return ActivityLine(.health, "Going to buy potions", (event["zone"] as? String).flatMap(prettyZone) ?? "")
+        case "potion_vendor_reached", "potion_vendor_missed", "waypoint_left", "potion_trip_recalled":
+            return nil  // the trip's own lines tell it
+        case "potion_vendor_unreached":
+            return ActivityLine(.problem, "Could not reach \(text("vendor") ?? "the potion vendor")",
+                                join([(event["zone"] as? String).flatMap(prettyZone), "another vendor next time"]))
+        // Mark Location before a trip to heal or buy potions, Recall back after it (the user, 2026-11-29).
+        case "waypoint_marked":
+            return ActivityLine(.movement, "Marked this spot to come back to", (event["zone"] as? String).flatMap(prettyZone) ?? "")
+        case "waypoint_not_marked":
+            return ActivityLine(.movement, "Could not mark this spot", text("reason") ?? "")
+        case "waypoint_recalled":
+            return ActivityLine(.movement, "Recalled back to the marked spot", (event["zone"] as? String).flatMap(prettyZone) ?? "")
+        case "waypoint_recall_failed":
+            return ActivityLine(.problem, "Recall did not bring him back to the mark",
+                                join([(event["zone"] as? String).flatMap(prettyZone), text("reason")]))
         case "potion_trip_done":
             return ActivityLine(.health, "Bought potions")
         case "potion_trip_gave_up":
             return ActivityLine(.problem, "Gave up buying potions",
                                 join([int("gold").map { "\($0) gold" }, int("retry_in_minutes").map { "retry in \($0) min" }]))
+        case "potion_buy_skipped":
+            // Not enough gold for one potion at the price the vendor's window showed.
+            let bought = int("bought") ?? 0
+            return ActivityLine(.health, bought > 0 ? "Bought \(bought) potion\(bought == 1 ? "" : "s"), no gold for more" : "Not enough gold for potions",
+                                join([int("gold").map { "\($0) gold" }, int("price").map { "a potion costs \($0)" }, text("where")]))
+        case "potion_price_seen":
+            return ActivityLine(.health, int("price").map { "Potion price: \($0) gold" } ?? "Potion price seen", int("level").map { "level \($0)" } ?? "")
         case "travel_to_quest_zone":
             return ActivityLine(.movement, "Travelling to \(text("place").map(titleCase) ?? "the quest zone")")
         case "travel_to_quest_zone_done":
