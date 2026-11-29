@@ -1078,9 +1078,12 @@ class _Hands:
             facts.refused_spots = tuple((x, y) for z, x, y in _refusal_spots()
                                         if z == zone and ((x - target.x) ** 2 + (y - target.y) ** 2) ** 0.5 < reach)
         with contextlib.suppress(Exception):
-            # A point planned for another zone (teleport_governor's off_graph).
-            _zone, vertices = await _zone_vertices(client)
-            facts.target_off_graph = _off_graph(vertices, target) or 0.0
+            # A point planned for another zone (teleport_governor's off_graph), measured to the
+            # zone's paths too, as off_the_map does: on 2026-11-29 every trip into the Chamber of
+            # Fire ended "stood still for 45 s", the boss's spot on its ramp top lying more than
+            # off_graph from every point but on the path between two of them.
+            _zone, vertices, paths = await _zone_paths(client)
+            facts.target_off_graph = off_paths(vertices, paths, target) or 0.0
         with contextlib.suppress(Exception):
             import zone_volumes
             near = teleport_governor.limit("door_clearance")
