@@ -268,9 +268,11 @@ def _trip(book, doors, trainer, here, home_landing):
         if route is not None or not home_landing:
             return {"cost": 100 + len(route or ()) + (1000 if trainer_data.world_of(here) != home_world else 0),
                     "route": route, "home": True, "recall": trainer_data.world_of(here) != home_world}
-    if world != trainer_data.world_of(here):
+    if world != trainer_data.world_of(here) and world != home_world:
         return {"why": "teaches in another world (the Spiral door is never used for training)"}
-    return {"why": "no way there is known yet"}
+    # In his home world, with no door known from where home's door leads: on 2026-11-29 this
+    # read "another world" for Mortis in Wizard City while the wizard was in Krokotopia.
+    return {"why": f"no way there is known yet (to {zone})"}
 
 
 async def _step(game) -> bool:

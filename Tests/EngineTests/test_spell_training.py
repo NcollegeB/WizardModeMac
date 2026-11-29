@@ -590,7 +590,7 @@ class SpellTrainingTests(unittest.TestCase):
         self.assertIn("Niles: teaches in an area that needs a membership or a pass", self.note())
 
     def test_with_a_membership_a_paid_area_is_visited(self):
-        # 2026-11-29: a member's wizard never went to Mortis, as the paid zones were kept out of every trip.
+        # 2026-11-29: with a membership, the paid zones were still kept out of every trip.
         self.flags["member"] = True
         balance = FakeGame(level=15, known=("Scarab", "Scorpion"), school_id=BALANCE, zone=KT_HUB)
         self.assertTrue(self.run_step(balance))
@@ -665,11 +665,21 @@ class SpellTrainingTests(unittest.TestCase):
         doors.fixed = [d for d in DOORS if not (d["from"] == COMMONS and d["to"] == NIGHTSIDE)]
         game = FakeGame(level=22, known=("Dark Sprite", "Ghoul", "Dream Shield", "Banshee", "Vampire"), zone=COMMONS)
         self.assertFalse(self.run_step(game))
-        self.assertIn("Dworgyn: no way there is known yet", self.note())
+        self.assertIn("Dworgyn: no way there is known yet (to WizardCity/Interiors/WC_SchoolDeath)", self.note())
         doors._seen.append({"from": COMMONS, "to": NIGHTSIDE, "spot": [2600.0, 5100.0, 0.0], "volume": "waterfall", "source": "seen"})
         self.clock[0] += spell_training.CHECK_EVERY
         self.assertTrue(self.run_step(game))
         self.assertEqual(game.trained(), ["Dream Golem", "Feint"])
+
+    def test_from_another_world_a_home_trainer_with_no_known_door_says_so(self):
+        # 2026-11-29 03:25Z: from Krokotopia, Mortis in Wizard City read "teaches in another
+        # world". He is in the wizard's home world; it is the door that is not known.
+        doors = spell_training._run["doors"]
+        doors.fixed = [d for d in DOORS if not (d["from"] == COMMONS and d["to"] == NIGHTSIDE)]
+        game = FakeGame(level=22, known=("Dark Sprite", "Ghoul", "Dream Shield", "Banshee", "Vampire"), zone=KT_HUB)
+        self.assertFalse(self.run_step(game))
+        self.assertIn("Dworgyn: no way there is known yet", self.note())
+        self.assertNotIn("another world", self.note())
 
     # --- staying out of the way
 
@@ -863,7 +873,23 @@ class DoorTests(unittest.TestCase):
         self.assertEqual(links[(FIRE_SCHOOL, RAVENWOOD)], [-347.9, -12.2])
         self.assertEqual(links[(NIGHTSIDE, COMMONS)], [629.9, -2802.0])
         self.assertEqual(links[(COMMONS, RAVENWOOD)], [-44.9, 1854.3])
-        self.assertNotIn((COMMONS, NIGHTSIDE), links, "a zone-name region is not a door")
+        # The Commons' way into Nightside: the region its own trigger fires, paired with
+        # Nightside's "(Nightside Hub Exit)". Walked through into Nightside on 2026-11-29 01:37Z.
+        self.assertEqual(links[(COMMONS, NIGHTSIDE)], [2577.1, 5079.5])
+
+    def test_a_zone_name_region_alone_is_not_a_door(self):
+        # Ravenwood's "The Commons Zone Entry" sits 200 units from the Commons door: a region that
+        # puts the place's name on the screen. With no trigger of its own name it stays out, as
+        # does one beside a real way in.
+        commons = self.zone(COMMONS, {"NightsideZoneEntry": (2577.1, 5079.5, -0.1)})
+        nightside = self.zone(NIGHTSIDE, {"TeleportVol_Teleport location (Nightside Hub Exit)": (629.9, -2802.0, 142.5)})
+        links = {(d["from"], d["to"]) for d in door_map.named_doors({z.zone: z for z in (commons, nightside)})}
+        self.assertNotIn((COMMONS, NIGHTSIDE), links, "no trigger fires it")
+        commons = self.zone(COMMONS, {"NightsideZoneEntry": (2577.1, 5079.5, -0.1), "TeleportVol_Teleport location (to Nightside)": (2400.0, 5300.0, 0.0)},
+                            triggers=[("NightsideZoneEntryTrigger", "NightsideZoneEntry")])
+        doors = door_map.named_doors({z.zone: z for z in (commons, nightside)})
+        self.assertEqual([d["spot"][:2] for d in doors if (d["from"], d["to"]) == (COMMONS, NIGHTSIDE)], [[2400.0, 5300.0]],
+                         "a named way in wins over the region")
 
     def test_a_zone_change_is_put_down_to_the_door_he_stood_at(self):
         with tempfile.TemporaryDirectory() as folder:

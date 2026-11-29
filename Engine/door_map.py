@@ -11,7 +11,11 @@ Where a door leads is decided by the game server; no client file says it. Three 
    On 2026-11-24 the five Ravenwood school doors and their exits matched this way were walked
    live (Docs/Spell-Training.md). Volumes named "...ZoneEntry" are left out: they are the
    regions that put a place's name on the screen, not doors (Ravenwood's "The Commons Zone
-   Entry" has its centre 200 units from the Commons door).
+   Entry" has its centre 200 units from the Commons door). Except one that a trigger named
+   after the same place fires and that the place's own exit pairs with: the Commons' way into
+   Nightside is "NightsideZoneEntry", fired by "NightsideZoneEntryTrigger", and Nightside's way
+   out is "(Nightside Hub Exit)". Questing walked through it into Nightside on 2026-11-29
+   (01:37Z); without it no trip reached Mortis, or Dworgyn in the Death school past Nightside.
 2. The navigator's gates. Deimos's own navigator ships the doors between the main zones of
    each world (wizsprinter's traversalData/gates_list.txt). Each one is put on the door-like
    volume next to it when there is one, so the wizard walks through the game's own door.
@@ -159,6 +163,10 @@ def named_doors(zones) -> list:
             match += [volume for trigger, volume in parent.triggers
                       if key.casefold() in trigger.casefold() and volume in parent.volumes and volume not in match
                       and not volume.endswith("ZoneEntry")]
+            if not match:   # the one named region its own trigger fires (see the module text)
+                match = [volume for trigger, volume in parent.triggers
+                         if trigger.casefold() == f"{key}ZoneEntryTrigger".casefold()
+                         and volume.casefold() == f"{key}ZoneEntry".casefold() and volume in parent.volumes]
             if len(match) == 1:
                 claimed.add(match[0])
                 doors.append({"from": parent.zone, "to": interior.zone, "spot": list(parent.volumes[match[0]]),
