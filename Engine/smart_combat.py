@@ -243,7 +243,10 @@ class SmartCombat(SprintyCombat):
             if hits:
                 parsed.kind = "damage"
                 parsed.school = await hits[0].string_damage_type()
-                parsed.aoe = any([await e.effect_target() in aoe_targets for e in hits])
+                # An area attack hits only teams. A card that also hits one chosen enemy needs a
+                # target, and the config's `any<damage & aoe> @ aoe` line turns it down (as
+                # wizsprinter does), so it is planned as a single-target attack.
+                parsed.aoe = all([await e.effect_target() in aoe_targets for e in hits])
                 ranges = [await damage_range(e) for e in top]
                 if all(r is not None for r in ranges):
                     low, avg = sum(r[0] for r in ranges), sum(r[1] for r in ranges)

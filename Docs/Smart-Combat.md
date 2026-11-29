@@ -30,17 +30,52 @@ the castable cards:
    attack in hand can kill an enemy and health is above the critical line. Safe
    mode also shields when there is no heal.
 2. **Lookahead.** Try every useful action (each attack on each enemy, area
-   attacks, each trap on each enemy that does not already have it, a blade that
-   is not already up, or waiting), simulate 2 rounds ahead (3 with a boss or in
-   Boss mode), and score the sequence: expected damage (accuracy times damage,
+   attacks, each trap on each enemy that does not already have it, an area trap
+   that adds to at least one enemy, a blade that is not already up, or
+   waiting), simulate the mode's rounds ahead (5 in Balanced), and score the
+   sequence: expected damage (accuracy times damage,
    capped at the enemy's health), plus a bonus per kill, minus the damage each
    enemy still standing is assumed to deal (bosses double), with later rounds
    discounted. Blades and traps multiply, identical ones do not stack, and the
    next matching hit uses them up. A pip is gained every round, so a free trap
-   can bank a pip for a bigger spell. Cards are not used up in the lookahead,
-   because decks hold copies and a card is drawn each round.
+   can bank a pip for a bigger spell. A card cast leaves the hand for the rest
+   of the lookahead; the card drawn in its place is unknown, so none is added.
 3. **Ties** go to hitting, then to setting up, then to waiting. Hits prefer the
    weaker enemy and minions; traps prefer the enemy that will live longer.
+
+### Groups of enemies
+
+User, 2026-11-29: "BETTER COMBAT FOR GROUPS OF ENEMIES (AKA PRIO AOE IF
+MULTIPLE ENEMIES)". An area attack is scored by what it does to every enemy
+standing: each enemy's damage through its own traps and the caster's blades
+(used up once for the whole cast), a kill bonus per enemy it kills, and the
+threat of each one it removes. On top of that, with two or more enemies up:
+
+* An area attack wins ties with a single hit, and near-ties too: within
+  `AREA_SLACK` (10%) of the best single-target plan. A clearly better single
+  hit (Ghoul killing a 150-health enemy outright) still goes first, and so does
+  a blade or trap that sets the area attack up, since the lookahead already
+  sees it multiplying every hit.
+* Saving pips counts area attacks: the lookahead reaches the cheapest attack
+  that kills an enemy outright, area ones included, so the short modes also
+  wait for an area spell that wipes the group. A pip kept at the end of the
+  lookahead is worth an area attack's damage on every enemy.
+* The trap-holding rule counts an area attack as the bigger spell, and casts it
+  through the traps at once when it is castable this round.
+* Area traps (one cast, a trap on every enemy) are planned and cast through the
+  stock `any<trap> @ enemy` line, aimed at an enemy they add to. Team blades
+  are planned like any blade.
+* A card that hits one chosen enemy and also splashes the team is planned as a
+  single-target attack. The `any<damage & aoe> @ aoe` line turns such a card
+  down (it needs a target), so planning it as an area attack cast nothing.
+* An area card is planned only when the config has an `@ aoe` damage line.
+
+What the research found, 2026-11-29: all 85 fights with two or more enemies
+that day were single-target, because the wizard's deck held no area spell. The
+game files list Death's first trainer area spell, Scarecrow, at level 50 (after
+Wraith and the quest "Don't Fear the Reaper"). Stock Deimos's default config
+puts `any<damage & aoe> @ aoe` ahead of every single-target damage line, so it
+always casts an area attack when one is in hand, one enemy or several.
 
 Kill checks use the lowest roll of ranged spells (Dark Sprite 65 of 65 to 105)
 with a 5% margin, because gear damage, enemy resistance and criticals are not
@@ -49,7 +84,7 @@ as one roll, not summed.
 
 | Mode | Lookahead | Later round worth | Kill bonus | Threat per enemy | Heal under | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
-| Balanced (auto) | 2, 3 with boss | 85% | 80 | 40 | 40% | default |
+| Balanced (auto) | 5 | 85% | 80 | 40 | 40% | default |
 | Fast | 2 | 75% | 80 | 30 | 30% | buffing must beat hitting by 15% |
 | Safe | 2, 3 with boss | 85% | 150 | 80 | 55% | shields under 50%, avoids Feint |
 | Boss | 3 | 95% | 120 | 40 | 40% | lets set-up pay off |
