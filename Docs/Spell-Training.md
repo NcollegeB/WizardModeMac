@@ -73,11 +73,11 @@ Put a file named `trainer-route-check.txt` in the run folder with school names i
 
 ## Turning it on
 
-Two toggles in the app window: **Learn school spells from the trainer** (off by default) and under it **Dry run: only report what it would learn** (on by default). The line under them shows the last result. From a terminal:
+One toggle in the app window: **Learn school spells**, on by default (since 2026-11-28; settings saved before then have it turned on once, and an off chosen after that stays off). The line under it shows the last result. From a terminal:
 
 ```sh
-WizardModeMac --engine-start spellTraining=on                          # dry run
-WizardModeMac --engine-set spellTrainingDryRun=off                     # buy for real
+WizardModeMac --engine-start                                           # spell training on, as in the window
+WizardModeMac --engine-start spellTraining=off                         # without it
 ```
 
 It only acts while Questing is on, because it runs as a step of the questing loop. That is also what keeps it from overlapping with a deck rebuild.

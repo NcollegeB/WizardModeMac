@@ -16,8 +16,8 @@
 | `Engine/engine.py` | Headless single-wizard Deimos: the combat, dialogue and questing loop bodies from `Deimos.py`, plus a watchdog, live toggles and a status file. |
 | `Sources/WizardModeCore/DeimosEngine.swift`, `Sources/WizardModeMac/EnginePanel.swift` | The app side: starts and stops the engine and shows the toggles and status. |
 | `Engine/park.py` | Finishes any duel and teleports to the current quest marker. Use it before leaving the wizard idle. |
-| `Engine/spell_training.py`, `Engine/spell_plan.py`, `Engine/trainer_data.py`, `Engine/door_map.py`, `Tools/GameData/trainers.py` | Automatic spell training at any trainer of the wizard's school, read from the game's files (not in Deimos, off by default, dry run first). See [Spell-Training.md](Spell-Training.md). |
-| `Engine/auto_equip.py`, `Engine/gear_chooser.py`, `Engine/gear_data.py`, `Tools/GameData/gear.py` | Auto equip: wear the best gear the wizard already owns, damage first (not in Deimos, off by default, dry run first). See [Auto-Equip.md](Auto-Equip.md). |
+| `Engine/spell_training.py`, `Engine/spell_plan.py`, `Engine/trainer_data.py`, `Engine/door_map.py`, `Tools/GameData/trainers.py` | Automatic spell training at any trainer of the wizard's school, read from the game's files (not in Deimos, on by default). See [Spell-Training.md](Spell-Training.md). |
+| `Engine/auto_equip.py`, `Engine/gear_chooser.py`, `Engine/gear_data.py`, `Tools/GameData/gear.py` | Auto equip: wear the best gear the wizard already owns, damage first (not in Deimos, on by default). See [Auto-Equip.md](Auto-Equip.md). |
 | `Tools/Probes/` | Live checks and a developer console used during bring-up; see its README. Run one with `Tools/DeimosRuntime/run-engine.sh Tools/Probes/<probe>.py`. |
 | `Tools/Evidence/monitor.swift` | Records the frontmost app, pointer position and the game's duel log lines during a trial. |
 

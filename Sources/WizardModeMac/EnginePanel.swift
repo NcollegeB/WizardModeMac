@@ -72,10 +72,20 @@ final class EngineSession: ObservableObject {
     private var restarts = EngineRestartPolicy()
     private var restartAt: Date?
     private static let defaultsKey = "engineFlags"
+    private static let defaultsVersionKey = "engineFlagsDefaultsVersion"
 
     init() {
-        let savedFlags = UserDefaults.standard.data(forKey: Self.defaultsKey)
-            .flatMap { try? JSONDecoder().decode(EngineFlags.self, from: $0) } ?? EngineFlags()
+        let savedData = UserDefaults.standard.data(forKey: Self.defaultsKey)
+        var savedFlags = savedData.flatMap { try? JSONDecoder().decode(EngineFlags.self, from: $0) } ?? EngineFlags()
+        // Switches saved under older defaults are read as the current ones once (EngineFlags.defaultsVersion).
+        let savedVersion = UserDefaults.standard.integer(forKey: Self.defaultsVersionKey)   // 0: never written
+        if savedVersion < EngineFlags.defaultsVersion {
+            savedFlags = savedFlags.upgradedSaved(from: savedVersion)
+            if savedData != nil, let data = try? JSONEncoder().encode(savedFlags) {
+                UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+            }
+            UserDefaults.standard.set(EngineFlags.defaultsVersion, forKey: Self.defaultsVersionKey)
+        }
         switches = SwitchMemory(saved: savedFlags)
         flags = savedFlags
         autoLogin = UserDefaults.standard.bool(forKey: Self.autoLoginKey)
