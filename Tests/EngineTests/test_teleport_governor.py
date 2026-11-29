@@ -1365,7 +1365,7 @@ class NeverPastTheTarget(unittest.IsolatedAsyncioTestCase):
         await w.go(P(800, 0), mode="jump")
         self.assertEqual(w.jumps[-1][3].x, 800, "nearer than short_from: onto it")
         w = settled(World(zone_map=line_map(length=20000, spacing=100)))
-        await w.go(P(9000, 0, 800), mode="jump")
+        self.assertTrue(await arrive(w, P(9000, 0, 800)))
         # A long jump onto another level is not made (level_change, 2026-11-29): he jumps to the
         # route point on his own level under it, then the short lift onto the ledge.
         self.assertEqual([(j[3].x, j[3].z) for j in w.jumps], [(9000, 0), (9000, 800)], "his level first, then onto it")
@@ -1386,6 +1386,16 @@ class NeverPastTheTarget(unittest.IsolatedAsyncioTestCase):
         street.landed = []
         hop = gov.plan_hop(P(0, 0), P(20000, 0), street, 5100)
         self.assertEqual((hop.x, hop.y), (5000, 0))
+
+
+async def arrive(w, target, mode="jump", most=10):
+    """Moves to target the way questing makes them: one go() after another (Teleport mode makes
+    one jump per move), until he is there or `most` moves were made."""
+    for _ in range(most):
+        await w.go(target, mode=mode)
+        if gov.flat(w.here, target) < 50 and abs(w.here.z - target.z) < 50:
+            return True
+    return False
 
 
 def two_floor_map():
@@ -1412,9 +1422,9 @@ class EveryLandingChecked(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_jump_onto_the_upper_floor_goes_to_his_level_then_walks(self):
         w = settled(World(at=P(-7400, -15000, -610), zone_map=two_floor_map()))
-        await w.go(P(-6500, -22000, 0), mode="jump")
-        for start, (_, _, _, point) in zip([P(-7400, -15000, -610)] + [j[3] for j in w.jumps], w.jumps):
-            self.assertFalse(gov.flat(start, point) > gov.limit("level_near") and abs(point.z - start.z) > gov.limit("level_change"),
+        self.assertTrue(await arrive(w, P(-6500, -22000, 0)))
+        for _, length, start, point in w.jumps:
+            self.assertFalse(length > gov.limit("level_near") and abs(point.z - start.z) > gov.limit("level_change"),
                              f"a long teleport onto another level: {start} -> {point}")
         self.assertTrue(w.walks, "the climb is walked")
 
@@ -1448,12 +1458,23 @@ def low_climb_high_map():
 
 
 class ClimbsOnTheWay(unittest.IsolatedAsyncioTestCase):
+    async def test_teleport_mode_makes_one_jump_per_move(self):
+        # 2026-11-29 04:18Z: five same-level hops 6 s apart in Teleport mode.
+        w = settled(World(zone_map=low_climb_high_map()))
+        await arrive(w, P(30000, 0, 2500))
+        long_ones = [t for t, length, _, _ in w.jumps if length > gov.limit("long_jump")]
+        for before, after in zip(long_ones, long_ones[1:]):
+            self.assertGreaterEqual(after - before, gov.limit("long_jump_every") - 1, "long jumps a long-jump minute apart, not a chain")
+        times = [t for t, _, _, _ in w.jumps]
+        for i in range(len(times) - 2):
+            self.assertGreater(times[i + 2] - times[i], gov.limit("budget_window") - 1, "at most two teleports in 30 s")
+
     """2026-11-29 03:50-03:58Z: hops of 1,100 units climbing 700 each, a 15,659-unit hop chosen
     by the level check, and a change of level 20,000 units away walked the whole way."""
 
     async def test_no_hop_climbs_and_none_is_longer_than_a_jump(self):
         w = settled(World(zone_map=low_climb_high_map()))
-        await w.go(P(30000, 0, 2500), mode="jump")
+        await arrive(w, P(30000, 0, 2500))
         for _, length, start, point in w.jumps:
             self.assertLessEqual(length, gov.limit("jump_reach") + 1, f"too long: {start} -> {point}")
             if length > gov.limit("level_near"):
@@ -1461,7 +1482,7 @@ class ClimbsOnTheWay(unittest.IsolatedAsyncioTestCase):
 
     async def test_only_the_climb_is_walked(self):
         w = settled(World(zone_map=low_climb_high_map()))
-        await w.go(P(30000, 0, 2500), mode="jump")
+        self.assertTrue(await arrive(w, P(30000, 0, 2500)))
         self.assertTrue(w.walks, "the climb is walked")
         self.assertLessEqual(w.walks[0][1], gov.limit("climb_walk"), "only the climb, not the 18,000 units to the target")
         self.assertEqual((w.here.x, w.here.z), (30000, 2500), "and the move went on to the target")

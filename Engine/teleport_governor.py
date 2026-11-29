@@ -829,8 +829,20 @@ def _level_checked(step, facts, target, purpose, attempt, mode="jump", ledger=No
     hop = same_level_hop(here, target, attempt.zone_map, reach, attempt.been + [here])
     rise = round(step.point.z - here.z)
     if hop is not None and not facts.indoors:
+        why = f"on his own level ({rise:+d} at the {step.kind} point)"
+        if mode == "jump" and ledger is not None:
+            # Teleport mode makes one jump per move, never a chain (2026-11-29 04:18Z: five
+            # same-level hops 6 s apart): the jump on his level ends the move, under the holds
+            # a jump of its length has.
+            length = flat(here, hop)
+            long_wait = ledger.long_jump_left(now)
+            if length > limit("hop_reach") and long_wait > 0:
+                return Step(WAIT, "a long jump was made only now", long_wait)
+            if length > ledger.travel_room(now):
+                return Step(WAIT, TRAVELLED, ledger.travel_wait(now, length))
+            return Step(JUMP, why, point=hop)
         attempt.been.append(here)
-        return Step(HOP, f"on his own level ({rise:+d} at the {step.kind} point)", point=hop)
+        return Step(HOP, why, point=hop)
     if attempt.walk in WALK_ENDED:
         return Step(DONE, "walked")
     if attempt.walk is None and not facts.walking and attempt.climbs < limit("climbs_most"):
@@ -1221,9 +1233,10 @@ async def go(hands, target, yaw=None, purpose="move", mode=None, ledger=None, kw
                 ledger.failed(target, hands.now())   # two of these leave the door alone for a while
             return "walked in"
         elif step.kind in (HOP, JUMP):
-            if step.kind == HOP:
-                hands.trail("hop", to=_short(step.point), length=round(flat(facts.here, step.point)),
-                            left=round(flat(step.point, target)), **({"why": step.reason} if step.reason else {}))
+            if step.kind == HOP or (step.kind == JUMP and step.reason):
+                hands.trail("hop" if step.kind == HOP else "jump_on_his_level", to=_short(step.point),
+                            length=round(flat(facts.here, step.point)), left=round(flat(step.point, target)),
+                            **({"why": step.reason} if step.reason else {}))
             outcome = await _teleport(hands, ledger, facts, step.point, yaw if step.kind == JUMP else None, kwargs, step.kind)
             if step.kind == JUMP:
                 if outcome == "refused":
