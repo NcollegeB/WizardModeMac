@@ -1091,6 +1091,8 @@ async def guarded_auto_quest_solo(self, *args_, **kwargs):
     if ((not in_team_up_instance(await self.client.zone_name()) or recovery.get("after_defeat"))
             and await health_guard(self.client)):
         return
+    if await resume_dungeon(self.client):   # back on his feet after a defeat that sent him out
+        return
     if await spell_training.step(self.client):
         return
     # After training, so the trainer's window and the spellbook are never open together.
@@ -1123,6 +1125,29 @@ async def guarded_auto_quest_solo(self, *args_, **kwargs):
 
 
 Quester.auto_quest_solo = guarded_auto_quest_solo
+
+# After each of its quest-step teleports Deimos presses the centre button of any message box that
+# is up (its "confirm exit dungeon early"): the Yes of "If you leave a Dungeon you will lose all
+# your progress". Mid-dungeon that box gets its No (the user, 2026-11-29: "do not leave mid
+# dungeon" "never" "unless he dies").
+_handle_questing_zone_change = Quester.handle_questing_zone_change
+
+
+async def guarded_questing_zone_change(self):
+    with contextlib.suppress(Exception):
+        text, buttons = await read_message_box(self.client)
+        if any(word in (text or "").lower() for word in phrases.DUNGEON_WORDS):
+            await note_dungeon_box(self.client, [text])
+            if await kept_in_dungeon(self.client, "leave the dungeon box"):
+                no = window_policy.pick_button([("", label) for _w, label in buttons])
+                if no is not None:
+                    await self.client.mouse_handler.click_window(buttons[no][0])
+                emit("dungeon_exit_declined", text=text[:120], pressed=buttons[no][1] if no is not None else None)
+                return
+    return await _handle_questing_zone_change(self)
+
+
+Quester.handle_questing_zone_change = guarded_questing_zone_change
 
 # Deimos treats "the quest arrow has no position" as a collect quest and searches the
 # whole zone by teleporting under it point by point. The arrow can also read empty for
@@ -2949,7 +2974,49 @@ async def after_defeat_step(client) -> bool:
         if joined:
             return True
     recovery["after_defeat"] = True   # the health guard runs even inside a team's instance
+    if pending["inside"] and not still_inside:
+        # Sent out of the dungeon: once his health is back, the game's own Resume Instance button
+        # (HUD, as Deimos's leader questing uses it) takes him back to where he was.
+        state["resume_dungeon"] = {"zone": pending["zone"], "at": time.time(), "tries": 0}
     return False
+
+
+RESUME_INSTANCE = ["WorldView", "windowHUD", "compassAndTeleporterButtons", "ResumeInstanceButton"]
+RESUME_FOR = 1800   # a dungeon left this long ago is not gone back to
+RESUME_TRIES = 2
+
+
+async def resume_dungeon(client) -> bool:
+    """After a defeat that sent him out of a dungeon and once the health guard is done: press the
+    HUD's Resume Instance button and check that it took him back in (the zone changed). True when
+    it acted. The user, 2026-11-29: "if he gets defeated he rejoins"."""
+    pending = state.get("resume_dungeon")
+    if not pending or recovery["active"] or recovery.get("after_defeat") or not await is_free(client):
+        return False
+    zone = await client.zone_name()
+    if (time.time() - pending["at"] > RESUME_FOR or pending["tries"] >= RESUME_TRIES or zone == pending["zone"]
+            or INSIDE.holds(zone)):
+        state.pop("resume_dungeon", None)   # back in already, or too late
+        return False
+    if not await is_visible_by_path(client, RESUME_INSTANCE):
+        state.pop("resume_dungeon", None)
+        emit("defeat_resume_none", zone=zone, dungeon=pending["zone"])
+        return False
+    pending["tries"] += 1
+    await click_window_by_path(client, RESUME_INSTANCE, True)
+    changed = None
+    for _ in range(40):
+        await asyncio.sleep(0.5)
+        now = await client.zone_name()
+        if now not in (zone, None, "") and not await client.is_loading():
+            changed = now
+            break
+    emit("defeat_resumed" if changed else "defeat_resume_failed", zone=zone, now=changed, dungeon=pending["zone"],
+         tries=pending["tries"])
+    if changed:
+        state.pop("resume_dungeon", None)
+        note_dungeon(INSIDE.enter(changed, "resumed after a defeat", outside=zone, now=time.time()))
+    return True
 
 
 async def use_fountain(client) -> bool:

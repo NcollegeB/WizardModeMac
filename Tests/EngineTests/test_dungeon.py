@@ -674,6 +674,64 @@ class StayingInTheDungeon(RoomCase):
         self.assertEqual(sent, ["W"])
 
 
+    def deimos_box(self):
+        """Deimos's press after its quest step's teleport, with the leave-a-dungeon box up."""
+        engine = self.engine
+        yes, no = object(), object()
+        box = ("If you leave a Dungeon you will lose all your progress in the Dungeon.", [(yes, "Yes"), (no, "No")])
+        self.client_.mouse_handler = mock.Mock(click_window=mock.AsyncMock())
+        original = mock.AsyncMock()
+        quester = mock.Mock(client=self.client_)
+        with mock.patch.object(engine, "read_message_box", mock.AsyncMock(return_value=box)), \
+                mock.patch.object(engine, "_handle_questing_zone_change", original):
+            self.run_async(engine.guarded_questing_zone_change(quester))
+        return original, self.client_.mouse_handler.click_window, no
+
+    def test_deimos_leave_early_press_gets_no_mid_dungeon(self):
+        original, click, no = self.deimos_box()
+        original.assert_not_awaited()
+        click.assert_awaited_once_with(no)
+        self.assertEqual([e["pressed"] for e in self.events("dungeon_exit_declined")], ["No"])
+
+    def test_after_a_defeat_deimos_may_leave(self):
+        self.engine.recovery["after_defeat"] = True
+        self.addCleanup(self.engine.recovery.update, after_defeat=False)
+        original, click, _no = self.deimos_box()
+        original.assert_awaited_once()
+        click.assert_not_awaited()
+
+
+class ResumeAfterADefeat(RoomCase):
+    def test_sent_out_he_goes_back_in_with_resume_instance(self):
+        engine, room = self.engine, self.room
+        client = self.game()
+        room.zone = STREET
+        engine.state["resume_dungeon"] = {"zone": TOWER, "at": time.time(), "tries": 0}
+        self.addCleanup(engine.state.pop, "resume_dungeon", None)
+
+        async def click(_client, path, *a):
+            if path == engine.RESUME_INSTANCE:
+                room.zone = TOWER
+        with mock.patch.object(engine, "is_visible_by_path", mock.AsyncMock(return_value=True)), \
+                mock.patch.object(engine, "click_window_by_path", click), \
+                mock.patch.object(engine, "recovery", dict(engine.recovery, active=False, after_defeat=False)):
+            self.assertTrue(self.run_async(engine.resume_dungeon(client)))
+        self.assertEqual([e["now"] for e in self.events("defeat_resumed")], [TOWER])
+        self.assertTrue(engine.INSIDE.holds(TOWER))
+        self.assertNotIn("resume_dungeon", engine.state)
+
+    def test_not_before_his_health_is_back(self):
+        engine = self.engine
+        client = self.game()
+        self.room.zone = STREET
+        engine.state["resume_dungeon"] = {"zone": TOWER, "at": time.time(), "tries": 0}
+        self.addCleanup(engine.state.pop, "resume_dungeon", None)
+        with mock.patch.object(engine, "click_window_by_path", mock.AsyncMock()) as click, \
+                mock.patch.object(engine, "recovery", dict(engine.recovery, active=True)):
+            self.assertFalse(self.run_async(engine.resume_dungeon(client)))
+        click.assert_not_awaited()
+
+
 class UnreadTargets(RoomCase):
     """Live, 2026-11-29 (Krokotopia's hub): a wisp already taken read as (0,0,0), the jump to it
     went for the Spiral door room's entrance beside the origin, and he walked into that room."""
