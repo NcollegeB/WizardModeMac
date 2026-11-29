@@ -1533,6 +1533,17 @@ class WalkWhileHolding(unittest.IsolatedAsyncioTestCase):
     """2026-11-29: the long-jump holds (30-45 s) were most of the travel time. While one runs he
     walks the route on his level, only where no mob stands within mob_clear of the way."""
 
+    def setUp(self):
+        gov.set_limit("hold_walk_from", 10.0)   # off by default (the user's pick, 2026-11-28); these test it on
+        self.addCleanup(gov.set_limit, "hold_walk_from", 1e9)
+
+    async def test_off_by_default(self):
+        gov.set_limit("hold_walk_from", 1e9)
+        w = self.world([])
+        await arrive(w, P(30000, 0))
+        self.assertFalse(any(kind == "walked_while_holding" for _, kind, _ in w.lines))
+        gov.set_limit("hold_walk_from", 10.0)
+
     def world(self, mobs):
         w = settled(World())
         w.mob_spots = mobs
@@ -1560,6 +1571,32 @@ class WalkWhileHolding(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(point.x, 40.0 * gov.limit("hold_walk_speed") + 1)
         self.assertIsNone(gov.hold_walk_point(P(0, 0), P(30000, 0), zone_map, 5.0, []), "a short hold is waited")
         self.assertIsNone(gov.hold_walk_point(P(0, 0), P(30000, 0), zone_map, 40.0, [(100.0, 100.0, 0.0)]), "a mob beside him")
+
+
+class LandingsOffMobs(unittest.IsolatedAsyncioTestCase):
+    """The user, 2026-11-29: avoid the mobs. A hop's spot with a mob beside it is moved to the
+    nearest walkable point clear of every mob."""
+
+    def test_the_spot_moves_off_a_mob(self):
+        zone_map = line_map(length=20000, spacing=250)
+        here, point, target = P(0, 0), P(5000, 0), P(15000, 0)
+        moved = gov.clear_landing(here, point, target, zone_map, [(5000.0, 200.0, 0.0)], lambda v: True)
+        self.assertGreater(math.hypot(moved.x - 5000, moved.y - 200), gov.limit("landing_mob_clear"))
+        self.assertLessEqual(gov.flat(moved, point), gov.limit("landing_mob_move"))
+        self.assertIs(gov.clear_landing(here, point, target, zone_map, [], lambda v: True), point, "no mobs: as planned")
+
+    async def test_a_hop_lands_clear_of_mobs(self):
+        w = settled(World(zone_map=line_map(length=40000, spacing=250)))
+        w.mob_spots = [(10000.0, 100.0, 0.0)]
+
+        async def mobs_now():
+            return list(w.mob_spots)
+
+        w.mobs = mobs_now
+        await w.go(P(30000, 0), mode="jump")
+        for _, _, _, point in w.jumps:
+            if gov.flat(point, P(30000, 0)) > 100:   # not the jump onto the target itself
+                self.assertGreater(math.hypot(point.x - 10000, point.y - 100), gov.limit("landing_mob_clear"))
 
 
 if __name__ == "__main__":
