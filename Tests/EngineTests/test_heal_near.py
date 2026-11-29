@@ -157,7 +157,7 @@ class Label:
 
 class Button:
     def __init__(self, world): self.world = world
-    async def is_control_grayed(self): return self.world.mark is None
+    async def is_control_grayed(self): return self.world.mark is None or self.world.grey_for_a_moment
 
 
 class Position:
@@ -189,6 +189,8 @@ class World:
         self.mark, self.recall_to, self.cool_down = None, None, 0
         self.keys, self.mobs, self.safety_trips = [], [], 0
         self.potions = 0.0
+        self.grey_for_a_moment = False   # the Recall button just after a new mark...
+        self.grey_after_mark = False     # ...when this is set
 
     async def window(self, root, path):
         if path == heal_here.RECALL_BUTTON:
@@ -202,6 +204,7 @@ class World:
         if key.name == "PAGE_DOWN" and self.mana >= 5:
             self.mana -= 5
             self.mark = (self.zone, self.at)
+            self.grey_for_a_moment = self.grey_after_mark
         elif key.name == "PAGE_UP":
             target = self.recall_to or self.mark
             if target:
@@ -389,6 +392,51 @@ class Trips(fakes.EngineTestCase):
         self.world.health = 616
         self.assertFalse(self.guard())
         self.assertEqual((self.world.zone, self.world.at), (RAMP, TOP), "recalled at 70%")
+
+    # -- mana in a heal for health
+
+    def test_a_heal_for_health_does_not_wait_for_the_mana_the_mark_cost(self):
+        # 2026-11-29 06:01: 90 of 111 mana, the Mark took 10, and he sat in the hub until 80%.
+        self.world.mana = 81
+        self.world.mobs = [(TOP[0] + 600, TOP[1], TOP[2])]
+        self.guard()
+        self.assertEqual(self.world.mana, 76)   # 70% of 109
+        self.world.health = 616
+        self.assertFalse(self.guard(), "70% health, mana well above the 30% line")
+        self.assertEqual(self.world.zone, RAMP)
+
+    def test_with_mana_below_the_line_he_waits_for_80_percent(self):
+        self.world.mana = 30   # 28%
+        self.world.health = 400
+        self.guard()
+        self.world.health, self.world.mana = 700, 80
+        self.assertTrue(self.guard(), "73% mana: not yet")
+        self.world.mana = 88
+        self.assertFalse(self.guard())
+
+    def test_mana_falling_below_the_line_during_a_heal_counts(self):
+        self.world.mobs = [(TOP[0] + 600, TOP[1], TOP[2])]
+        self.guard()
+        self.world.mana = 20
+        self.world.health = 700
+        self.assertTrue(self.guard())
+        self.world.mana = 88
+        self.assertFalse(self.guard())
+
+    def test_one_mark_press_when_the_mana_went(self):
+        # 06:07:56 and 06:07:58: pressed twice, 20 mana, because the button looked grey.
+        self.world.mark = (RAMP, (0.0, 0.0, 0.0))   # an older mark: the button was on
+        self.world.grey_after_mark = True
+        self.assertTrue(self.run_async(self.engine.set_waypoint(self.wizard, "health", wait=False)))
+        self.assertEqual(self.world.keys.count("PAGE_DOWN"), 1)
+        self.assertEqual(self.world.mana, 95)
+
+    def test_the_zone_clock_is_kept_by_the_watchdog(self):
+        with open(fakes.ENGINE_FILE, encoding="utf-8") as f:
+            source = f.read()
+        watchdog = source[source.index("async def watchdog"):]
+        watchdog = watchdog[:watchdog.index("\nasync def ")]
+        self.assertIn("teleport_governor.LEDGER.see_zone(now[\"zone\"], time.time(), world_state.loading_ended_at())", watchdog)
 
     def test_where_duels_cost_more_he_heals_further(self):
         self.engine.note_fight_cost(RAMP, 879, 246, 879)   # 72% of his health in one duel
