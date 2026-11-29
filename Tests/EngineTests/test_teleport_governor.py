@@ -1366,7 +1366,9 @@ class NeverPastTheTarget(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(w.jumps[-1][3].x, 800, "nearer than short_from: onto it")
         w = settled(World(zone_map=line_map(length=20000, spacing=100)))
         await w.go(P(9000, 0, 800), mode="jump")
-        self.assertEqual((w.jumps[0][3].x, w.jumps[0][3].z), (9000, 800), "high above the paths: onto it")
+        # A long jump onto another level is not made (level_change, 2026-11-29): he jumps to the
+        # route point on his own level under it, then the short lift onto the ledge.
+        self.assertEqual([(j[3].x, j[3].z) for j in w.jumps], [(9000, 0), (9000, 800)], "his level first, then onto it")
         self.assertEqual(w.walks, [])
 
     async def test_a_refused_landing_is_a_refused_jump(self):
@@ -1384,6 +1386,56 @@ class NeverPastTheTarget(unittest.IsolatedAsyncioTestCase):
         street.landed = []
         hop = gov.plan_hop(P(0, 0), P(20000, 0), street, 5100)
         self.assertEqual((hop.x, hop.y), (5000, 0))
+
+
+def two_floor_map():
+    """A street at z -610 along y from -15,000 to -22,000, whose route climbs to a floor at z 0
+    over its last stretch (Krokotopia's Chamber of Fire, 2026-11-29)."""
+    vertices = [P(-7400, -15000 - i * 500, -610) for i in range(11)]            # -15,000 .. -20,000, low floor
+    vertices += [P(-7400, -20000 - i * 500, -610 + i * 152.5) for i in range(1, 5)]  # a stair up to z 0
+    vertices += [P(-6500, -22000, 0)]
+    return gov.ZoneMap(vertices, travel.Graph(vertices, [(i, i + 1) for i in range(len(vertices) - 1)]))
+
+
+class EveryLandingChecked(unittest.IsolatedAsyncioTestCase):
+    """2026-11-29 03:22-03:23Z, Chamber of Fire: a 6,307-unit jump climbing 613 units was pulled
+    back, then a hop climbing 609 "landed", the client logged "CAMERA BUG: CAMERA DISTANCE IS
+    HUGE" and was lost. No teleport longer than level_near lands more than level_change above or
+    below him now; the farthest route point on his level is used, and the climb is walked."""
+
+    def test_the_route_point_on_his_level(self):
+        zone_map = two_floor_map()
+        hop = gov.same_level_hop(P(-7400, -15000, -610), P(-6500, -22000, 0), zone_map, 10000)
+        self.assertIsNotNone(hop)
+        self.assertLessEqual(abs(hop.z + 610), gov.limit("level_change"))
+        self.assertGreater(-hop.y, 19000, "as far along as his level goes")
+
+    async def test_a_jump_onto_the_upper_floor_goes_to_his_level_then_walks(self):
+        w = settled(World(at=P(-7400, -15000, -610), zone_map=two_floor_map()))
+        await w.go(P(-6500, -22000, 0), mode="jump")
+        for start, (_, _, _, point) in zip([P(-7400, -15000, -610)] + [j[3] for j in w.jumps], w.jumps):
+            self.assertFalse(gov.flat(start, point) > gov.limit("level_near") and abs(point.z - start.z) > gov.limit("level_change"),
+                             f"a long teleport onto another level: {start} -> {point}")
+        self.assertTrue(w.walks, "the climb is walked")
+
+    async def test_short_hops_mode_never_hops_onto_another_floor(self):
+        w = settled(World(at=P(-7400, -15000, -610), zone_map=two_floor_map()))
+        await w.go(P(-6500, -22000, 0), mode="hops")
+        here = P(-7400, -15000, -610)
+        for _, _, _, point in w.jumps:
+            self.assertFalse(gov.flat(here, point) > gov.limit("level_near") and abs(point.z - here.z) > gov.limit("level_change"))
+            here = point
+
+    def test_the_last_stretch_is_walked_not_hopped(self):
+        ledger = gov.Ledger()
+        ledger.see_zone(STREET, 0.0)
+        attempt = gov.Attempt(zone=STREET, zone_map=line_map())
+        step = gov.choose(facts(), P(3000, 0), "move", "hops", ledger, 1000.0, attempt)
+        self.assertEqual((step.kind, step.reason), (gov.WALK, "the last stretch is walked, not hopped"))
+        done = gov.Attempt(zone=STREET, zone_map=line_map(), walk="arrived")
+        self.assertEqual(gov.choose(facts(), P(3000, 0), "move", "hops", ledger, 1000.0, done).kind, gov.DONE)
+        far = gov.choose(facts(), P(8000, 0), "move", "hops", ledger, 1000.0, gov.Attempt(zone=STREET, zone_map=line_map()))
+        self.assertEqual(far.kind, gov.HOP, "farther out, hops as before")
 
 
 if __name__ == "__main__":

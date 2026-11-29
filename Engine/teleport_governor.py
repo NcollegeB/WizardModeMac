@@ -255,6 +255,19 @@ LIMITS = {
     "landing_farthest": Limit(900.0, "units", "...and at most this far (a point on the straight line can hang over nothing: near "
                               "the Nightside gate it put him in the clouds off the edge of the Commons, 2026-11-25)..."),
     "landing_rise": Limit(300.0, "units", "...and within this height of the door."),
+    "level_change": Limit(300.0, "units", "No teleport lands more than this higher or lower than where he stands: a change of "
+                          "level is walked along the zone's route, and a jump or hop goes to the farthest route point on "
+                          "his own level instead. On 2026-11-29 (03:22-03:23Z, Krokotopia's Chamber of Fire) a 6,307-unit "
+                          "jump climbing 613 units was pulled back, then a hop climbing 609 units \"landed\": the client "
+                          "logged \"CAMERA BUG: CAMERA DISTANCE IS HUGE\" and was lost 29 s later. Every landing is "
+                          "checked against the zone's map before he jumps (the user: \"why don't we check where the hops "
+                          "are gonna go before\")."),
+    "level_near": Limit(1500.0, "units", "...for a teleport longer than this, flat: a lift out of the ground, another floor "
+                        "of a room or a ledge beside him stays a teleport, as before."),
+    "walk_last": Limit(3500.0, "units", "Outside buildings, no hop is made toward a target this close: the rest is walked "
+                       "along the zone's route (the user, 2026-11-29: \"once its like 30-40 he could just walk\", after two "
+                       "hops of about 3,000 units lost the client). About 6 s of walking. One jump onto the target, checked "
+                       "against the map, is still made; where walking cannot get there, the hop is made."),
     "landing_side": Limit(60.0, "degrees", "...and on his side of it: within this angle of the line from the door back to him, "
                           "when the zone has no walking route to the door (with one, the landing is a point of that route). "
                           "On 2026-11-28 (21:17-21:35Z) the point picked for the Cyclops Lane door of the Commons lay 536 units "
@@ -715,6 +728,73 @@ def landing_point(here, door, zone_map, point=None, avoid=()):
     return make(here.x + (door.x - here.x) * part, here.y + (door.y - here.y) * part, door.z)
 
 
+def same_level(a, b) -> bool:
+    """b is within level_change of a in height."""
+    return abs(a.z - b.z) <= limit("level_change")
+
+
+def same_level_hop(here, target, zone_map, most, been=()):
+    """The farthest point of the walking route from here toward target that is within `most`
+    of here and still on his level (same_level), up to where the route first leaves it; None
+    when the route leaves his level straight away, there is no route, or the point gets no
+    hop_progress closer."""
+    graph = zone_map.graph if zone_map else None
+    if graph is None or not graph.v:
+        return None
+    start, goal = graph.nearest(here, height=True), graph.nearest(target, height=True)
+    path = graph.route(start, goal)
+    if not path or len(path) < 2:
+        return None
+    best = None
+    for index in path[1:]:
+        point = graph.v[index]
+        if not same_level(here, point):
+            break   # the route changes level here: the rest is walked
+        if (flat(here, point) <= most and all(flat(point, old) > limit("hop_revisit") for old in been)
+                and flat(point, target) < flat(here, target) - limit("hop_progress")):
+            best = point
+    if best is not None and flat(here, best) < limit("hop_shortest"):
+        return None
+    return best
+
+
+def _hop_walked(step, facts, target, purpose, attempt):
+    """`step`, unless it is a hop toward a target within walk_last outside buildings: then a walk
+    along the route (and the move ends once walked), or the hop when walking cannot start."""
+    if (step.kind != HOP or purpose != "move" or facts.indoors or flat(facts.here, target) > limit("walk_last")):
+        return step
+    if attempt.walk in WALK_ENDED:
+        return Step(DONE, "walked")
+    if attempt.walk is None and not facts.walking:
+        return Step(WALK, "the last stretch is walked, not hopped", avoid_doors=True)
+    return step
+
+
+def _level_checked(step, facts, target, purpose, attempt):
+    """`step`, unless it teleports him farther than level_near onto another level (level_change): then a hop to the
+    farthest route point on his level (same_level_hop), or a walk along the route, or the end
+    of the move when walking went as far as it goes."""
+    if step.kind not in (HOP, JUMP, LAND) or step.point is None or purpose not in ("move", "door"):
+        return step
+    here = facts.here
+    if same_level(here, step.point) or flat(here, step.point) <= limit("level_near"):
+        return step
+    if attempt.zone_map is None:
+        return Step(MAP)
+    reach = max(flat(here, step.point), limit("hop_shortest"))
+    hop = same_level_hop(here, target, attempt.zone_map, reach, attempt.been + [here])
+    rise = round(step.point.z - here.z)
+    if hop is not None and not facts.indoors:
+        if hop not in attempt.been:
+            attempt.been.append(here)
+        return Step(HOP, f"on his own level ({rise:+d} at the {step.kind} point)", point=hop)
+    if attempt.walk in WALK_ENDED:
+        return Step(DONE, "walked")
+    if attempt.walk is None and not facts.walking:
+        return Step(WALK, f"a change of level ({rise:+d}) is walked", avoid_doors=purpose != "door")
+    return Step(DONE, "walked as far as walking goes")
+
+
 def choose(facts, target, purpose, mode, ledger, now, attempt) -> Step:
     """The next step of a move to `target`; nothing that moves him in the first seconds after a
     refused or pulled-back jump (refusal_settle).
@@ -722,7 +802,8 @@ def choose(facts, target, purpose, mode, ledger, now, attempt) -> Step:
     purpose: "move" (an ordinary call), "door" (land short of a zone door and walk in), and
     "landing" or "hop over" (a teleport the engine wants made as one: never walked straight
     or in walk mode, though the cool-down and refused places still apply)."""
-    step = _choose(facts, target, purpose, mode, ledger, now, attempt)
+    step = _level_checked(_choose(facts, target, purpose, mode, ledger, now, attempt), facts, target, purpose, attempt)
+    step = _hop_walked(step, facts, target, purpose, attempt)
     settle = ledger.settle_left(now)
     if step.kind in MOVES and settle > 0:
         return Step(WAIT, f"settling: {ledger.cool_why or 'a jump was refused'}", settle)
@@ -1086,7 +1167,7 @@ async def go(hands, target, yaw=None, purpose="move", mode=None, ledger=None, kw
         elif step.kind in (HOP, JUMP):
             if step.kind == HOP:
                 hands.trail("hop", to=_short(step.point), length=round(flat(facts.here, step.point)),
-                            left=round(flat(step.point, target)))
+                            left=round(flat(step.point, target)), **({"why": step.reason} if step.reason else {}))
             outcome = await _teleport(hands, ledger, facts, step.point, yaw if step.kind == JUMP else None, kwargs, step.kind)
             if step.kind == JUMP:
                 if outcome == "refused":
