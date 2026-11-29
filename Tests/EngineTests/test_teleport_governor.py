@@ -1515,5 +1515,19 @@ class BlockedClimb(unittest.IsolatedAsyncioTestCase):
         w.walk = real_walk
 
 
+class GentleRamp(unittest.IsolatedAsyncioTestCase):
+    """2026-11-29 05:14Z: up the Chamber of Fire's ramp, the level check made jumps of about 500
+    units every 8 to 22 s. A ramp that climbs a little at every point is walked."""
+
+    async def test_a_ramp_is_walked_not_jumped_in_short_steps(self):
+        vertices = [P(i * 500, 0, i * 120) for i in range(41)]   # 20,000 units rising 4,800
+        zone_map = gov.ZoneMap(vertices, travel.Graph(vertices, [(i, i + 1) for i in range(len(vertices) - 1)]))
+        w = settled(World(zone_map=zone_map))
+        await arrive(w, P(20000, 0, 4800))
+        short = [length for _, length, _, _ in w.jumps if 300 < length < gov.limit("level_near")]
+        self.assertEqual(short, [], "no short jumps up the ramp")
+        self.assertTrue(w.walks)
+
+
 if __name__ == "__main__":
     unittest.main()
