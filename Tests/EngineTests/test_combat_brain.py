@@ -188,6 +188,74 @@ class AreaAttacks(unittest.TestCase):
         self.assertEqual(said(p), ("attack", "Dark Sprite", "A"))
 
 
+def area(dmg=200, low=170, pips=3, ready=True):
+    return b.Card("ar", "Scarecrow", "damage", dmg, low, "Death", aoe=True, pips=pips, accuracy=.85, ready=ready)
+
+
+def mass_trap(): return b.Card("mt", "Mass Death Trap", "trap", places=DEATH_TRAP, aoe=True, pips=0)
+
+
+class GroupsOfEnemies(unittest.TestCase):
+    """User, 2026-11-29: "BETTER COMBAT FOR GROUPS OF ENEMIES (AKA PRIO AOE IF MULTIPLE ENEMIES)"."""
+
+    def full_hand(self):
+        return [trap(), trap(), blade(), sprite(), ghoul(), banshee(), wave(150)]
+
+    def test_area_attack_wins_a_near_tie_with_a_single_hit(self):
+        p = plan(me(3, hp=879, max_hp=879), [foe("A", 310), foe("B", 310)], self.full_hand())
+        self.assertEqual(p.action, "aoe")
+
+    def test_a_blade_still_goes_on_before_the_area_attack(self):
+        p = plan(me(1, hp=879, max_hp=879), [foe("A", 310), foe("B", 310)], self.full_hand())
+        self.assertEqual(p.action, "blade")
+
+    def test_a_clearly_better_single_hit_still_goes_first(self):
+        p = plan(me(2, hp=879, max_hp=879), [foe("A", 150), foe("B", 150)], [ghoul(), wave(60), sprite()])
+        self.assertEqual(said(p)[:2], ("attack", "Ghoul"))
+
+    def test_saves_for_an_area_attack_that_wipes_the_group_in_short_modes_too(self):
+        # 3 pips away: the fast and safe modes look 2 rounds ahead, so the wipe was out of sight
+        # and a Dark Sprite went now.
+        for mode in ("fast", "safe", "auto"):
+            p = plan(me(1, hp=879, max_hp=879), [foe("A", 150), foe("B", 150), foe("C", 150)],
+                     [sprite(), area(ready=False)], mode)
+            self.assertEqual(p.action, "pass", mode)
+
+    def test_traps_are_held_for_an_area_attack_that_kills_through_them(self):
+        cards = [sprite(), area(200, 190, 3, ready=False)]
+        foes = [foe("A", 250, mods=[DEATH_TRAP]), foe("B", 250)]
+        held = b._hold_traps_for(("attack", 0, 0), cards, me(1), foes, pips=1, in_danger=False)
+        self.assertEqual((held[0].name, held[1].name), ("Scarecrow", "A"))
+
+    def test_two_casts_of_an_area_attack_count_as_a_quick_kill(self):
+        foes = [foe("A", 150), foe("B", 150)]
+        self.assertEqual(b._quick_kill([sprite(), wave(100)], me(1), foes, 1), ("aoe", 1, None))
+        self.assertEqual(b._quick_kill([sprite(), wave(100)], me(1), [foe("A", 120)], 1), ("attack", 0, 0),
+                         "one enemy left: an area attack is no better than a single hit of the same cost")
+
+    def test_an_area_trap_goes_on_every_enemy_before_the_area_attack(self):
+        foes = [foe("A", 500), foe("B", 500), foe("C", 500)]
+        p = plan(me(1), foes, [mass_trap(), wave(60)])
+        self.assertEqual(said(p)[:2], ("trap", "Mass Death Trap"))
+        state = b._State(tuple(b._Foe(i, 500.0, ()) for i in range(3)), (), (0, 1), 1, 1.0)
+        after, _ = b._apply(state, ("trap", 0, 0), [mass_trap(), wave(60)], b.MODES["auto"])
+        self.assertTrue(all(f.mods == (DEATH_TRAP,) for f in after.foes))
+
+    def test_an_area_trap_aims_at_an_enemy_it_adds_to_and_is_not_recast(self):
+        foes = [foe("A", 500, mods=[DEATH_TRAP]), foe("B", 500), foe("C", 500)]
+        p = plan(me(1), foes, [mass_trap(), wave(60)])
+        if p.action == "trap":
+            self.assertNotEqual(p.target.name, "A")
+        trapped = [foe(n, 500, mods=[DEATH_TRAP]) for n in "ABC"]
+        self.assertNotEqual(plan(me(1), trapped, [mass_trap(), wave(60)]).action, "trap")
+
+    def test_an_area_attack_with_no_config_line_is_never_waited_for(self):
+        no_area = frozenset({"attack", "trap", "blade", "heal", "ward"})
+        p = plan(me(1, hp=879, max_hp=879), [foe("A", 150), foe("B", 150), foe("C", 150)],
+                 [sprite(), area(ready=False)], "fast", allowed=no_area)
+        self.assertEqual(said(p)[:2], ("attack", "Dark Sprite"))
+
+
 class HealingAndModes(unittest.TestCase):
     def test_heal_under_the_mode_line(self):
         hand = [pixie(), sprite()]
