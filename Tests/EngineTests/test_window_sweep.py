@@ -146,6 +146,32 @@ class Reading(unittest.TestCase):
         self.assertEqual(reads.count("shopGUI"), 2)
         self.assertEqual([key for key, _tree, _window in found], ["WorldView/shopGUI"])
 
+    def test_a_look_lets_the_other_loops_run(self):
+        # 2026-11-29 00:52-00:58Z: a fresh look at every window held the engine for 31 s at a
+        # time, and combat, dialogue and the stall watch waited for it.
+        many = [FakeWindow(f"menu{i}", [FakeWindow(f"txt{j}", text="words") for j in range(30)]) for i in range(5)]
+        root = FakeWindow("root", [FakeWindow("WorldView", many)])
+        ticks = []
+
+        async def other_loop():
+            while True:
+                ticks.append(1)
+                await asyncio.sleep(0)
+
+        async def both():
+            beside = asyncio.ensure_future(other_loop())
+            found = await ws.look(root, {})
+            beside.cancel()
+            return found
+
+        found = asyncio.run(both())
+        self.assertEqual(len(found), 5)
+        self.assertGreaterEqual(len(ticks), 5 * 30 // ws.YIELD_EVERY, "the other loop ran while the windows were read")
+
+    def test_tree_size_counts_what_was_read(self):
+        tree = asyncio.run(ws.snapshot(FakeWindow("menu", [FakeWindow("a", [FakeWindow("b")]), FakeWindow("c")])))
+        self.assertEqual(ws.tree_size(tree), 3)
+
     def test_open_windows_names_the_kind(self):
         root = FakeWindow("root", [FakeWindow("WorldView", [FakeWindow("shopGUI", [FakeWindow("exit")])])])
         self.assertEqual(asyncio.run(ws.open_windows(root))[0]["kind"], "shop")

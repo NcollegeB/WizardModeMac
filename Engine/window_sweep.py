@@ -17,6 +17,7 @@ Nothing here imports wizwalker, so the choices are tested on any Python.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import re
 
@@ -30,6 +31,11 @@ Tracker = policy.Tracker
 
 MAX_WINDOWS = 600
 SNAPSHOT_LIMIT = 150
+# Every read of a window is a read of the game's memory that holds the event loop while it runs.
+# A fresh look at every window took 31 s at a time on 2026-11-29 (00:52-00:58Z, stalled on a
+# photo quest), and combat, dialogue and the stall watch all waited each time. So a look lets
+# the other loops run between windows.
+YIELD_EVERY = 10
 # Kinds the sweep never closes with a close button (they have rules or owners of their own).
 # Tutorials are stepped through page by page instead (engine.step_through_tutorials): a close
 # button picked from all of a tutorial's buttons could be its Skip.
@@ -120,11 +126,15 @@ async def snapshot(window, limit=SNAPSHOT_LIMIT, name=None) -> dict:
     `limit` windows. The format of Tests/EngineTests/fixtures/windows (window_policy.read_tree)."""
     root = {"name": await _name(window) if name is None else name, "_handle": window, "children": []}
     budget, stack = [limit], [(window, root)]
+    looked_at = 0
     while stack and budget[0] > 0:
         current, node = stack.pop()
         for child in await _children(current):
             if budget[0] <= 0:
                 break
+            looked_at += 1
+            if looked_at % YIELD_EVERY == 0:
+                await asyncio.sleep(0)   # the other loops run between windows (YIELD_EVERY)
             if not await _visible(child):
                 continue
             budget[0] -= 1
@@ -136,6 +146,16 @@ async def snapshot(window, limit=SNAPSHOT_LIMIT, name=None) -> dict:
             node["children"].append(entry)
             stack.append((child, entry))
     return root
+
+
+def tree_size(tree) -> int:
+    """How many windows a snapshot read (for the log of a slow look)."""
+    count, stack = 0, list(tree.get("children") or [])
+    while stack:
+        node = stack.pop()
+        count += 1
+        stack.extend(node.get("children") or [])
+    return count
 
 
 def _quick_skip(name) -> bool:
@@ -151,7 +171,9 @@ async def look(root, cache=None):
     With `cache` (a dict kept by the caller), a window seen at the last look is not read again,
     which keeps a look every few seconds cheap; clear it to read everything afresh."""
     tops = []
-    for child in await _children(root):
+    for index, child in enumerate(await _children(root)):
+        if index % YIELD_EVERY == YIELD_EVERY - 1:
+            await asyncio.sleep(0)
         if not await _visible(child):
             continue
         name = await _name(child)
@@ -169,6 +191,7 @@ async def look(root, cache=None):
         if cache is not None and key in cache:
             out.append(cache[key])
             continue
+        await asyncio.sleep(0)   # between windows, the other loops run (YIELD_EVERY)
         tree = await snapshot(window, name=name)
         out.append((key, tree, policy.read_tree(tree, key)))
     if cache is not None:
