@@ -314,7 +314,7 @@ class TheLedger(unittest.TestCase):
         self.assertLessEqual(ledger.cooling(130.0), 0)
         ledger.expect(P(0, 0), P(2000, 0), STREET, 200.0)
         self.assertEqual(ledger.check_jump(P(50, 0), STREET, 203.0), "pulled back")
-        self.assertAlmostEqual(ledger.cooling(203.0), 30.0)
+        self.assertAlmostEqual(ledger.cooling(203.0), 27.0, msg="30 s from the jump (made at 200), not from 203")
         self.assertIsNone(ledger.check_jump(P(50, 0), STREET, 204.0), "judged once")
 
     def test_judging_the_last_jump(self):
@@ -1292,6 +1292,27 @@ class PulledBackAcrossTheCommons(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(records[0]["zone_age"], 0)
         self.assertGreater(records[0]["seconds_after"], 0)
         self.assertEqual(w.landed[:1], [(STREET, 4000.0, 0.0)], "the hop that landed")
+
+    async def test_the_hold_after_a_pull_back_counts_from_the_jump(self):
+        """The user, 2026-11-29: "can it be 10-30 seconds instead". A pull-back is noticed at the
+        next move; counted from then, he stood still up to 45 s in the Sunken City tower."""
+        ledger = gov.Ledger()
+        ledger.see_zone(STREET, 0.0)
+        ledger.expect(P(0, 0), P(9000, 0), STREET, 100.0)
+        self.assertEqual(ledger.check_jump(P(0, 0), STREET, 115.0), "pulled back")   # noticed 15 s on
+        self.assertLessEqual(ledger.cooling(115.0), 15.0, "30 s from the jump, not from when it was noticed")
+        self.assertGreater(ledger.cooling(115.0), 0)
+        ledger = gov.Ledger()
+        ledger.see_zone(STREET, 0.0)
+        ledger.expect(P(0, 0), P(9000, 0), STREET, 100.0)
+        ledger.check_jump(P(0, 0), STREET, 128.0)   # noticed late: the cool-down still waits a little
+        self.assertAlmostEqual(ledger.cooling(128.0), gov.limit("refusal_settle"))
+        ledger = gov.Ledger()
+        ledger.see_zone(STREET, 0.0)
+        ledger.expect(P(0, 0), P(9000, 0), STREET, 100.0)
+        ledger.check_jump(P(0, 0), STREET, 101.0)   # noticed at once: 10 s settle, 30 s in all
+        self.assertAlmostEqual(ledger.settle_left(101.0), gov.limit("refusal_settle") - 1.0)
+        self.assertAlmostEqual(ledger.cooling(101.0), gov.limit("cool_down") - 1.0)
 
     async def test_teleport_mode_walks_once_even_a_hop_is_pulled_back(self):
         w = settled(World())

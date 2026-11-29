@@ -66,6 +66,21 @@ final class ScreenWatchdogTests: XCTestCase {
                                                line("Cancel", y: 0.6)]))
     }
 
+    func testTutorialPageIsSteppedWithNext() throws {
+        // A lesson or tip with a Next button: reported as "tutorial" with Next as its button, and
+        // SKIP TUTORIAL is not taken for its way out.
+        let popup = try XCTUnwrap(PopupClassifier.classify([
+            line("Your Spellbook holds your cards. Open it with the P key.", y: 0.42),
+            line("NEXT", x: 0.6, y: 0.62), line("SKIP TUTORIAL", x: 0.4, y: 0.62)]))
+        XCTAssertEqual(popup.kind, "tutorial")
+        XCTAssertEqual(popup.button, "NEXT")
+    }
+
+    func testNextOnTheDialogueRowIsNotATutorial() {
+        XCTAssertNil(PopupClassifier.classify([line("Will you help me, young wizard?", y: 0.84),
+                                               line("Next", x: 0.7, y: 0.88)]))
+    }
+
     func testUnknownCentredBoxIsOnlyAModal() throws {
         let popup = try XCTUnwrap(PopupClassifier.classify([line("Are you sure you want to leave?", y: 0.45),
                                                             line("Yes", x: 0.42, y: 0.55), line("No", x: 0.58, y: 0.55)]))

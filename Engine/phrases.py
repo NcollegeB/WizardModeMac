@@ -57,6 +57,8 @@ TABLE = (
         "teleport", "go", "play", "quit", "logout", "log out",
         # changing what he has
         "delete", "trash", "discard", "equip", "learn", "train",
+        # a game tutorial's SKIP TUTORIAL asks whether to quit the game (engine._through_a_tutorial)
+        "skip tutorial",
     ), "Button labels no closer ever presses.", ("window_policy",),
         ids={"buy": ("CrownShopSWF.lang Buy", "ConfirmationWindowSWF.lang Buy"), "purchase": ("GUI2.lang PurchaseWord",),
              "crowns": ("CrownShopSWF.lang Crowns",), "upgrade": ("GUI.lang ButtonUpgradeText", "GUI.lang Subscribe"),
@@ -74,6 +76,9 @@ TABLE = (
             ids={"no": ("GUI.lang No",), "decline": ("GUI.lang DECLINE",), "ignore": ("GUI.lang IgnoreDo",),
                  "later": ("GUI.lang Later",), "dismiss": ("GUI.lang Dismiss",), "done": ("GUI.lang DONE",)}),
     Phrases("OK_LABELS", ("ok", "okay"), "A lone OK, which only acknowledges.", ("window_policy",)),
+    Phrases("NEXT_LABELS", ("next", "continue"),
+            "The button that turns a tutorial's, tip's or help page's page (\"NEXT\" on the game's "
+            "TutorialWindow).", ("window_policy",)),
     Phrases("ACCEPT_LABELS", ("accept", "accept quest"), "A quest offer's Accept.", ("window_policy",),
             ids={"accept": ("GUI.lang ACCEPT",)}),
     Phrases("RECONNECT_LABEL", ("reconnect",),
@@ -146,11 +151,20 @@ TABLE = (
                  "crowded": ("GUI.lang RealmPopulationHigh",), "full": ("GUI.lang RealmPopulationFull",)}),
 
     # --- game tutorials (engine.py) -------------------------------------------------------------
+    Phrases("ACTIVITY_WORDS", ("photomancy",),
+            "A quest step of an activity the engine does not play, in its text or its icon's file name: "
+            "\"Practice Photomancy in Golem Court\", Art_Quest_Photomancy.dds (a camera quest, 2026-11-26). "
+            "The game's quest data has no activity type for it.", ("engine",)),
     Phrases("TUTORIAL_APPROACH", (r"approach the ([a-z]+)",),
             "What a tutorial asks him to walk up to (\"Approach the puppet, and we shall begin your lesson.\"); "
             "the group is the word to look for among the zone's objects.", ("engine",), pattern=True),
     Phrases("TEAM_UP_LEAVE", ("cancel", "leave", "quit"),
             "Buttons of the Team Up queue that leave it.", ("engine",)),
+    Phrases("TEAM_UP_CANCEL_ASKED", ("cancel team up",),
+            "The box the game shows after the queue's Cancel: \"Team Up! Are you sure you want to cancel Team "
+            "Up?\" (live, 2026-11-29 01:49Z). The Team Up code presses its Yes, for this box only.", ("engine",)),
+    Phrases("TEAM_UP_CANCEL_YES", ("yes",),
+            "That box's button that cancels (centerButton \"Yes\"; rightButton is \"No\").", ("engine",)),
 
     # --- doors (mac_adapter.py) -----------------------------------------------------------------
     Phrases("DOOR_PROMPT", ("to enter",), "The \"Press X to enter\" prompt of a door.", ("mac_adapter",)),
@@ -168,7 +182,7 @@ TABLE = (
             ids={"no": ("GUI.lang No",), "decline": ("GUI.lang DECLINE",), "ignore": ("GUI.lang IgnoreDo",),
                  "later": ("GUI.lang Later",), "done": ("GUI.lang DONE",)}),
     Phrases("otherLabels", ("yes", "accept", "endorse", "join", "add friend", "trade", "confirm", "buy", "teleport",
-                            "reconnect", "quit"),
+                            "reconnect", "quit", "next"),
             "Other button labels, read so they are not taken for the box's text.", ("ScreenWatchdog.swift",),
             side=APP, ids={"accept": ("GUI.lang ACCEPT",), "confirm": ("GUI2.lang Confirm",),
                            "buy": ("CrownShopSWF.lang Buy", "ConfirmationWindowSWF.lang Buy"),
@@ -224,6 +238,7 @@ QUEST_OFFER_MAY_PRESS = words("QUEST_OFFER_MAY_PRESS")
 MONEY_WORDS = words("MONEY_WORDS")
 CLOSE_LABELS = words("CLOSE_LABELS")
 OK_LABELS = words("OK_LABELS")
+NEXT_LABELS = words("NEXT_LABELS")
 ACCEPT_LABELS = words("ACCEPT_LABELS")
 RECONNECT_LABEL = words("RECONNECT_LABEL")[0]
 RECONNECT_TEXT = words("RECONNECT_TEXT")[0]
@@ -243,7 +258,10 @@ TRAINER_ENTRY = re.compile("|".join(words("TRAINER_ENTRY")), re.IGNORECASE)
 TRAINER_FREE = words("TRAINER_FREE")[0]
 REALM_LOAD = words("REALM_LOAD")
 TEAM_UP_LEAVE = words("TEAM_UP_LEAVE")
+TEAM_UP_CANCEL_ASKED = words("TEAM_UP_CANCEL_ASKED")
+TEAM_UP_CANCEL_YES = words("TEAM_UP_CANCEL_YES")
 TUTORIAL_APPROACH = re.compile(words("TUTORIAL_APPROACH")[0])
+ACTIVITY_WORDS = words("ACTIVITY_WORDS")
 DOOR_PROMPT = words("DOOR_PROMPT")[0]
 DOOR_PROMPT_NOT = words("DOOR_PROMPT_NOT")[0]
 CRASH_TITLES = words("CRASH_TITLES")

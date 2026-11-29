@@ -305,6 +305,15 @@ class SmartCombat(SprintyCombat):
             me.potions = float(await self.client.stats.potion_charge())
         except Exception:
             me.potions = 0.0
+        if me.potions >= 1:
+            # A potion is planned only when the duel shows its button (2026-11-29: planned with
+            # it hidden, nothing drunk, and the fight lost) and the flask holds one.
+            try:
+                from src.paths import potion_usage_path
+                from src.utils import is_visible_by_path
+                me.potion_ready = bool(await is_visible_by_path(self.client, potion_usage_path))
+            except Exception:
+                me.potion_ready = False
         foes = [await self._member(m) for m in await self.get_enemies()]
         self._learn_from_hits(round_no, foes)
         for f in foes:
@@ -324,7 +333,8 @@ class SmartCombat(SprintyCombat):
                           card=plan.card.name if plan.card else None,
                           target=plan.target.name if plan.target else None, reason=plan.reason,
                           score=plan.score, options=plan.options, health=me.health, pips=me.pips,
-                          incoming=self._incoming,
+                          incoming=self._incoming, potions=me.potions, potion_ready=me.potion_ready,
+                          heal_line="heal" in self._allowed,
                           enemies=[(f.name, f.health, len(f.traps())) for f in foes],
                           hand=whole, castable=[f"{c.name}:{c.kind}" for c in cards if c.ready],
                           taken={f.name: f.taken for f in foes if f.taken})

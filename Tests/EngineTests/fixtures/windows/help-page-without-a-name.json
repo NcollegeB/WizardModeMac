@@ -1,0 +1,30 @@
+{
+ "name": "help-page-without-a-name",
+ "seen": "The game's help pages (GardeningHelp01.gui, PetDerbyHelp.gui, MiloBarkerHelp.gui...) have no top window name (Tools/Probes/probe_gui_layers.py, 2026-11-26), so only their Next button tells them.",
+ "source": "Made up from those layouts' names; replace with a capture.",
+ "context": {
+  "seconds_up": 2,
+  "idle": 2
+ },
+ "tree": {
+  "name": "",
+  "children": [
+   {
+    "name": "txtHelp",
+    "text": "Plant seeds in your garden and tend them as they grow."
+   },
+   {
+    "name": "btnNext"
+   },
+   {
+    "name": "btnX"
+   }
+  ]
+ },
+ "expect": {
+  "kind": "tutorial",
+  "action": "press",
+  "rule": "tutorial_next",
+  "button": "btnNext"
+ }
+}

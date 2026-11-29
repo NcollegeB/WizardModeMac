@@ -1,6 +1,6 @@
 {
  "name": "tutorial-lesson",
- "seen": "2026-11-26 13:55Z: the hunt walked into the Duel Arena and its Advanced Combat lesson held him there for an hour; the window was classed social because its text says \"my friend\".",
+ "seen": "2026-11-26 13:55Z: the hunt walked into the Duel Arena and its Advanced Combat lesson held him there for an hour; the window was classed social because its text says \"my friend\". Until 2026-11-29 it was left alone as dialogue, and a tutorial then sat on screen with nothing pressing it.",
  "source": "Window and button names as engine._through_a_tutorial and _tutorial_text read them. The text is made up around the words reported from that run (\"my friend\", \"Approach the puppet, and we shall begin your lesson.\").",
  "context": {
   "seconds_up": 90,
@@ -17,12 +17,17 @@
    {
     "name": "NextButton",
     "text": "NEXT"
+   },
+   {
+    "name": "SkipButton",
+    "text": "SKIP TUTORIAL"
    }
   ]
  },
  "expect": {
-  "kind": "dialogue",
-  "action": "leave",
-  "rule": "dialogue"
+  "kind": "tutorial",
+  "action": "press",
+  "rule": "tutorial_next",
+  "button": "NextButton"
  }
 }

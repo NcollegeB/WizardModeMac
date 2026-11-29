@@ -30,7 +30,9 @@ from __future__ import annotations
 
 import window_policy
 
-UNDOABLE_ACTIVITIES = ("fishing", "gardening", "crafting", "pet")
+# photomancy: the camera quests ("Practice Photomancy in Golem Court"), found by their step's
+# words and icon (engine.tracked_quest_activity) since the quest data has no type for them.
+UNDOABLE_ACTIVITIES = ("fishing", "gardening", "crafting", "pet", "photomancy")
 # Which button answers a message box is window_policy.py's (the one never-press list).
 
 # What the engine does about each cause (engine.py carries them out).

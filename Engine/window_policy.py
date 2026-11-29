@@ -36,7 +36,7 @@ import worlds   # the game's own words and window names for a paywall (it import
 # The English this module reads in labels and box texts: phrases.py, the one table of it, with the
 # game's string ids. Other closers and the tests read these names here.
 from phrases import (ACCEPT_LABELS, CHALLENGE_TEXT, CLOSE_LABELS, ENDORSE_TEXT, ERROR_TEXT,  # noqa: F401
-                     MONEY_WORDS, NEVER_PRESS, OK_LABELS, QUEST_OFFER_MAY_PRESS, QUEST_TEXT, RECONNECT_LABEL,
+                     MONEY_WORDS, NEVER_PRESS, NEXT_LABELS, OK_LABELS, QUEST_OFFER_MAY_PRESS, QUEST_TEXT, RECONNECT_LABEL,
                      RECONNECT_TEXT, SOCIAL_TEXT, TEAM_UP_TEXT)
 
 # --- the one never-press list, and buttons that close ---------------------------------------
@@ -51,8 +51,8 @@ from phrases import (ACCEPT_LABELS, CHALLENGE_TEXT, CLOSE_LABELS, ENDORSE_TEXT, 
 NEVER_IN_NAMES = ("buy", "sell", "purchase", "crown", "accept", "confirm", "upgrade", "subscribe", "accesspass")
 # Parts of a button's name, in order of preference ("Close_Button", "btnExit", "btnNoThanks").
 CLOSE_NAME_PARTS = ("close", "exit", "nothanks", "decline", "cancel", "dismiss", "done")
-# Whole words of a button's name that close it when it shows no label ("noButton").
-CLOSE_NAME_WORDS = ("no", "ignore", "skip", "later", "reject")
+# Whole words of a button's name that close it when it shows no label ("noButton", "btnX").
+CLOSE_NAME_WORDS = ("no", "ignore", "skip", "later", "reject", "x")
 OK_NAMES = ("ok", "btnok", "okbutton")
 
 # --- window kinds -----------------------------------------------------------------------------
@@ -67,6 +67,7 @@ CONFIRM = "confirm"      # the game's own confirm boxes the engine never answers
 SOCIAL = "social"        # an invitation or request from another player, or the endorse panel
 ERROR = "error"          # disconnected, reported, or "unable to find your zone" (Reconnect)
 REWARD = "reward"        # a reward or level-up window
+TUTORIAL = "tutorial"    # the game's lessons, tips and help pages: Next until they end, then Close
 INFO = "info"            # a box whose only button is OK
 SHOP = "shop"            # a shop, the bank, a book or another menu left open over the world
 BOX = "box"              # a message box asking something else ("Are you sure?")
@@ -76,11 +77,16 @@ UNKNOWN = "unknown"
 SCREEN_NAMES = ("windowHUD", "PageFlip", "TransitionWindow", "WorldView")
 SCREEN_PARTS = ("hud", "chat", "radar", "compass", "minimap", "cursor", "tooltip", "loading", "duel", "combat",
                 "battle")
-# A game tutorial (TutorialWindow) is the game's own lesson, not a pop-up: NEXT steps through it
-# (engine._through_a_tutorial) and SKIP TUTORIAL asks whether to quit the game, so no closer
-# answers it. Its words are no guide: the Duel Arena's lesson says "my friend" and was taken for
-# a player's request (live run, 2026-11-26).
-DIALOGUE_NAMES = ("wndDialogMain", "NPCServicesWin", "NPCRangeWin", "TutorialWindow")
+DIALOGUE_NAMES = ("wndDialogMain", "NPCServicesWin", "NPCRangeWin")
+# The game's lessons, tips and help pages (TUTORIAL), by a whole word of their name, digits after
+# it allowed: Tutorial.gui's TutorialWindow, TipWindow, HelpQuestingTips, HintWindow, the
+# GardeningHelp01 pages (the game's GUI files, Tools/Probes/probe_gui_layers.py). A window with
+# a Next button that no other rule claims is one too, whatever its name: help pages are often
+# unnamed. They used to be left alone as dialogue, and on 2026-11-29 a tutorial sat on screen
+# with nothing pressing it (the user: "either hit next and then close"). Their words are no
+# guide: the Duel Arena's lesson says "my friend" and was taken for a player's request (live run,
+# 2026-11-26). SKIP TUTORIAL is never pressed: it asks whether to quit the game.
+TUTORIAL_NAME_WORDS = ("tutorial", "tip", "tips", "hint", "hints", "help", "lesson", "ftue")
 SOCIAL_NAME_PARTS = ("endorse", "friendrequest", "friendinvite")
 # The texts that tell a window's kind are phrases.py's. A player's request (SOCIAL_TEXT)
 # wins over quest words, so a player's invitation that names a quest is never accepted as a quest
@@ -105,6 +111,12 @@ NO_SAFE_BUTTON = "no_safe_button"
 # Rules that leave a window by design (it has an owner or a loop of its own). Only NO_SAFE_BUTTON
 # windows count as "no rule" for the unknown-window record.
 BY_DESIGN = ("owned", "screen", "dialogue", "team_up", "quest_box", "confirm")
+
+# Tutorials (TutorialSteps): Next presses on one window before only its close button is tried,
+# Next presses in a row that changed nothing, and close presses before it is left alone.
+TUTORIAL_PAGES = 40
+TUTORIAL_NEXT_MISSES = 2
+TUTORIAL_CLOSE_TRIES = 3
 
 
 # --- text helpers ---------------------------------------------------------------------------
@@ -188,6 +200,38 @@ def pick_button(buttons, preferred=None):
     return min(ranked)[1] if ranked else None
 
 
+def is_next(name, label) -> bool:
+    """A button that turns a tutorial's page: labelled Next (or Continue), or named so with no label."""
+    label = said(label)
+    return label in NEXT_LABELS or (not label and "next" in name_words(name))
+
+
+def is_skip(name, label) -> bool:
+    """A Skip button. On a tutorial it may skip the whole lesson (SKIP TUTORIAL asks whether to quit
+    the game), so it is never a tutorial's way out."""
+    return "skip" in said(label).split() or "skip" in name_words(name)
+
+
+def next_button(buttons):
+    """Index of the Next button in [(name, label)], or None. Never a never-press or Skip button."""
+    for i, (name, label) in enumerate(buttons):
+        name, label = name or "", label or ""
+        if is_next(name, label) and not is_skip(name, label) and not never_press(name, label):
+            return i
+    return None
+
+
+def tutorial_close_button(buttons, preferred=None):
+    """Index of the button that closes a tutorial (Close, Exit, X, Done, a lone OK), or None.
+    Next and Skip buttons are not among them, and a lone OK beside a Skip button is still lone."""
+    allowed = [i for i, (name, label) in enumerate(buttons)
+               if not is_skip(name or "", label or "") and not is_next(name or "", label or "")]
+    if is_skip("", preferred or ""):
+        preferred = None
+    pick = pick_button([buttons[i] for i in allowed], preferred)
+    return None if pick is None else allowed[pick]
+
+
 def accept_button(buttons):
     """Index of a quest offer's Accept button in [(name, label)], or None."""
     for i, (name, label) in enumerate(buttons):
@@ -268,6 +312,11 @@ def _wall_kind(window):
     return None
 
 
+def tutorial_named(name) -> bool:
+    """True for a window whose name says it is a lesson, tip or help page (TUTORIAL_NAME_WORDS)."""
+    return any(re.sub(r"\d+$", "", word) in TUTORIAL_NAME_WORDS for word in name_words(name))
+
+
 def lone_ok(window) -> bool:
     return len(window.buttons) == 1 and is_ok(*window.buttons[0]) and not never_press(*window.buttons[0])
 
@@ -284,6 +333,8 @@ def classify(window) -> str:
     wall = _wall_kind(window)
     if wall:
         return wall
+    if tutorial_named(window.name):
+        return TUTORIAL
     if RECONNECT_TEXT in words or RECONNECT_LABEL in labels:
         return ERROR
     if "endorse" in name or ENDORSE_TEXT in words or any(part in name for part in SOCIAL_NAME_PARTS):
@@ -306,6 +357,8 @@ def classify(window) -> str:
         return SHOP
     if "messagebox" in name or any("messagebox" in squash(inner) for inner in window.names):
         return BOX
+    if next_button(window.buttons) is not None:
+        return TUTORIAL   # a page with a Next button: a help page whatever its name
     if window.empty:
         # A top window with nothing visible inside it and nothing to read: a layer the client keeps
         # over the world, with nothing to answer. The live check (2026-11-26) recorded two on every
@@ -327,24 +380,39 @@ class Decision:
     owner: str | None = None    # with rule "owned": who holds the window
 
 
-def decide(window, now=None, first_seen=None, idle=0.0, owners=None, popup=False, preferred=None) -> Decision:
+def decide(window, now=None, first_seen=None, idle=0.0, owners=None, popup=False, preferred=None,
+           next_spent=False) -> Decision:
     """What to do about one window now.
 
     now: the clock. first_seen: when this window was first seen (now if unknown). idle: seconds
     since the wizard last made progress. owners: the Owners registry (None: nobody holds anything).
     popup: the window came up as a pop-up (a message box, or the screen watchdog's report) rather
     than being found by the sweep, so an unknown one is answered like a box. preferred: the label
-    the screen read on the button it would press.
+    the screen read on the button it would press. next_spent: a tutorial's Next presses are used up
+    (TutorialSteps), so only its close button is pressed.
     """
     now = time.time() if now is None else now
     first_seen = now if first_seen is None else first_seen
     kind = classify(window)
     owner = owners.owner(kind, now) if owners is not None else None
+    if not owner and owners is not None and kind == TUTORIAL and not tutorial_named(window.name):
+        # Known as a tutorial only by its Next button: a feature's own window (held as unknown)
+        # is not stepped through.
+        owner = owners.owner(UNKNOWN, now)
     if owner:
         return Decision(LEAVE, kind, "owned", owner=owner)
     if kind in (SCREEN, DIALOGUE, TEAM_UP, CONFIRM):
         return Decision(LEAVE, kind, kind)
     buttons = window.buttons
+    if kind == TUTORIAL:
+        # Next until it ends, then Close, Exit or X (the user, 2026-11-29). Never Skip.
+        turn = None if next_spent else next_button(buttons)
+        if turn is not None:
+            return Decision(PRESS, kind, "tutorial_next", turn)
+        close = tutorial_close_button(buttons, preferred)
+        if close is not None:
+            return Decision(PRESS, kind, "tutorial_close", close)
+        return Decision(LEAVE, kind, NO_SAFE_BUTTON)
     if kind in (WALL, UPSELL):
         choice = pick_button(buttons)
         return Decision(PRESS, kind, kind, choice) if choice is not None else Decision(LEAVE, kind, NO_SAFE_BUTTON)
@@ -375,6 +443,73 @@ def decide(window, now=None, first_seen=None, idle=0.0, owners=None, popup=False
     return Decision(PRESS, kind, "left_open", choice)
 
 
+def after_press(before, after) -> str:
+    """What a press on a window did, from a fresh look: "gone" (after is None: no longer open),
+    "turned" (it says or offers something else now), or "nothing"."""
+    if after is None:
+        return "gone"
+    if (after.texts, after.buttons) != (before.texts, before.buttons):
+        return "turned"
+    return "nothing"
+
+
+class TutorialSteps:
+    """Where the closer is with each tutorial, tip or help window, so each press is checked.
+
+    Next is pressed while each press turns the page. After TUTORIAL_NEXT_MISSES presses in a row
+    that changed nothing, or TUTORIAL_PAGES pages, only its close button is pressed. A window still
+    there after TUTORIAL_CLOSE_TRIES close presses is left alone for GIVE_UP_SECONDS and reported:
+    pressing on and on is no use (the user's rule: check each action took, never retry blindly)."""
+
+    def __init__(self):
+        self.windows = {}      # key -> {"pages", "misses", "closes"}
+        self.left_alone = {}   # key -> when it was left alone
+
+    def _of(self, key):
+        return self.windows.setdefault(key, {"pages": 0, "misses": 0, "closes": 0})
+
+    def open_now(self, keys):
+        """The tutorials open now; the ones that closed are forgotten (one coming back is new)."""
+        for key in list(self.windows):
+            if key not in keys:
+                del self.windows[key]
+
+    def may_act(self, key, now=None) -> bool:
+        now = time.time() if now is None else now
+        return now - self.left_alone.get(key, -GIVE_UP_SECONDS - 1) >= GIVE_UP_SECONDS
+
+    def next_spent(self, key) -> bool:
+        steps = self._of(key)
+        return steps["pages"] >= TUTORIAL_PAGES or steps["misses"] >= TUTORIAL_NEXT_MISSES
+
+    def pages(self, key) -> int:
+        return self._of(key)["pages"]
+
+    def note(self, key, rule, outcome, now=None) -> str:
+        """Count one checked press (rule "tutorial_next" or "tutorial_close", outcome from
+        after_press). Returns "closed", "turned", "again" (try once more) or "stuck" (left alone)."""
+        now = time.time() if now is None else now
+        steps = self._of(key)
+        if outcome == "gone":
+            self.windows.pop(key, None)
+            return "closed"
+        if rule == "tutorial_next":
+            if outcome == "turned":
+                steps["pages"] += 1
+                steps["misses"] = 0
+                return "turned"
+            steps["misses"] += 1
+            return "again"
+        if outcome == "turned":
+            return "turned"   # its close button led to another page (a last "Are you done?")
+        steps["closes"] += 1
+        if steps["closes"] >= TUTORIAL_CLOSE_TRIES:
+            self.left_alone[key] = now
+            self.windows.pop(key, None)
+            return "stuck"
+        return "again"
+
+
 def no_rule(decision) -> bool:
     """True for a decision that leaves a window nobody answers: it is recorded after a minute."""
     return decision.action == LEAVE and decision.rule == NO_SAFE_BUTTON
@@ -385,6 +520,8 @@ def no_rule(decision) -> bool:
 # Kinds a feature can open on purpose. Invitations, paywalls and error boxes are never opened on
 # purpose, so a hold never covers them: a friend request is declined even during spell training.
 OPENED_ON_PURPOSE = (QUEST, SHOP, REWARD, INFO, BOX, UNKNOWN)
+# A tutorial is the game's, and is opened by nobody on purpose: only a hold that names TUTORIAL
+# covers one (the NPC hunt stepping through a lesson itself, the player at the keyboard).
 HOLD_SECONDS = 300.0
 
 

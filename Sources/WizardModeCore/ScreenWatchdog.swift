@@ -8,9 +8,10 @@ import UniformTypeIdentifiers
 /// A pop-up the screen shows. `id` stays the same while the same pop-up stays up.
 public struct ScreenPopup: Codable, Equatable, Sendable {
     public var id: String
-    /// endorse, friend, invitation, upsell, reconnect (the engine presses Reconnect), disconnected,
-    /// reported (another player reported the account), modal. The engine closes every kind; the last
-    /// three only after they stay up 15 s, in case the engine opened them itself.
+    /// endorse, friend, invitation, upsell, reconnect (the engine presses Reconnect), tutorial (a
+    /// lesson, tip or help page with a Next button: the engine presses Next until it ends, then its
+    /// close button), disconnected, reported (another player reported the account), modal. The engine
+    /// closes every kind; the last three only after they stay up 15 s, in case the engine opened them itself.
     public var kind: String
     public var text: String
     /// The closing label read on screen, if one was.
@@ -81,7 +82,8 @@ public struct GhostWindow: Codable, Equatable, Sendable {
 /// Reads the visible text of one game frame for pop-ups. Pure, so it is tested with fixtures.
 public enum PopupClassifier {
     static let closeLabels = ["close", "not now", "no thanks", "no", "decline", "ignore", "cancel", "skip", "later", "ok", "done"]
-    static let otherLabels = ["yes", "accept", "endorse", "join", "add friend", "trade", "confirm", "buy", "teleport", "reconnect", "quit"]
+    static let otherLabels = ["yes", "accept", "endorse", "join", "add friend", "trade", "confirm", "buy", "teleport", "reconnect", "quit",
+                              "next"]
 
     static func normalized(_ text: String) -> String {
         text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" }).joined(separator: " ")
@@ -122,6 +124,13 @@ public enum PopupClassifier {
         if has(["you have been reported", "account suspension", "inappropriate language"]) {
             return ScreenPopup(id: fingerprint("reported|" + words), kind: "reported", text: String(text.prefix(300)),
                                button: closeButton.flatMap { label in buttons.first { normalized($0.text) == label }?.text } ?? "OK")
+        }
+        // A tutorial, tip or help page: text with a Next button above the NPC dialogue's row. The
+        // engine presses Next until the page ends and then its close button, never Skip (user,
+        // 2026-11-29: "either hit next and then close").
+        if !body.isEmpty, let next = buttons.first(where: { normalized($0.text) == "next" && $0.bounds.midY <= 0.8 }) {
+            return ScreenPopup(id: fingerprint("tutorial|" + words), kind: "tutorial", text: String(text.prefix(300)),
+                               button: next.text)
         }
         let kind: String
         if has(["disconnected", "lost connection", "connection to the server", "connection has been lost"]) {

@@ -38,7 +38,10 @@ POPUP_RETRY_SECONDS = 4.0
 # User rule, 2026-11-24: any box that pops up is closed. Every kind the app reports is pressed with
 # a safe close button and logged. "reconnect" is the game's "Unable to find your zone on server"
 # box: its Reconnect is pressed.
-CLOSABLE_KINDS = {"endorse", "friend", "invitation", "upsell", "reconnect", "modal", "disconnected", "reported"}
+# "tutorial": a lesson, tip or help page with a Next button (Next until it ends, then its close
+# button, as window_policy decides for a TUTORIAL window).
+CLOSABLE_KINDS = {"endorse", "friend", "invitation", "upsell", "reconnect", "modal", "disconnected", "reported",
+                  "tutorial"}
 # Generic boxes may belong to something the engine is doing itself (a spell trainer or shop
 # confirm). Those are answered within seconds, so these kinds are only pressed once a box has
 # stayed up this long.

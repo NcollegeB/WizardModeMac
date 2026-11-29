@@ -31,8 +31,10 @@ Tracker = policy.Tracker
 MAX_WINDOWS = 600
 SNAPSHOT_LIMIT = 150
 # Kinds the sweep never closes with a close button (they have rules or owners of their own).
+# Tutorials are stepped through page by page instead (engine.step_through_tutorials): a close
+# button picked from all of a tutorial's buttons could be its Skip.
 NOT_CLOSED = (policy.SCREEN, policy.DIALOGUE, policy.TEAM_UP, policy.QUEST, policy.WALL, policy.UPSELL,
-              policy.CONFIRM)
+              policy.CONFIRM, policy.TUTORIAL)
 
 
 def skip_window(name, texts) -> bool:

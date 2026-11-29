@@ -17,6 +17,8 @@ final class OptionRoundTripTests: XCTestCase {
         case let value as Bool: object[key] = !value
         case let value as String where key == "travelMode":
             object[key] = EngineFlags.travelModes.first { $0 != value }
+        case let value as String where key == "teamUpWaitMinutes":
+            object[key] = EngineFlags.teamUpWaits.first { $0 != value }
         case is String where key == "combatMode":
             return nil  // one choice left in the app ("auto")
         case is String:

@@ -197,7 +197,9 @@ LIMITS = {
                             "take (mac_adapter): the game had hold of him, or the client had stopped. In the 1-hour Teleport "
                             "soak of PR #41 (2026-11-27 07:08Z) a walk began 2.6 s after a refused jump, did not move him, and "
                             "the client was lost 2 s later; on 2026-11-26 it was lost 4 s (07:57Z) and 4.5 s (17:42Z) after one."),
-    "cool_down": Limit(30.0, "seconds", "After a refused or pulled-back jump, moves are walked (or wait) this long. Every "
+    "cool_down": Limit(30.0, "seconds", "After a refused or pulled-back jump, moves are walked (or wait) this long, counted "
+                       "from the jump (a pull-back is noticed at the next move; counted from then, the hold reached 45 s, "
+                       "2026-11-29, and the user asked for 10 to 30 s). Every "
                        "drop traced on 2026-11-26 came within seconds of one: 07:57Z refused then lost 4 s later; 08:03Z a "
                        "known refused spot; 09:45Z refused right after a scene; 09:48Z pulled back, then refused indoors. "
                        "Replaces the 8 s hold after a refusal, which was shorter than the gap to the next drop."),
@@ -433,12 +435,20 @@ class Ledger:
         if target is not None:
             self.failed(target, now)
 
-    def pulled_back(self, target, now, length=0.0, zone=None):
+    def pulled_back(self, target, now, length=0.0, zone=None, made_at=None):
         """The game put him back where a jump of `length` started. In that zone, Teleport mode's
         jumps are cut short for a while (jump_reach_in); one no longer than hop_reach pulled back
-        makes walking necessary (walk_needed)."""
+        makes walking necessary (walk_needed).
+
+        made_at: when that jump was made. The settle and the cool-down count from it, not from
+        now: a pull-back is noticed only at the next move, and counted from then the hold ran
+        to 45 s while he stood still (2026-11-29 01:5xZ, the Sunken City tower, until two
+        Wailing Wraiths pulled him into a duel; the user: "can it be 10-30 seconds instead").
+        The cool-down still runs at least refusal_settle from now, so a pull-back noticed late
+        is not jumped straight past."""
         self.outcomes["pulled back"] += 1
-        self.cool_from, self.cool_why = now, "a jump was pulled back"
+        since = now if made_at is None else max(min(made_at, now), now - (limit("cool_down") - limit("refusal_settle")))
+        self.cool_from, self.cool_why = since, "a jump was pulled back"
         self.failed(target, now)
         zone = zone or self.zone
         if not zone or length <= 0:
@@ -471,7 +481,8 @@ class Ledger:
         if jump is None or here is None or zone != jump["zone"] or now - jump["at"] > limit("outcome_window"):
             return None
         if flat(here, jump["start"]) <= limit("pulled_back_start") and flat(here, jump["target"]) > limit("pulled_back_from"):
-            self.pulled_back(jump["target"], now, length=flat(jump["start"], jump["target"]), zone=jump["zone"])
+            self.pulled_back(jump["target"], now, length=flat(jump["start"], jump["target"]), zone=jump["zone"],
+                             made_at=jump["at"])
             return "pulled back"
         outcome = "landed" if flat(here, jump["target"]) <= limit("landed_within") else "moved on"
         self.outcomes[outcome] += 1

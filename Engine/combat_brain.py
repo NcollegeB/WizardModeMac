@@ -101,6 +101,9 @@ class Member:
     # earlier hits (resistance, weakness and my gear boost all show up here). 1.0 = as estimated.
     taken: Dict[str, float] = field(default_factory=dict)
     potions: float = 0.0       # full potions in the flask
+    # The duel shows the potion button this round. On 2026-11-29 (01:50Z, round 6, 138 of 851
+    # health) a potion was planned with the button hidden, nothing was drunk, and he lost.
+    potion_ready: bool = True
 
     def taken_from(self, school: str) -> float:
         return self.taken.get(norm_school(school), 1.0)
@@ -539,8 +542,9 @@ def plan_round(me: Member, foes: Sequence[Member], cards: Sequence[Card], mode: 
                                                  f"worst hit {me.incoming:.0f})")
     # A potion is the last resort (the user's rule): only when the worst round so far would
     # kill the wizard outright, no heal card can be cast, and the fight can't simply be won now.
+    # Never with the potion button hidden: then the other ways of staying up are planned.
     one_shot = me.incoming > 0 and me.health <= me.incoming
-    if one_shot and me.potions >= 1 and not (heals and "heal" in allowed):
+    if one_shot and me.potions >= 1 and me.potion_ready and not (heals and "heal" in allowed):
         last_one_dies = len(alive) == 1 and can_kill_now(cards, me, alive, pips)
         if not last_one_dies:
             return Plan("potion", None, me,
