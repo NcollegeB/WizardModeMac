@@ -1,0 +1,26 @@
+{
+ "name": "tutorial-skip-only",
+ "seen": "2026-11-26: the Duel Arena lesson's last page says what to walk up to and offers only SKIP TUTORIAL, which asks whether to quit the game.",
+ "source": "Window names as engine._through_a_tutorial and _tutorial_text read them; the text is the one reported.",
+ "context": {
+  "seconds_up": 90,
+  "idle": 90
+ },
+ "tree": {
+  "name": "TutorialWindow",
+  "children": [
+   {
+    "name": "MessageText",
+    "text": "Approach the puppet, and we shall begin your lesson."
+   },
+   {
+    "name": "SkipButton"
+   }
+  ]
+ },
+ "expect": {
+  "kind": "tutorial",
+  "action": "leave",
+  "rule": "no_safe_button"
+ }
+}

@@ -1,0 +1,29 @@
+{
+ "name": "help-page-held-as-unknown",
+ "seen": "A feature's own window with a Next button (held as unknown) is not stepped through.",
+ "source": "As help-page-without-a-name.json, with a side task's hold.",
+ "context": {
+  "seconds_up": 2,
+  "idle": 2,
+  "owner": {
+   "name": "side task"
+  }
+ },
+ "tree": {
+  "name": "",
+  "children": [
+   {
+    "name": "txtHelp",
+    "text": "Plant seeds in your garden and tend them as they grow."
+   },
+   {
+    "name": "btnNext"
+   }
+  ]
+ },
+ "expect": {
+  "kind": "tutorial",
+  "action": "leave",
+  "rule": "owned"
+ }
+}

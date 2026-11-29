@@ -1,0 +1,31 @@
+{
+ "name": "tutorial-last-page",
+ "seen": "2026-11-29: the user asked for every tutorial to get Next until it ends, then its close button.",
+ "source": "TutorialWindow and SkipButton as the engine reads them (engine._through_a_tutorial); the close button's name is made up (Close_Button, unlabelled, as most of the game's close buttons are). Replace with a capture.",
+ "context": {
+  "seconds_up": 10,
+  "idle": 10
+ },
+ "tree": {
+  "name": "TutorialWindow",
+  "children": [
+   {
+    "name": "MessageText",
+    "text": "That is all for now. Good luck, young wizard!"
+   },
+   {
+    "name": "SkipButton",
+    "text": "SKIP TUTORIAL"
+   },
+   {
+    "name": "Close_Button"
+   }
+  ]
+ },
+ "expect": {
+  "kind": "tutorial",
+  "action": "press",
+  "rule": "tutorial_close",
+  "button": "Close_Button"
+ }
+}

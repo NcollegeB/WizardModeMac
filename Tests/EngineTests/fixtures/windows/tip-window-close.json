@@ -1,0 +1,31 @@
+{
+ "name": "tip-window-close",
+ "seen": "The game's tips (TipWindow, HelpQuestingTips) were known only to world_state's busy check; no closer answered them.",
+ "source": "Window name from the game's GUI files (world_state.POPUP_WINDOWS); its insides are made up. Replace with a capture.",
+ "context": {
+  "seconds_up": 3,
+  "idle": 3
+ },
+ "tree": {
+  "name": "TipWindow",
+  "children": [
+   {
+    "name": "txtTip",
+    "text": "Tip: your Quest Helper arrow points the way to your next goal."
+   },
+   {
+    "name": "chkDontShowAgain"
+   },
+   {
+    "name": "btnClose",
+    "text": "Close"
+   }
+  ]
+ },
+ "expect": {
+  "kind": "tutorial",
+  "action": "press",
+  "rule": "tutorial_close",
+  "button": "btnClose"
+ }
+}

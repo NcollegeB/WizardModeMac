@@ -45,6 +45,9 @@ final class DeimosEngineTests: XCTestCase {
         XCTAssertEqual(EngineFlags(travelMode: EngineFlags.defaultTravelMode).launchArguments, start + learnAndWear,
                        "the engine starts with the same default")
         XCTAssertEqual(EngineFlags(travelMode: "fly").travelMode, EngineFlags.defaultTravelMode)
+        XCTAssertEqual(EngineFlags(teamUpWaitMinutes: "10").launchArguments, start + learnAndWear + ["--team-up-wait-minutes", "10"])
+        XCTAssertEqual(EngineFlags(teamUpWaitMinutes: "7").launchArguments, start + learnAndWear, "the default is the engine's own")
+        XCTAssertEqual(EngineFlags(teamUpWaitMinutes: "99").teamUpWaitMinutes, EngineFlags.defaultTeamUpWait)
         XCTAssertEqual(EngineFlags(stayInWorld: true, stayWorld: "Krokotopia").launchArguments,
                        start + ["--stay-in-world", "--stay-world", "Krokotopia"] + learnAndWear)
         XCTAssertEqual(EngineFlags(stayInWorld: true).launchArguments, start + ["--stay-in-world"] + learnAndWear,
@@ -103,12 +106,13 @@ final class DeimosEngineTests: XCTestCase {
         let engine = DeimosEngine(layout: .checkout(root), runDirectory: root.appendingPathComponent("run"))
         try engine.setFlags(EngineFlags(questing: true, combat: false, dialogue: true, sideQuests: false))
         let object = try JSONSerialization.jsonObject(with: Data(contentsOf: engine.controlFile)) as? [String: Any]
-        XCTAssertEqual(object?.filter { !["combatMode", "travelMode", "stayWorld"].contains($0.key) } as? [String: Bool],
+        XCTAssertEqual(object?.filter { !["combatMode", "travelMode", "stayWorld", "teamUpWaitMinutes"].contains($0.key) } as? [String: Bool],
                        ["questing": true, "combat": false, "dialogue": true, "sideQuests": false, "potions": true, "healthGuard": true,
                         "restartFrozenGame": false, "teamUpAfterLoss": false, "teamUpAlways": true, "stayInWorld": false, "member": false, "spellTraining": true, "spellTrainingDryRun": false,
                         "autoEquip": true, "autoEquipDryRun": false, "smartCombat": true])
         XCTAssertEqual(object?["combatMode"] as? String, "auto")
         XCTAssertEqual(object?["travelMode"] as? String, EngineFlags.defaultTravelMode)
+        XCTAssertEqual(object?["teamUpWaitMinutes"] as? String, "7", "the engine reads teamUpWaitMinutes; 7 unless the user picks another")
         XCTAssertEqual(object?["stayWorld"] as? String, "", "the engine reads stayWorld; empty is the world he is in")
         let older = try JSONDecoder().decode(EngineFlags.self, from: Data(#"{"questing": false, "combat": true, "dialogue": true, "sideQuests": true}"#.utf8))
         XCTAssertEqual(older, EngineFlags(questing: false), "settings saved before the potion toggle existed still load")

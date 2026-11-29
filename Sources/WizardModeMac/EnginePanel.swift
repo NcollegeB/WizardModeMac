@@ -517,15 +517,23 @@ struct EnginePanel: View {
                                         systemImage: "heart.fill", school: .life)
                         }
                         Toggle(isOn: $session.flags.teamUpAfterLoss) {
-                            OptionLabel(title: "Team Up after a boss loss", detail: "Rematch with other wizards, solo after 5 min",
+                            OptionLabel(title: "Team Up after a boss loss", detail: "Rematch with other wizards, solo after the wait below",
                                         systemImage: "person.3.fill", school: .balance)
                         }
-                        .help("Off by default. After a lost duel, the next sigil on that quest is entered through Team Up. If no team forms in 5 minutes, he goes in alone.")
+                        .help("Off by default. After a lost duel, the next sigil on that quest is entered through Team Up. If no team forms in the wait below, he leaves the queue (and checks it is gone) and goes in alone.")
                         Toggle(isOn: $session.flags.teamUpAlways) {
                             OptionLabel(title: "Always use Team Up first", detail: "Every boss or dungeon that offers it, no loss needed",
                                         systemImage: "person.3.sequence.fill", school: .balance)
                         }
-                        .help("On by default. Tries Team Up once at every boss fight or dungeon entrance where the game shows the Team Up button, without waiting to lose first. If no team forms in 5 minutes, he goes in alone.")
+                        .help("On by default. Tries Team Up once at every boss fight or dungeon entrance where the game shows the Team Up button, without waiting to lose first. If no team forms in the wait below, he leaves the queue (and checks it is gone) and goes in alone.")
+                        Picker("Wait for a team", selection: $session.flags.teamUpWaitMinutes) {
+                            ForEach(EngineFlags.teamUpWaits, id: \.self) { minutes in
+                                Text("\(minutes) min").tag(minutes)
+                            }
+                        }
+                        .pickerStyle(.segmented).padding(.leading, 38)
+                        .disabled(!session.flags.teamUpAfterLoss && !session.flags.teamUpAlways)
+                        .help("How long he waits in the Team Up queue before he leaves it and goes in alone. 7 minutes by default: many dungeons and side quests are too hard solo. Changes apply to the next queue.")
                     }
                     Card(title: "Spell training", systemImage: nil) {
                         Toggle(isOn: $session.flags.spellTraining) {

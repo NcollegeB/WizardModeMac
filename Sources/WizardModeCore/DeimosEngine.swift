@@ -42,12 +42,18 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     /// How he moves inside a zone: "jump" (one teleport), "hops" (short teleports that never
     /// overshoot) or "walk" (on foot along the zone's paths, one jump where walking cannot get there).
     public var travelMode: String
+    /// Minutes he waits in the Team Up queue before he leaves it and goes in alone (the user,
+    /// 2026-11-29: "make it so he waits in team up for like 7 minutes", since many dungeons and
+    /// side quests are too hard solo). One of `teamUpWaits`.
+    public var teamUpWaitMinutes: String
 
     /// The planner weighs kill time itself; the Balanced/Fast/Safe/Boss styles were taken out of
     /// the app (user, 2026-11-26), and a saved older choice falls back to "auto".
     public static let combatModes = ["auto"]
     public static let travelModes = ["jump", "hops", "walk"]
     public static let defaultTravelMode = "hops"
+    public static let teamUpWaits = ["5", "7", "10", "15"]
+    public static let defaultTeamUpWait = "7"
     /// Which defaults saved switches were written under. 2 (2026-11-28): "Learn school spells" and
     /// "Wear best gear" on by default (the user: "keep learn school spells, and wear best gear on by
     /// default"). Until then the window saved every switch whenever one changed, so an off saved
@@ -69,7 +75,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
                 teamUpAfterLoss: Bool = false, teamUpAlways: Bool = true, stayInWorld: Bool = false, stayWorld: String = "",
                 member: Bool = false, spellTraining: Bool = true, spellTrainingDryRun: Bool = false,
                 autoEquip: Bool = true, autoEquipDryRun: Bool = false, smartCombat: Bool = true, combatMode: String = "auto",
-                travelMode: String = EngineFlags.defaultTravelMode) {
+                travelMode: String = EngineFlags.defaultTravelMode, teamUpWaitMinutes: String = EngineFlags.defaultTeamUpWait) {
         self.questing = questing; self.combat = combat; self.dialogue = dialogue; self.sideQuests = sideQuests
         self.potions = potions; self.healthGuard = healthGuard; self.restartFrozenGame = restartFrozenGame
         self.teamUpAfterLoss = teamUpAfterLoss; self.teamUpAlways = teamUpAlways
@@ -81,6 +87,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
         self.smartCombat = smartCombat
         self.combatMode = EngineFlags.combatModes.contains(combatMode) ? combatMode : "auto"
         self.travelMode = EngineFlags.travelModes.contains(travelMode) ? travelMode : EngineFlags.defaultTravelMode
+        self.teamUpWaitMinutes = EngineFlags.teamUpWaits.contains(teamUpWaitMinutes) ? teamUpWaitMinutes : EngineFlags.defaultTeamUpWait
     }
 
     public init(from decoder: Decoder) throws {
@@ -107,6 +114,8 @@ public struct EngineFlags: Codable, Equatable, Sendable {
         combatMode = EngineFlags.combatModes.contains(mode) ? mode : "auto"
         let travel = try values.decodeIfPresent(String.self, forKey: .travelMode) ?? EngineFlags.defaultTravelMode
         travelMode = EngineFlags.travelModes.contains(travel) ? travel : EngineFlags.defaultTravelMode
+        let wait = try values.decodeIfPresent(String.self, forKey: .teamUpWaitMinutes) ?? EngineFlags.defaultTeamUpWait
+        teamUpWaitMinutes = EngineFlags.teamUpWaits.contains(wait) ? wait : EngineFlags.defaultTeamUpWait
     }
 
     /// The live switch is sent only with its feature: there is no dry run in the app any more.
@@ -130,6 +139,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
             + trainingArguments + equipArguments
             + (smartCombat ? [] : ["--no-smart-combat"]) + (combatMode == "auto" ? [] : ["--combat-mode", combatMode])
             + (travelMode == EngineFlags.defaultTravelMode ? [] : ["--travel-mode", travelMode])
+            + (teamUpWaitMinutes == EngineFlags.defaultTeamUpWait ? [] : ["--team-up-wait-minutes", teamUpWaitMinutes])
     }
 }
 
@@ -238,6 +248,7 @@ public struct EngineStatus: Codable, Equatable, Sendable {
     public var smartCombat: Bool?
     public var combatMode: String?
     public var travelMode: String?
+    public var teamUpWaitMinutes: String?
 
     /// The toggles a running engine reports, over `base` for any it does not report.
     public func flags(over base: EngineFlags) -> EngineFlags {
@@ -250,7 +261,8 @@ public struct EngineStatus: Codable, Equatable, Sendable {
                     spellTrainingDryRun: spellTrainingDryRun ?? base.spellTrainingDryRun,
                     autoEquip: autoEquip ?? base.autoEquip, autoEquipDryRun: autoEquipDryRun ?? base.autoEquipDryRun,
                     smartCombat: smartCombat ?? base.smartCombat, combatMode: combatMode ?? base.combatMode,
-                    travelMode: travelMode ?? base.travelMode)
+                    travelMode: travelMode ?? base.travelMode,
+                    teamUpWaitMinutes: teamUpWaitMinutes ?? base.teamUpWaitMinutes)
     }
 
     /// A status file left behind by an engine that has exited or died is not "running".

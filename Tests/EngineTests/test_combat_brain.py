@@ -216,6 +216,17 @@ class HealingAndModes(unittest.TestCase):
         h.incoming, h.potions = 190, 0.5                   # flask not full
         self.assertNotEqual(plan(h, boss, [sprite()]).action, "potion")
 
+    def test_no_potion_while_the_duel_hides_its_button(self):
+        """2026-11-29 01:50Z: a potion was planned with the potion button hidden, nothing was drunk
+        and he lost. With the button hidden the next way of staying up is planned instead."""
+        boss = [foe("Bastilla", 400, 440, boss=True)]
+        h = me(2, hp=138, max_hp=851)
+        h.potions, h.incoming, h.potion_ready = 2, 190, False
+        self.assertNotEqual(plan(h, boss, [sprite()]).action, "potion")
+        self.assertEqual(plan(h, boss, [pixie(), sprite()]).action, "heal")
+        h.potion_ready = True
+        self.assertEqual(plan(h, boss, [sprite()]).action, "potion")
+
     def test_heal_card_before_potion_and_kill_before_potion(self):
         h = me(2, hp=180, max_hp=621)
         h.potions, h.incoming = 2, 190

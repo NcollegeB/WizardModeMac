@@ -122,8 +122,13 @@ and the fight can't be won right now by killing the last enemy. The adapter clic
 the HUD potion button (`WorldView/windowHUD/btnPotions`, the same path Deimos uses
 outside duels) at the start of the round. Drinking uses the turn. If the button
 isn't visible or the flask doesn't go down within 2 seconds, the round falls back
-to stock. Logged as `combat_potion`. Not yet confirmed live: that the button is
-clickable during the planning phase.
+to stock. Logged as `combat_potion`. Live on 2026-11-29 (01:50Z, round 6, 138 of 851
+health) the button was not showing in the duel: the potion was planned, nothing was drunk,
+and he lost. So a potion is planned only while the button shows and the flask holds one;
+otherwise the planner goes on to its other ways of staying up (a heal card, a ward) or
+fights on. `combat_plan` now logs `potions`, `potion_ready` and `heal_line` (whether the
+combat config has a heal line the planner can cast a heal on). Still to confirm live: whether
+the game offers potions in duels at all, and under which window.
 
 ## Not yet verified
 

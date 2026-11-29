@@ -41,7 +41,7 @@ in-game gold) unless --no-potions is given or the control file turns them off.
   Deimos alone walks a low-level wizard without potions straight back into the fight.
 - Team Up after a loss (not in Deimos, off unless --team-up-after-loss): after the
   wizard loses a duel, the next time questing enters a sigil on the same objective it
-  presses the sigil's Team Up button instead of X, waits up to five minutes for a
+  presses the sigil's Team Up button instead of X, waits up to seven minutes for a
   team, and enters alone if none forms.
 - screen watchdog (not in Deimos): see screen_watch.py. The app reports pop-ups, a still
   screen and Wine crash boxes; the engine closes the pop-ups and crash boxes and, with
@@ -131,6 +131,10 @@ parser.add_argument("--no-team-up-always", dest="team_up_always", action="store_
                     help="use Team Up only as a rematch after a loss (if that option is on)")
 parser.add_argument("--stay-in-world", action="store_true",
                     help="side quests of the world he is in; never the main quest out of it (quest_book.py)")
+parser.add_argument("--team-up-wait-minutes", default="7", metavar="MINUTES",
+                    help="how long he waits in the Team Up queue before going in alone (default 7; the user, "
+                         "2026-11-29: many dungeons and side quests are too hard solo); also teamUpWaitMinutes "
+                         "in the control file")
 parser.add_argument("--stay-world", default="", metavar="WORLD",
                     help="with --stay-in-world: the world to stay in (a zone path's first part, as the app lists them); "
                          "he is taken there and back there. Empty: the world he is in")
@@ -190,7 +194,7 @@ flags.update(spellTraining=args.spell_training, spellTrainingDryRun=not args.spe
 # --auto-equip-live is given or the control file says so.
 flags.update(autoEquip=args.auto_equip, autoEquipDryRun=not args.auto_equip_live)
 settings = {"combatMode": args.combat_mode, "travelMode": args.travel_mode,   # non-toggle choices from the front end
-            "stayWorld": args.stay_world or ""}
+            "stayWorld": args.stay_world or "", "teamUpWaitMinutes": "7"}
 # flags["questing"] is the user's Questing switch: only read_control and the arguments above
 # write it. The engine pauses questing with a named hold instead (holds.py): the side-quest
 # hunt, a trip to the side-quest world, the membership wall, the Spiral door. Until
@@ -369,6 +373,10 @@ def read_control(client):
         settings["stayWorld"] = chosen
         home_world.save(HOME_WORLD, None)   # a chosen world replaces any "taken out of" record
         emit("stay_world", world=chosen)   # dropped_quests() goes by the chosen world: other drops are back
+    minutes = wait_minutes(wanted.get("teamUpWaitMinutes"))
+    if minutes is not None and minutes != settings["teamUpWaitMinutes"]:
+        settings["teamUpWaitMinutes"] = minutes   # kept as the app writes it ("7"): the status sends it back
+        emit("team_up_wait_minutes", minutes=float(minutes))
     changed = {k: bool(wanted[k]) for k in flags if k in wanted and bool(wanted[k]) != flags[k]}
     if changed:
         flags.update(changed)
@@ -2470,15 +2478,42 @@ async def init_client_attrs(client):
 # its use_team_up setting is read only by Auto Sigil farming (src/sigil.py). The
 # user's rule is solo play, with this one opt-in exception: once the wizard has lost
 # a duel, the next sigil on the same objective is entered through the game's Team Up
-# button. If no team forms within TEAM_UP_WAIT the queue is left and he goes in alone.
+# button. If no team forms within team_up_wait_seconds() the queue is left and he goes in alone.
 # Deimos's own team_up waits for a team forever.
 TEAM_UP_CONFIRM = ["WorldView", "TeamUpConfirmationWindow", "TeamUpConfirmationBackground", "TeamUpButton"]
-TEAM_UP_WAIT = 300
+# How long he waits for a team: settings["teamUpWaitMinutes"], 7 minutes unless the user says
+# otherwise (2026-11-29: "make it so he waits in team up for like 7 minutes ... alot of these
+# dungeons and side quests are just too hard to do solo"). It was 5.
+TEAM_UP_WAIT_MOST = (1, 30)   # minutes the control file may set
+
+
+def wait_minutes(value):
+    """A Team Up wait from the app ("7") or a number, as the app's string, or None if it is none."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return None
+    try:
+        minutes = float(value)
+    except ValueError:
+        return None
+    return f"{minutes:g}" if TEAM_UP_WAIT_MOST[0] <= minutes <= TEAM_UP_WAIT_MOST[1] else None
+
+
+settings["teamUpWaitMinutes"] = wait_minutes(args.team_up_wait_minutes) or "7"
+
+
+def team_up_wait_seconds() -> float:
+    return 60.0 * float(wait_minutes(settings.get("teamUpWaitMinutes")) or 7)
+
+
+def team_up_wait_words() -> str:
+    minutes = team_up_wait_seconds() / 60
+    return f"{minutes:g} minute" + ("" if minutes == 1 else "s")
 TEAM_UP_ARMED_FOR = team_up_rules.ARMED_FOR
 TEAM_UP_JOIN_FIGHT_FOR = 180
 team_up = {"armed": None, "waiting": False, "status": None, "instance": None, "task": None,
            "joining": False, "largest_team": None, "sigil": None, "tried": set(),
-           "spent": set()}  # objectives "Always use Team Up first" already had its one try on
+           "spent": set(),  # objectives "Always use Team Up first" already had its one try on
+           "queue_open": False, "queue_zone": None}  # the game's queue is up (team_up_queue_guard)
 if args.team_up_lost_to:
     # A loss under an engine that came before this one (the main run hands the game over
     # right after losing to a boss). Arms Team Up exactly as note_duel_outcome would have.
@@ -2648,23 +2683,109 @@ async def team_up_count(client):
     return None
 
 
-async def leave_team_up_queue(client):
-    """Best effort: click a visible cancel or leave button inside a Team Up window."""
+TEAM_UP_QUEUE_WINDOW = "TeamUpMainWindow"     # the queue's panel (live, 2026-11-29), under WorldView
+TEAM_UP_CANCEL_BUTTON = "CancelTeamUpButton"  # its Cancel; CloseTeamUpButton only hides the panel
+TEAM_UP_LEAVE_TRIES = 3
+TEAM_UP_LEAVE_SETTLE = 1.5    # seconds after a press before the queue is looked at again
+TEAM_UP_BOX_WAIT = 0.5        # between looks for the game's "Are you sure?" box (six looks)
+
+
+async def team_up_leave_button(client):
+    """The queue's way out, as (window, name, label), or None when no Team Up window offers one.
+
+    The whole window tree is walked, as team_up_texts walks it: the queue's panel sits under
+    WorldView, and the old search looked only at the root's own children, so after 5 minutes
+    at the Sunken City door on 2026-11-29 it found nothing to press (left_with null) while
+    TeamUpMainWindow showed CancelTeamUpButton, and he went in still queued. CancelTeamUpButton
+    first, then any button inside a Team Up window whose name or label says cancel, leave or
+    quit. Never its Close: that only hides the panel, and the queue would look gone."""
+    found = []
     with contextlib.suppress(Exception):
-        pending = [w for w in await client.root_window.children() if "team" in (await w.name()).lower()]
-        while pending:
-            window = pending.pop()
-            for child in await window.children():
-                if not await child.is_visible():
-                    continue
-                name, text = (await child.name()).lower(), ""
-                with contextlib.suppress(Exception):
-                    text = (await child.maybe_text()).lower()
-                if any(word in name or word in text for word in phrases.TEAM_UP_LEAVE):
-                    await client.mouse_handler.click_window(child)
-                    return name
-                pending.append(child)
+        pending = [(window, False) for window in await client.root_window.children()]
+        seen = 0
+        while pending and seen < 800:
+            window, teamed = pending.pop()
+            seen += 1
+            if not await window.is_visible():
+                continue
+            name = await window.name() or ""
+            if name == "WizardChatBox":
+                continue   # the chat's Team Up channel filter is no queue
+            teamed = teamed or "team" in name.lower()
+            if teamed and window_policy.is_button(name):
+                label = await window_sweep.read_text(window, name)
+                words = window_policy.name_words(name) + window_policy.said(label).split()
+                if name == TEAM_UP_CANCEL_BUTTON:
+                    return window, name, label
+                if "close" not in words and any(word in words for word in phrases.TEAM_UP_LEAVE):
+                    found.append((window, name, label))
+            pending.extend((child, teamed) for child in await window.children())
+    return found[0] if found else None
+
+
+async def team_up_queued(client) -> bool:
+    """True while the game shows the Team Up queue: its panel's way out, or its count of wizards."""
+    return await team_up_leave_button(client) is not None or await team_up_count(client) is not None
+
+
+def team_up_cancel_asked(window) -> bool:
+    """The game's "Team Up! Are you sure you want to cancel Team Up?" box (phrases.py)."""
+    words = window_policy.said(" ".join(window.texts))
+    return any(phrase in words for phrase in phrases.TEAM_UP_CANCEL_ASKED)
+
+
+async def answer_team_up_cancel_box(client):
+    """Press Yes on the game's "Are you sure you want to cancel Team Up?" box, and only on it.
+    window_policy hands Team Up boxes to the Team Up code, and no closer presses Yes: this is
+    the one place that does, for the Team Up code's own question. The label pressed, or None."""
+    for _ in range(6):
+        found = await read_box(client)
+        if found is not None:
+            _tree, window = found
+            if not team_up_cancel_asked(window):
+                return None
+            for handle, (name, label) in zip(window.handles, window.buttons):
+                if window_policy.said(label) in phrases.TEAM_UP_CANCEL_YES:
+                    await client.mouse_handler.click_window(handle)
+                    emit("window_closed", by="team up", window_kind=window_policy.TEAM_UP, rule="team_up_cancel",
+                         window=window.key, button=name, label=label, text=" ".join(window.texts)[:200])
+                    return label
+            return None
+        await asyncio.sleep(TEAM_UP_BOX_WAIT)
     return None
+
+
+async def leave_team_up_queue(client, why="") -> dict:
+    """Leave the Team Up queue and check that it is gone (the user, 2026-11-29: "make sure he
+    cancels the teamup if he goes in"). Presses the queue's Cancel, answers the game's "Are you
+    sure?" with Yes, and looks again; up to TEAM_UP_LEAVE_TRIES times. Returns {"left": True
+    when the queue is gone, "button", "confirmed", "tries"}; the user is told when it stays."""
+    outcome = {"left": False, "button": None, "confirmed": None, "tries": 0}
+    for attempt in range(TEAM_UP_LEAVE_TRIES):
+        leave = await team_up_leave_button(client)
+        if leave is None:
+            outcome["left"] = not await team_up_queued(client)
+            if outcome["left"] or attempt:
+                break
+            await asyncio.sleep(TEAM_UP_LEAVE_SETTLE)   # a count but no button yet: once more
+            continue
+        outcome["tries"] = attempt + 1
+        outcome["button"] = leave[1]
+        await client.mouse_handler.click_window(leave[0])
+        await asyncio.sleep(TEAM_UP_BOX_WAIT)
+        outcome["confirmed"] = await answer_team_up_cancel_box(client) or outcome["confirmed"]
+        await asyncio.sleep(TEAM_UP_LEAVE_SETTLE)
+        if not await team_up_queued(client):
+            outcome["left"] = True
+            break
+    team_up["queue_open"] = not outcome["left"]
+    emit("team_up_queue_left" if outcome["left"] else "team_up_queue_not_left", why=why, **outcome)
+    if not outcome["left"]:
+        record_incident("team up", "The Team Up queue would not close", why=why, button=outcome["button"],
+                        windows=await team_up_windows(client), lines=mac_adapter.last_actions())
+        notify("Your wizard could not leave the Team Up queue. Press Cancel on the Team Up window, "
+               "or Team Up may pull him out of where he is.")
+    return outcome
 
 
 async def start_team_up(client, original_send_key) -> bool:
@@ -2697,13 +2818,14 @@ async def _start_team_up(client, original_send_key) -> bool:
         await click_window_by_path(client, TEAM_UP_CONFIRM, True)
     if after_loss:
         team_up["armed"] = None  # one try per loss: if it fails he enters alone, and a second loss arms it again
-    team_up.update(waiting=True, status="Waiting for a Team Up")
+    team_up.update(waiting=True, status="Waiting for a Team Up", queue_open=True, queue_zone=zone)
     if team_up.get("test"):
         notify("Team Up test: your wizard is waiting for a team.")
     elif after_loss:
-        notify("Your wizard lost to this boss, so he joined Team Up for the rematch. He goes in alone if no team forms in 5 minutes.")
+        notify("Your wizard lost to this boss, so he joined Team Up for the rematch. He goes in alone if no team "
+               f"forms in {team_up_wait_words()}.")
     else:
-        notify("Your wizard joined Team Up for this fight. He goes in alone if no team forms in 5 minutes.")
+        notify(f"Your wizard joined Team Up for this fight. He goes in alone if no team forms in {team_up_wait_words()}.")
     emit("team_up_queue", zone=zone, objective=objective, windows=await team_up_windows(client),
          reason="after a loss" if after_loss else "always first")
     team_up["task"] = lifecycle.spawn(contained(team_up_wait(client, zone, original_send_key)), name="team_up_wait",
@@ -2716,7 +2838,8 @@ async def team_up_wait(client, zone, original_send_key):
     started = time.time()
     last_count, texts_logged = None, False
     team_up["largest_team"] = None
-    limit = TEAM_UP_WAIT * (2 if team_up.get("test") else 1)
+    wait = team_up_wait_seconds()
+    limit = wait * (2 if team_up.get("test") else 1)
     try:
         while time.time() - started < limit:
             # The tracker in the app shows how full the team is (user, 2026-11-23: "1/4").
@@ -2729,16 +2852,26 @@ async def team_up_wait(client, zone, original_send_key):
             if count is None and not texts_logged and time.time() - started > 3:
                 texts_logged = True  # the count's window is not known yet: log what Team Up shows
                 emit("team_up_texts", texts=(await team_up_texts(client))[:20])
-            left_s = int(TEAM_UP_WAIT - (time.time() - started))
+            left_s = max(0, int(wait - (time.time() - started)))
             team_up["status"] = (f"Team Up: {count[0]}/{count[1]} wizards" if count else "Waiting for a Team Up") + \
                 f" · going in alone in {left_s // 60}:{left_s % 60:02d}"
             if state["stop"] is not None or not (questing_running() or team_up.get("test")) or not team_up_enabled():
-                left = await leave_team_up_queue(client)
-                emit("team_up_cancelled", waited=round(time.time() - started), left_with=left)
+                left = await leave_team_up_queue(client, why="questing stopped")
+                emit("team_up_cancelled", waited=round(time.time() - started), left_with=left["button"], left=left["left"])
                 return
             if await client.is_loading() or await client.zone_name() not in (zone, None):
                 while await client.is_loading():
                     await asyncio.sleep(0.2)
+                await asyncio.sleep(TEAM_UP_SOLO_CHECK_AFTER)
+                if await team_up_queued(client):
+                    # In, with the queue still up: he went in on his own (a team's teleport
+                    # ends the queue). Left alone, Team Up pulls him out once a team forms (live,
+                    # 2026-11-29, Sunken City: the user pressed Cancel by hand).
+                    left = await leave_team_up_queue(client, why="he went in on his own")
+                    emit("team_up_entered_alone", zone=await client.zone_name(), waited=round(time.time() - started),
+                         left=left["left"])
+                    return
+                team_up["queue_open"] = False
                 team_up["instance"] = await client.zone_name()
                 emit("team_up_joined", zone=team_up["instance"], waited=round(time.time() - started),
                      health=await client.stats.current_hitpoints())
@@ -2754,12 +2887,12 @@ async def team_up_wait(client, zone, original_send_key):
                     team_up["joining"] = False
                 return
             await asyncio.sleep(0.5)
-        left = await leave_team_up_queue(client)
-        emit("team_up_gave_up", waited=round(time.time() - started), left_with=left,
-             windows=await team_up_windows(client))
+        left = await leave_team_up_queue(client, why="no team formed")
+        emit("team_up_gave_up", waited=round(time.time() - started), left_with=left["button"], left=left["left"],
+             confirmed=left["confirmed"], windows=await team_up_windows(client))
         if team_up.get("test"):
             return  # a test only wants a team fight; no solo run
-        notify("No Team Up formed, so your wizard is going in alone.")
+        notify(f"No Team Up formed in {team_up_wait_words()}, so your wizard is going in alone.")
         await asyncio.sleep(1)
         if await client.zone_name() == zone and await is_free(client):
             await original_send_key(Keycode.X, 0.1)  # the solo entry Deimos is still waiting for
@@ -2769,6 +2902,27 @@ async def team_up_wait(client, zone, original_send_key):
                 await client.goto(sigil.x, sigil.y)  # a walk-in sigil: X does nothing, stepping on it does
     finally:
         team_up.update(waiting=False, status=None, task=None)
+
+
+TEAM_UP_SOLO_CHECK_AFTER = 3.0   # seconds after a loading screen before the queue is looked for
+TEAM_UP_GUARD_SECONDS = 3.0
+
+
+async def team_up_queue_guard(client):
+    """A queue left open after the wait ended (its Cancel failed, or he went in some other way):
+    once he is somewhere else than where he queued, it is left, and checked gone. Team Up would
+    otherwise pull him out of the dungeon he went into alone (the user, 2026-11-29: "make sure he
+    cancels the teamup if he goes in")."""
+    if not team_up.get("queue_open") or team_up["waiting"] or team_up.get("starting") or team_up["joining"]:
+        return
+    if not questing_running() or await client.is_loading():
+        return
+    if not await team_up_queued(client):
+        team_up["queue_open"] = False   # it ended by itself
+        return
+    zone = await client.zone_name()
+    if zone and zone != team_up.get("queue_zone"):
+        await leave_team_up_queue(client, why="he went in while still queued")
 
 
 SIGIL_NEAR = 450        # a teleport ending this close to a sigil is a teleport onto it
@@ -2807,9 +2961,14 @@ async def names_near(client, xyz, radius=700):
 
 
 async def team_up_button_loop(client):
-    """Press Team Up the moment its button shows while a Team Up is due, however he got there."""
+    """Press Team Up the moment its button shows while a Team Up is due, however he got there;
+    and leave a queue still open once he has gone in elsewhere (team_up_queue_guard)."""
     while True:
         await asyncio.sleep(0.2)
+        if time.time() - team_up.get("guarded_at", 0) >= TEAM_UP_GUARD_SECONDS:
+            team_up["guarded_at"] = time.time()
+            with contextlib.suppress(Exception):
+                await team_up_queue_guard(client)
         with contextlib.suppress(Exception):
             if (team_up_enabled() and questing_running() and not team_up["waiting"]
                     and (team_up["armed"] or flags.get("teamUpAlways"))
@@ -3243,7 +3402,8 @@ def follow_window_owners(client):
     OWNERS.follow("world trip", lambda: state.get("world_trip"), seconds=600)   # it uses the Spiral map
     # The player with the game in front and questing off may have opened a menu or a box.
     OWNERS.follow("the player", lambda: client.is_foreground and not flags["questing"],
-                  kinds=(window_policy.SHOP, window_policy.REWARD, window_policy.BOX, window_policy.UNKNOWN))
+                  kinds=(window_policy.SHOP, window_policy.REWARD, window_policy.BOX, window_policy.UNKNOWN,
+                         window_policy.TUTORIAL))
 
 
 owners_of = {"client": None}
@@ -3332,6 +3492,129 @@ def record_unknown_window(window, tree, decision, seconds):
             json.dump(record, f, indent=1)
     emit("window_unknown", window=window.key or window.name, window_kind=decision.kind, seconds=round(seconds),
          texts=list(window.texts[:4]), buttons=list(window.buttons[:8]), file=os.path.basename(path))
+
+
+TUTORIAL_LOOK_SECONDS = 3     # how often the top windows are looked at for a tutorial, tip or help page
+TUTORIAL_SETTLE_SECONDS = 1.5  # after a press, before the window is looked at again
+TUTORIAL_FRESH_LOOKS = 10     # every this many looks, every top window is read afresh
+tutorial_steps = window_policy.TutorialSteps()
+tutorial_seen = window_policy.Tracker()   # when each one was first seen, for the unknown-window record
+tutorial_cache = {}                       # top windows read at the last look (not the tutorials)
+windows_logged = set()                    # top windows already logged as window_appeared this run
+
+
+async def _tutorials_now(client, fresh=False):
+    """The tutorial, tip and help windows open over the world now, as [(key, tree, Window)].
+
+    Every top window is looked at (window_sweep.look): a tutorial is found by its name or by its
+    Next button, not from a list. The tutorials themselves are read afresh at every look, since
+    a page turned is the same window saying something else. A top window that is neither the
+    normal screen nor known to a rule is logged once when it first appears (window_appeared), so
+    a box no closer answers shows up in the log even before it is recorded as unknown."""
+    if fresh:
+        tutorial_cache.clear()
+    looked = await window_sweep.look(client.root_window, tutorial_cache)
+    found = []
+    for key, tree, window in looked:
+        kind = window_policy.classify(window)
+        if kind == window_policy.TUTORIAL and not (key.startswith("WorldView/") or window_policy.tutorial_named(window.name)):
+            # A page known only by its Next button counts over the world only, never on the
+            # login or character screens (their lists have pages of their own).
+            kind = window_policy.UNKNOWN
+        if kind == window_policy.TUTORIAL:
+            tutorial_cache.pop(key, None)
+            found.append((key, tree, window))
+        if kind in (window_policy.TUTORIAL, window_policy.UNKNOWN) and key not in windows_logged:
+            windows_logged.add(key)
+            emit("window_appeared", window=key, window_kind=kind, texts=[t[:80] for t in window.texts[:3]],
+                 buttons=list(window.buttons[:8]))
+    return found
+
+
+async def _looked_again(client, key):
+    """The window at `key` read afresh, or None when it is no longer open."""
+    for found_key, _tree, window in await _tutorials_now(client):
+        if found_key == key:
+            return window
+    for found_key, _tree, window in await window_sweep.look(client.root_window):
+        if found_key == key:
+            return window   # still open, though no longer a tutorial
+    return None
+
+
+async def step_through_tutorials(client, by="tutorial closer", force=False) -> int:
+    """Step through every tutorial, tip and help page over the world (window_policy.TUTORIAL):
+    Next while each press turns the page, then its Close, Exit or X; SKIP TUTORIAL never. The
+    user, 2026-11-29, after a tutorial sat on screen with nothing pressing it: "either hit next and
+    then close", for all of them, not that one only.
+
+    Each press is checked with a fresh look (the user's rule: check that every action took): a
+    Next that changed nothing counts as missed and the close button is tried after two, a close
+    that left the window up is tried three times, and then the window is left alone for an hour
+    and the user is told. Not in a duel, a loading screen or a dialogue (their loops click there),
+    and not away from the world. Returns how many windows were closed."""
+    clock = time.time()
+    if state.get("tutorials_busy") or (not force and clock - state.get("tutorials_looked", 0) < TUTORIAL_LOOK_SECONDS):
+        return 0   # the loop and the sweep never step through the same window at once
+    state["tutorials_looked"] = clock
+    looks = state["tutorial_looks"] = state.get("tutorial_looks", 0) + 1
+    if away.get("place", "world") != "world" or not await is_free(client):
+        return 0
+    state["tutorials_busy"] = True
+    try:
+        ensure_window_owners(client)
+        found = await _tutorials_now(client, fresh=force or looks % TUTORIAL_FRESH_LOOKS == 0)
+        keys = {key for key, _tree, _window in found}
+        tutorial_steps.open_now(keys)
+        tutorial_seen.seen(keys, clock)
+        closed = 0
+        for key, tree, window in found:
+            with contextlib.suppress(Exception):
+                closed += await _step_through(client, key, tree, window, by)
+        return closed
+    finally:
+        state["tutorials_busy"] = False
+
+
+async def _step_through(client, key, tree, window, by) -> int:
+    """step_through_tutorials for one window; 1 when it was closed."""
+    pages = 0
+    for _ in range(window_policy.TUTORIAL_PAGES + window_policy.TUTORIAL_CLOSE_TRIES + 4):
+        clock = time.time()
+        if not tutorial_steps.may_act(key, clock) or not await is_free(client):
+            return 0
+        decision = window_policy.decide(window, now=clock, first_seen=tutorial_seen.since(key, clock),
+                                        idle=idle_seconds(), owners=OWNERS, next_spent=tutorial_steps.next_spent(key))
+        if decision.action != window_policy.PRESS:
+            if tutorial_seen.record_due(key, decision, clock):
+                record_unknown_window(window, tree, decision, clock - tutorial_seen.since(key, clock))
+            return 0
+        await press(client, window, decision, by)
+        await asyncio.sleep(TUTORIAL_SETTLE_SECONDS)
+        after = await _looked_again(client, key)
+        outcome = window_policy.after_press(window, after)
+        verdict = tutorial_steps.note(key, decision.rule, outcome)
+        if decision.rule == "tutorial_next" and outcome != "nothing":
+            pages += 1
+        if verdict == "closed":
+            state["changed_at"] = time.time()   # a tutorial out of the way is progress
+            emit("tutorial_closed", window=key, by=by, pages=pages, last=decision.rule,
+                 text=" ".join(window.texts)[:120])
+            return 1
+        if verdict == "stuck":
+            words = " ".join(window.texts)[:80]
+            emit("tutorial_stuck", window=key, by=by, pages=pages, buttons=list(window.buttons[:8]), text=words)
+            record_incident("windows", "A tutorial or tip would not close", window=key, text=words,
+                            buttons=list(window.buttons[:8]), lines=mac_adapter.last_actions())
+            notify(f"A tutorial or tip is on screen that the engine could not close: “{words}”. "
+                   "It is left alone for an hour.")
+            return 0
+        if after is None or window_policy.classify(after) != window_policy.TUTORIAL:
+            return 0   # it became something else: the other closers answer it
+        if outcome == "nothing" and decision.rule == "tutorial_next":
+            emit("tutorial_next_missed", window=key, by=by, misses=tutorial_steps.windows.get(key, {}).get("misses"))
+        window = after
+    return 0
 
 
 async def close_social_panels(client):
@@ -3513,7 +3796,17 @@ async def popup_loop(client):
             continue
 
 
-LOOPS = (in_combat_loop, combat_loop, dialogue_loop, quest_menu_loop, popup_loop, questing_loop, team_up_button_loop)
+async def tutorial_loop(client):
+    """Tutorials, tips and help pages, every TUTORIAL_LOOK_SECONDS (step_through_tutorials). A loop
+    of its own, so stepping through a long tutorial never keeps popup_loop from a message box."""
+    while True:
+        await asyncio.sleep(TUTORIAL_LOOK_SECONDS)
+        with contextlib.suppress(Exception):
+            await step_through_tutorials(client)
+
+
+LOOPS = (in_combat_loop, combat_loop, dialogue_loop, quest_menu_loop, popup_loop, questing_loop, team_up_button_loop,
+         tutorial_loop)
 
 
 async def deck_idle_loop(client):
@@ -3590,7 +3883,7 @@ async def watch_for_stall(client, now):
     clock = time.time()
     looked, state["stall_looked_at"] = state.get("stall_looked_at", clock), clock
     gap = max(0.0, min(clock - looked, STALL_LOOK_MOST))   # since the last look, at most a few seconds
-    if team_up["waiting"]:  # standing still at the sigil for up to five minutes is expected
+    if team_up["waiting"]:  # standing still at the sigil for the Team Up wait (7 minutes) is expected
         state["progress_at"] = state["quest_progress_at"] = state["objective_since"] = clock
         return
     if last_resort_running():   # the last ways out are under way: no second recovery beside them
@@ -3986,6 +4279,8 @@ async def menu_left_open(client):
         decision = window_policy.decide(window, now=clock, first_seen=sweep.since(key, clock), idle=idle, owners=OWNERS)
         if decision.kind in (window_policy.WALL, window_policy.UPSELL):
             continue   # check_membership_wall answers these, and stops questing at a wall
+        if decision.kind == window_policy.TUTORIAL:
+            continue   # step_through_tutorials steps through these, and checks each press
         if decision.action == window_policy.PRESS and sweep.may_press(key, clock):
             candidates.append({"key": key, "window": window, "decision": decision})
         elif sweep.record_due(key, decision, clock):
@@ -4015,6 +4310,8 @@ async def close_open_windows(client):
                  window=found["key"], text=" ".join(found["window"].texts)[:200])
         await asyncio.sleep(0.5)
     away["windows"], away["menu"] = [], None
+    with contextlib.suppress(Exception):
+        await step_through_tutorials(client, by="sweep", force=True)
 
 
 # The bank (and other "shopGUI" windows) keep their exit button at different depths. On
@@ -4560,14 +4857,28 @@ async def tracked_goal_worlds(client) -> set:
     return worlds_found
 
 
-UNDOABLE_ACTIVITIES = ("fishing", "gardening", "crafting", "pet")
+UNDOABLE_ACTIVITIES = stuck_doctor.UNDOABLE_ACTIVITIES   # fishing, gardening, crafting, pet, photomancy
+
+
+def activity_in_words(objective) -> str:
+    """The activity a step's text or icon names (phrases.ACTIVITY_WORDS), or "". The objective is
+    read with its tags, so an icon's file name (<image;Art_Quest_Photomancy.dds>) counts too."""
+    lowered = (objective or "").lower()
+    return next((word for word in phrases.ACTIVITY_WORDS if word in lowered), "")
 
 
 async def tracked_quest_activity(client) -> str:
     """The tracked quest's activity type from the game's quest data ("fishing", "gardening",
-    "crafting", "pet", "spell"), or "" for an ordinary quest or when unreadable. The engine
-    plays none of those activities: the Quest Finder's Lucky Hookline gave "Catch Frost Dekoi",
-    a fishing quest, and questing could only stand there (2026-11-26 08:51Z)."""
+    "crafting", "pet", "spell"), or from the step's words and icon ("photomancy"), or "" for an
+    ordinary quest or when unreadable. The engine plays none of those activities: the Quest
+    Finder's Lucky Hookline gave "Catch Frost Dekoi", a fishing quest, and questing could only
+    stand there (2026-11-26 08:51Z). "Practice Photomancy in Golem Court", a camera quest,
+    restarted the zone search every 8 s until the client was lost (10:44Z the same day); the
+    quest data has no activity type for it, so its step is known by its words."""
+    with contextlib.suppress(Exception):
+        named = activity_in_words(await read_objective(client))
+        if named:
+            return named
     with contextlib.suppress(Exception):
         registry = await client.character_registry()
         quest = (await (await client.quest_manager()).quest_data()).get(await registry.active_quest_id())
@@ -4880,6 +5191,12 @@ async def _through_a_tutorial(client) -> int:
     tutorial plays the HUD (and its dorm button) is hidden: on 2026-11-26 the hunt walked into the
     Duel Arena and the "Advanced Combat" lesson held him there for an hour. SKIP TUTORIAL is never
     pressed: it asks whether to quit the game."""
+    with OWNERS.holding("tutorial lesson", seconds=600, kinds=(window_policy.TUTORIAL,)):
+        # The tutorial closer would close the lesson's last page, which says what to walk up to.
+        return await _through_a_lesson(client)
+
+
+async def _through_a_lesson(client) -> int:
     presses = 0
     for _ in range(40):
         found = None

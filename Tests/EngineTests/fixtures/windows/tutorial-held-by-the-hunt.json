@@ -1,0 +1,33 @@
+{
+ "name": "tutorial-held-by-the-hunt",
+ "seen": "The NPC hunt steps through a lesson itself (engine._through_a_tutorial) and reads its last page.",
+ "source": "As tutorial-lesson.json, with the hunt's hold.",
+ "context": {
+  "seconds_up": 5,
+  "idle": 5,
+  "owner": {
+   "name": "tutorial lesson",
+   "kinds": [
+    "tutorial"
+   ]
+  }
+ },
+ "tree": {
+  "name": "TutorialWindow",
+  "children": [
+   {
+    "name": "MessageText",
+    "text": "Welcome to your first duel lesson."
+   },
+   {
+    "name": "NextButton",
+    "text": "NEXT"
+   }
+  ]
+ },
+ "expect": {
+  "kind": "tutorial",
+  "action": "leave",
+  "rule": "owned"
+ }
+}
