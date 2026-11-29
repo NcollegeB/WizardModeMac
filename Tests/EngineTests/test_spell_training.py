@@ -970,11 +970,12 @@ class ThroughDoor(unittest.IsolatedAsyncioTestCase):
     """Game.through_door with a stand-in client: positions, the zone, and what it was asked to do."""
 
     class Client:
-        def __init__(self, at, moves):
+        def __init__(self, at, moves, door_works=False):
             self.at, self.moves, self.went = at, moves, []
+            self.zone, self.door_works = "World/Interiors/Home", door_works
 
         async def zone_name(self):
-            return "World/Interiors/Home"
+            return self.zone
 
         async def is_loading(self):
             return False
@@ -983,6 +984,8 @@ class ThroughDoor(unittest.IsolatedAsyncioTestCase):
             self.went.append(("teleport", round(xyz.x), round(xyz.y)))
             if self.moves:
                 self.at = (xyz.x, xyz.y, xyz.z)
+            if self.door_works and (round(xyz.x), round(xyz.y)) == (30, 4):
+                self.zone = "World/Street"   # taken in at the door the way questing takes doors
 
         async def goto(self, x, y):
             self.went.append(("goto", round(x), round(y)))
@@ -1011,7 +1014,15 @@ class ThroughDoor(unittest.IsolatedAsyncioTestCase):
         # took him through the dorm's walls to (-13336,20899).
         client = self.Client((-13336, 20899, 0), moves=False)
         self.assertEqual(await self.through(client), "World/Interiors/Home")
-        self.assertEqual([kind for kind, *_ in client.went], ["teleport"])
+        self.assertNotIn("goto", [kind for kind, *_ in client.went], "never a walk past the door from out here")
+        self.assertIn(("teleport", 30, 4), client.went, "the door itself, the way questing takes doors")
+
+    async def test_short_of_the_front_he_is_taken_in_at_the_door(self):
+        # 2026-11-29 01:24Z: the move to the front of the Shopping District's door ended "no way
+        # there" 600 units off; the trip gave up, and questing went through that door 5 s later.
+        client = self.Client((147, -548, 0), moves=False, door_works=True)
+        self.assertEqual(await self.through(client), "World/Street")
+        self.assertEqual(client.went, [("teleport", 30, 300), ("teleport", 30, 4)])
 
     async def test_from_the_front_he_walks_through(self):
         client = self.Client((500, 500, 0), moves=True)
