@@ -112,6 +112,8 @@ STORES = {spec.name: spec for spec in (
          "the gold he had when a potion trip failed for lack of it"),
     Spec("places", "wizard", "record", None, None, "places.json",
          "his home and its way out, the hubs and the wisps seen in each zone (places.py)"),
+    Spec("heal-rates", "wizard", "record", None, None, "heal-rates.json",
+         "how fast his health comes back where he rests and out in the zones (heal_here.py)"),
     # The game's map, the same for every wizard.
     Spec("teleport-refusals", SHARED, "spots", 14 * DAY, 300, "teleport-refusals.json",
          "places where the game refused or undid a jump"),

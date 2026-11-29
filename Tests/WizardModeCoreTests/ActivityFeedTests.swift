@@ -101,6 +101,27 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(wall.detail, "Nothing was bought. Get a membership or switch to side quests.")
     }
 
+    func testEventsDescribeHealingNearTheFight() throws {
+        var memory = ActivityText.Memory()
+        let rest = try XCTUnwrap(ActivityText.describeEvent(["kind": "heal_choice", "way": "rest here", "seconds": 133, "health": 475],
+                                                            memory: &memory))
+        XCTAssertEqual(rest.category, .health)
+        XCTAssertEqual(rest.title, "Resting here, no mobs near")
+        XCTAssertEqual(rest.detail, "about 133 s · health 475")
+        let trip = try XCTUnwrap(ActivityText.describeEvent(["kind": "heal_choice", "way": "mark and hub", "seconds": 149], memory: &memory))
+        XCTAssertEqual(trip.title, "Marking this spot, then resting in the hub")
+        let left = try XCTUnwrap(ActivityText.describeEvent(["kind": "heal_rest_here_left", "reason": "a mob came near"], memory: &memory))
+        XCTAssertEqual(left.title, "Stopped resting here")
+        let marked = try XCTUnwrap(ActivityText.describeEvent(["kind": "waypoint_marked", "why": "health", "zone": "Krokotopia/KT_Hub"], memory: &memory))
+        XCTAssertEqual(marked.title, "Marked this spot to come back to")
+        let back = try XCTUnwrap(ActivityText.describeEvent(["kind": "waypoint_recalled", "why": "health", "zone": "Krokotopia/KT_Hub"], memory: &memory))
+        XCTAssertEqual(back.title, "Recalled back to the marked spot")
+        let failed = try XCTUnwrap(ActivityText.describeEvent(["kind": "waypoint_recall_failed", "zone": "Krokotopia/KT_Hub",
+                                                               "reason": "not back at the mark"], memory: &memory))
+        XCTAssertEqual(failed.category, .problem)
+        XCTAssertNil(ActivityText.describeEvent(["kind": "waypoint_left", "reason": "another world"], memory: &memory))
+    }
+
     func testEventsDescribeGearChanges() throws {
         var memory = ActivityText.Memory()
         let equipped = try XCTUnwrap(ActivityText.parseEvent(#"{"changes": ["Death flat damage 2 \u2192 5", "Resist 0.3% \u2192 0.4%"], "gain": 46.0, "item": "Helm of Nightmares", "page": 0, "presses": 1, "replaced": "Martyr's Hat", "row": 3, "slot": "Hat", "kind": "gear_equipped", "t": "2026-11-24T20:36:35.960Z", "verdict": "better"}"#))
