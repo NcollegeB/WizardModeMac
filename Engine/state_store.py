@@ -438,6 +438,11 @@ class Store:
         doc, now = self._doc(name), self.now()
         return sorted(k for k, e in doc.body["entries"].items() if in_force(doc.spec, e, now))
 
+    def reasons(self, name) -> dict:
+        """{key: why} for the verdicts in force."""
+        doc, now = self._doc(name), self.now()
+        return {k: str(e.get("why", "")) for k, e in sorted(doc.body["entries"].items()) if in_force(doc.spec, e, now)}
+
     def has(self, name, key) -> bool:
         doc = self._doc(name)
         entry = doc.body["entries"].get(key)
@@ -1022,6 +1027,9 @@ class Learned:
 
     def keys(self):
         return self.store.keys(self.name)
+
+    def reasons(self):
+        return self.store.reasons(self.name)
 
     def has(self, key):
         return self.store.has(self.name, key)

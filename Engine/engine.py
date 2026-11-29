@@ -134,6 +134,8 @@ parser.add_argument("--stay-in-world", action="store_true",
 parser.add_argument("--stay-world", default="", metavar="WORLD",
                     help="with --stay-in-world: the world to stay in (a zone path's first part, as the app lists them); "
                          "he is taken there and back there. Empty: the world he is in")
+parser.add_argument("--member", action="store_true",
+                    help="the account has a membership: no zone is skipped as behind the paywall")
 parser.add_argument("--team-up-lost-to", metavar="OBJECTIVE",
                     help="count a loss on this objective that happened before the engine attached")
 parser.add_argument("--travel-mode", choices=travel.MODES, default=travel.DEFAULT,
@@ -177,7 +179,10 @@ flags = {"questing": args.questing, "combat": args.combat, "dialogue": args.dial
          "smartCombat": not args.no_smart_combat,
          "teamUpAfterLoss": args.team_up_after_loss, "teamUpAlways": args.team_up_always,
          # Not in Deimos (user, 2026-11-26: "a side quest toggle"): quests of this world only.
-         "stayInWorld": args.stay_in_world}
+         "stayInWorld": args.stay_in_world,
+         # Not in Deimos (user, 2026-11-28: "add a toggle between membership and not"): with a
+         # membership no zone is skipped as walled, since the game opens them all.
+         "member": args.member}
 # Spell training at the school's trainer (spell_training.py). Off unless asked for, and a dry
 # run that buys nothing unless --spell-training-live is given or the control file says so.
 flags.update(spellTraining=args.spell_training, spellTrainingDryRun=not args.spell_training_live)
@@ -363,10 +368,12 @@ def read_control(client):
     if isinstance(chosen, str) and chosen != settings["stayWorld"] and (not chosen or chosen in world_keys()):
         settings["stayWorld"] = chosen
         home_world.save(HOME_WORLD, None)   # a chosen world replaces any "taken out of" record
-        emit("stay_world", world=chosen)
+        emit("stay_world", world=chosen)   # dropped_quests() goes by the chosen world: other drops are back
     changed = {k: bool(wanted[k]) for k in flags if k in wanted and bool(wanted[k]) != flags[k]}
     if changed:
         flags.update(changed)
+        if "member" in changed:
+            state.pop("member_mismatch", None)   # the user's new word on membership counts again
         if "questing" in changed:
             # The user's own word on questing ends the engine's pauses: switched off, a hunt or
             # a trip stops too (they used to switch questing back on when they ended).
@@ -551,7 +558,7 @@ async def mana_run(client) -> bool:
     zone = await client.zone_name()
     emit("mana_run", mana=mana, max_mana=max_mana, zone=zone)
     sprinter = SprintyClient(client)
-    walled = set(_load_json(WALLED_ZONES, []))   # zones the engine met a membership wall in, as the hunt skips them
+    walled = set(walled_zones())   # zones the engine met a membership wall in, as the hunt skips them
     for target in [zone] + PLACES.wisp_zones(zone_map(zone), zone, "mana", avoid=walled.__contains__, most=MANA_RUN_ZONES):
         if state["stop"] is not None or not questing_running():
             return False
@@ -1703,7 +1710,7 @@ async def travel_to_quest_zone(client, objective, arrow=False):
         return
     state.setdefault("travel_tried", {})[place] = time.time()
     target = worlds.zone_for_place(display_zones(), worlds.world_of(zone), place)
-    if flags.get("stayInWorld") and target and target != zone and target in _load_json(WALLED_ZONES, []):
+    if flags.get("stayInWorld") and target and target != zone and target in walled_zones():
         # A zone known to be behind the paywall: no trip there. The side quest that leads
         # there is dropped for another (2026-11-26: the Colossus Boulevard smith; the trip
         # to its gate got stuck at a door for 3 minutes before the wall was even reached).
@@ -1713,7 +1720,7 @@ async def travel_to_quest_zone(client, objective, arrow=False):
         emit("travel_to_walled_zone_skipped", place=place, target=target, step="arrow" if arrow else "no arrow")
         await _side_quest_instead(client, after_wall=True)
         return True if arrow else None
-    if arrow and (target is None or target == zone or target in _load_json(WALLED_ZONES, [])):
+    if arrow and (target is None or target == zone or target in walled_zones()):
         state["travel_tried"].pop(place, None)
         return False
     if target is None:
@@ -3415,6 +3422,12 @@ async def stop_at_membership_wall(client, source, text="", button=None, **detail
         return
     zone, objective = await client.zone_name(), (await read_objective(client) or "")
     place = worlds.wall_place(text) or objective.split("<")[0].strip() or zone
+    if flags.get("member") and not state.get("member_mismatch"):
+        # The toggle says member, the game says otherwise: the game is right, and the user is told.
+        state["member_mismatch"] = True
+        emit("member_toggle_mismatch", place=place, source=source)
+        notify(f"The game asked for a membership at “{place}” though the Membership toggle is on. "
+               "Treating this account as without one until the toggle is turned off and on.")
     with contextlib.suppress(Exception):
         walled_zone = worlds.zone_for_place(display_zones(), worlds.world_of(zone), place)
         if walled_zone:
@@ -3476,7 +3489,8 @@ async def popup_loop(client):
                     # A fishing, gardening, crafting or pet quest: not something the engine
                     # plays, so it is set aside like a walled one and another is tracked.
                     emit("activity_quest_skipped", activity=activity, objective=(await read_objective(client) or "")[:80])
-                    await _side_quest_instead(client, after_wall=True)
+                    await _side_quest_instead(client, after_wall=True, keep=True,
+                                              why=f"it is a {activity} quest, which the engine does not play")
         if time.time() - state.get("wall_checked", 0) >= 2:
             state["wall_checked"] = time.time()
             with contextlib.suppress(Exception):
@@ -3799,7 +3813,7 @@ async def doctor_action(client, diagnosis, objective):
             await _switch_after_stall(client, objective)
         elif action == "find_quest":
             state["side_quest_tried"] = 0
-            await _side_quest_instead(client, after_wall=True)
+            await _side_quest_instead(client, after_wall=True, why="no quest was tracked")
         elif action == "reset_position":
             state["reset_position"] = True
     finally:
@@ -3828,7 +3842,7 @@ async def _switch_after_stall(client, objective):
         target = arrowless_target(objective or "")
         if target:   # if the Quest Finder sent him here, it is a dead end too
             FINDER_DEAD_ENDS.learn(target, "a step that led to them stalled")
-        if await _side_quest_instead(client, after_wall=True):
+        if await _side_quest_instead(client, after_wall=True, why=f"its step stalled {stuck['count']} times"):
             stuck.update(count=0, failed=False, loop_count=0)
     finally:
         state["side_quest_after_stall"] = None
@@ -4132,9 +4146,39 @@ WALLED_QUESTS = LEARNED.handle("walled-side-quests")
 
 
 def walled_quests() -> list:
-    """Side quests that led to a membership wall or out of Wizard City; not tracked again until
-    the verdict expires (state_store.py)."""
-    return WALLED_QUESTS.keys()
+    """Side quests not to track: the ones the Quest Helper will not follow or that tracking does
+    not change (kept until the verdict expires, state_store.py), and the ones dropped in this run
+    while the same world is chosen (dropped_quests).
+
+    Until 2026-11-28 every drop was kept: a side quest dropped after a stall, at the paywall or
+    because its step led out of the world was never tracked again, and 17 of the user's Wizard
+    City quests sat behind the Quest Finder ("I have a bunch of wcity quests but it chose the
+    quest finder instead"). The user's rule: skip other-world quests only while a world is
+    chosen, and do not make paywall skips permanent either.
+
+    With the Membership toggle on, a quest set aside for the paywall counts again (user,
+    2026-11-29: "im gonna get a membership"): the game lets a member in, unless it showed a
+    wall anyway (member_mismatch)."""
+    member = flags.get("member") and not state.get("member_mismatch")
+    kept = [name for name, why in WALLED_QUESTS.reasons().items() if not (member and paywall_reason(why))]
+    return kept + [name for name in dropped_quests() if name not in kept]
+
+
+def paywall_reason(why) -> bool:
+    """True for a quest set aside because it led to the membership wall."""
+    return "membership" in (why or "").lower() or "paywall" in (why or "").lower()
+
+
+def dropped_quests() -> list:
+    """Side quests dropped in this run while the world chosen now was chosen."""
+    world = chosen_world_label() or ""
+    return [name for name, where in state.get("dropped_quests", {}).items() if where == world]
+
+
+def drop_quest(name, why):
+    """Pass over a side quest for the rest of this run, in the world chosen now."""
+    state.setdefault("dropped_quests", {})[name] = chosen_world_label() or ""
+    emit("side_quest_dropped", quest=name, why=why, world=chosen_world_label() or "the world he is in")
 
 
 HOME_WORLD = LEARNED.handle("home-world")
@@ -4554,7 +4598,7 @@ async def objective_outside_world(client) -> bool:
                for w in {worlds.world_of(z) for z in display_zones()} if w != world)
 
 
-async def _side_quest_instead(client=None, after_wall=False):
+async def _side_quest_instead(client=None, after_wall=False, why=None, keep=False):
     """Track another side quest of this world; True when one is tracked (or was, moments ago).
 
     The Spiral map can be closed twice in a row while the book is being read: on
@@ -4595,11 +4639,22 @@ async def _side_quest_instead(client=None, after_wall=False):
                 state["finder_empty_at"] = time.time()
             if True:  # a tracked side quest that led here (a paywall or another world) is out of reach,
                 # and one the Quest Helper refuses cannot be followed
-                walled = [e["name"] for e in read if e.get("active") and not e["main"]] + refused
-                for name in walled:
-                    WALLED_QUESTS.learn(name, "the Quest Helper would not follow it" if name in refused
-                                        else "it led behind the membership wall" if after_wall
-                                        else "it led out of this world")
+                for name in refused:   # cannot be followed: kept
+                    WALLED_QUESTS.learn(name, "the Quest Helper would not follow it")
+                tracked = [e["name"] for e in read if e.get("active") and not e["main"]]
+                # The book does not always mark the tracked quest (2026-11-28: five drops after
+                # stalls left no trace, and the wizard went round the same five quests for
+                # 10 hours): the one the engine itself picked last is dropped too.
+                if state.get("side_quest_picked") and state["side_quest_picked"] not in tracked:
+                    tracked.append(state["side_quest_picked"])
+                for name in tracked:
+                    if name in refused:
+                        continue
+                    if keep:   # a quest the engine cannot play (fishing...) stays set aside
+                        WALLED_QUESTS.learn(name, why)
+                    else:   # dropped for this run only (user, 2026-11-28)
+                        drop_quest(name, why or ("it led behind the membership wall" if after_wall
+                                                 else "it led out of this world"))
             if picked:
                 for _ in range(6):   # the helper takes a moment to show the new quest
                     await asyncio.sleep(1)
@@ -4619,7 +4674,8 @@ async def _side_quest_instead(client=None, after_wall=False):
                         WALLED_QUESTS.learn(picked["name"], "tracking it did not change the quest he follows")
                     return False
                 state["side_quest_switched"] = time.time()
-                why = ("That quest leads behind the membership paywall" if after_wall
+                state["side_quest_picked"] = None if picked.get("finder") else picked["name"]
+                why = (why[:1].upper() + why[1:] if why else "That quest leads behind the membership paywall" if after_wall
                        else "The main quest leads to another world")
                 # Which quest replaces it and how it was found, in one line (user, 2026-11-27:
                 # the log said the quest led out of the world, not what he picked instead or why).
@@ -4655,6 +4711,12 @@ def finder_dead_ends() -> list:
 NPC_VISITS = LEARNED.handle("npc-visits")
 HUNT_SKIP = LEARNED.handle("hunt-skip-zones")   # zones whose trip ended off the map
 WALLED_ZONES = LEARNED.handle("walled-zones")
+
+
+def walled_zones() -> list:
+    """Zones met behind the membership wall, skipped by trips and the hunt; none with the
+    Membership toggle on (the game lets a member in everywhere)."""
+    return [] if flags.get("member") and not state.get("member_mismatch") else _load_json(WALLED_ZONES, [])
 HUNT_NPC_SECONDS = 25   # per NPC: the walk up, the talk, any quest menu and the dialogue
 
 
@@ -4750,7 +4812,7 @@ async def hunt_side_quests(client) -> bool:
         # never talked to again, at any level.
         visits = {"level": level, "talked": [], "never": visits.get("never", [])}
     talked = set(visits["talked"]) | set(visits.get("never", []))
-    walled = set(_load_json(WALLED_ZONES, [])) | set(_load_json(HUNT_SKIP, []))
+    walled = set(walled_zones()) | set(_load_json(HUNT_SKIP, []))
     start = await client.zone_name()
     world = worlds.world_of(start)
     zones = [start] + [z for z in known_travel_zones(start) if z != start and z not in walled]
