@@ -178,7 +178,7 @@ class Stats:
     async def max_hitpoints(self): return 879
     async def current_mana(self): return self.world.mana
     async def max_mana(self): return 109
-    async def potion_charge(self): return 0.0
+    async def potion_charge(self): return self.world.potions
 
 
 class World:
@@ -188,6 +188,7 @@ class World:
         self.zone, self.at, self.mana, self.health = zone, at, mana, health
         self.mark, self.recall_to, self.cool_down = None, None, 0
         self.keys, self.mobs, self.safety_trips = [], [], 0
+        self.potions = 0.0
 
     async def window(self, root, path):
         if path == heal_here.RECALL_BUTTON:
@@ -337,6 +338,40 @@ class Trips(fakes.EngineTestCase):
         self.assertEqual(self.events("heal_rest_here_left")[0]["reason"], "a mob came near")
         self.assertEqual(self.world.zone, HUB)
         self.assertEqual(self.engine.state["waypoint"]["zone"], RAMP)
+
+    # -- potions out of a duel
+
+    def drink(self):
+        async def use_potion(client):
+            self.world.potions -= 1
+            self.world.health, self.world.mana = 879, 109
+        return mock.patch.object(self.engine.deimos_utils, "use_potion", use_potion)
+
+    def test_the_last_potion_is_kept_for_a_duel(self):
+        # 2026-11-29 05:13:50: drunk at 280 health beside the boss, then none for the boss.
+        self.engine.flags["potions"] = True
+        self.world.potions, self.world.health = 1.0, 280
+        self.world.mobs = [(TOP[0] + 600, TOP[1], TOP[2])]
+        with self.drink():
+            self.assertTrue(self.guard())
+        self.assertEqual(self.world.potions, 1.0)
+        self.assertEqual(self.events("potion_kept")[0]["reason"], "the last one is kept for a duel")
+        self.assertEqual(self.events("heal_choice")[0]["way"], "mark and hub")
+
+    def test_a_spare_potion_is_drunk(self):
+        self.engine.flags["potions"] = True
+        self.world.potions, self.world.health = 2.0, 280
+        with self.drink():
+            self.assertTrue(self.guard())
+        self.assertEqual(self.events("potion_drunk")[0]["potions_left"], 1.0)
+        self.assertEqual(self.world.safety_trips, 0)
+
+    def test_the_last_potion_goes_on_mana_resting_does_not_bring_back(self):
+        self.engine.flags["potions"] = True
+        self.world.potions, self.world.health, self.world.mana = 1.0, 800, 20
+        with self.drink():
+            self.assertTrue(self.guard())
+        self.assertEqual(self.events("potion_drunk")[0]["mana"], 109)
 
     # -- how far he heals
 

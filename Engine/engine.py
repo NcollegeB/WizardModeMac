@@ -432,6 +432,9 @@ def vitals_low(health, max_health, mana, max_mana) -> str | None:
     return None
 
 
+POTIONS_KEPT_FOR_DUELS = 1   # out of a duel the guard leaves this many potions for one (health_guard)
+
+
 def vitals_restored(health, max_health, mana, max_mana, until=RECOVER_UNTIL) -> bool:
     return (max_health <= 0 or health / max_health >= until) and (max_mana <= 0 or mana / max_mana >= MANA_RECOVER_UNTIL)
 
@@ -490,15 +493,25 @@ async def health_guard(client) -> bool:
     if not await is_free(client):
         return True
     if not recovery["potion_tried"] and flags["potions"]:
-        # A potion fills both, and is the quickest way back.
+        # A potion fills both, and is the quickest way back. Out of a duel the last one is kept
+        # for a duel (combat drinks it only when the next hit could kill him), unless mana is
+        # what is low, which resting does not bring back: on 2026-11-29 the guard drank his only
+        # potion at 280 health beside the Chamber of Fire's boss, he fought the boss with none,
+        # and the next quest step started a trip to the Commons for more with 85 gold. Health
+        # comes back by resting near the fight (heal_here.py) in about two minutes.
         recovery["potion_tried"] = True
         with contextlib.suppress(Exception):
-            if await client.stats.potion_charge() >= 1:
+            charge = await client.stats.potion_charge()
+            mana_low = max_mana > 0 and mana / max_mana < MANA_RECOVER_BELOW
+            spare = charge >= 1 + POTIONS_KEPT_FOR_DUELS or (charge >= 1 and mana_low)
+            if spare:
                 await deimos_utils.use_potion(client)
                 await asyncio.sleep(2)
                 health, maximum, mana, max_mana = await vitals(client)
                 emit("potion_drunk", health=health, mana=mana, potions_left=await client.stats.potion_charge())
                 return True
+            if charge >= 1:
+                emit("potion_kept", potions=charge, health=health, mana=mana, reason="the last one is kept for a duel")
     if mana > recovery["last_mp"]:
         recovery.update(last_mp=mana, last_gain=now)  # mana coming back counts as progress too
     recovery["last_mp"] = max(recovery["last_mp"], mana)

@@ -237,6 +237,8 @@ public enum ActivityText {
             default: title = "Going to the hub to rest"
             }
             return ActivityLine(.health, title, join([int("seconds").map { "about \($0) s" }, health()]))
+        case "potion_kept":
+            return ActivityLine(.health, "Keeping the last potion for a duel", health() ?? "")
         case "heal_rest_here_left":
             return ActivityLine(.health, "Stopped resting here", join([text("reason"), health()]))
         // Mark Location before a trip to heal, Recall back after it.
