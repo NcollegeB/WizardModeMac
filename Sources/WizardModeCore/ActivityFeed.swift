@@ -280,6 +280,13 @@ public enum ActivityText {
         case "potion_trip_gave_up":
             return ActivityLine(.problem, "Gave up buying potions",
                                 join([int("gold").map { "\($0) gold" }, int("retry_in_minutes").map { "retry in \($0) min" }]))
+        case "potion_buy_skipped":
+            // Not enough gold for one potion at the price the vendor's window showed.
+            let bought = int("bought") ?? 0
+            return ActivityLine(.health, bought > 0 ? "Bought \(bought) potion\(bought == 1 ? "" : "s"), no gold for more" : "Not enough gold for potions",
+                                join([int("gold").map { "\($0) gold" }, int("price").map { "a potion costs \($0)" }, text("where")]))
+        case "potion_price_seen":
+            return ActivityLine(.health, int("price").map { "Potion price: \($0) gold" } ?? "Potion price seen", int("level").map { "level \($0)" } ?? "")
         case "travel_to_quest_zone":
             return ActivityLine(.movement, "Travelling to \(text("place").map(titleCase) ?? "the quest zone")")
         case "travel_to_quest_zone_done":
