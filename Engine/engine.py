@@ -1093,7 +1093,8 @@ async def guarded_auto_quest_solo(self, *args_, **kwargs):
         return
     if await resume_dungeon(self.client):   # back on his feet after a defeat that sent him out
         return
-    if await spell_training.step(self.client):
+    # A trip to a trainer goes home first: not mid-dungeon (the user: "do not leave mid dungeon").
+    if not mid_dungeon(await self.client.zone_name()) and await spell_training.step(self.client):
         return
     # After training, so the trainer's window and the spellbook are never open together.
     if await deck_update.step(self.client):
@@ -2696,6 +2697,11 @@ def defeated_lately() -> bool:
 DUNGEON_STAY_SAY_SECONDS = 60   # one dungeon_stay line per way out per minute
 
 
+def mid_dungeon(zone) -> bool:
+    """He is in a dungeon: the one dungeon.Inside holds, or the Team Up instance."""
+    return bool(zone) and (INSIDE.holds(zone) or team_instance(zone))
+
+
 async def kept_in_dungeon(client, what, zone=None) -> bool:
     """True when `what` (the dorm, the hub key, a relog, a world trip, a potion trip...) would take
     him out of the dungeon he is in, and so is not done. The user, 2026-11-29: "do not leave mid
@@ -2703,7 +2709,7 @@ async def kept_in_dungeon(client, what, zone=None) -> bool:
     dungeon's own exit is never stopped."""
     with contextlib.suppress(Exception):
         zone = zone or await client.zone_name()
-    if not zone or not (INSIDE.holds(zone) or team_instance(zone)) or defeated_lately():
+    if not mid_dungeon(zone) or defeated_lately():
         return False
     said = state.setdefault("dungeon_stay_said", {})
     if time.time() - said.get(what, 0) >= DUNGEON_STAY_SAY_SECONDS:
