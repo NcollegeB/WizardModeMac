@@ -8,7 +8,7 @@ public struct EngineFlags: Codable, Equatable, Sendable {
     public var sideQuests: Bool
     /// Deimos default: drink a potion when health or mana is low and buy refills in the Commons.
     public var potions: Bool
-    /// Not in Deimos: below 70% health, stop questing, collect wisps and rest until back at 95%.
+    /// Not in Deimos: below 60% health, stop questing, collect wisps and rest until back at 70% (more where the zone's duels cost more).
     public var healthGuard: Bool
     /// Not in Deimos: with automatic login, close and restart a game whose screen has stood still
     /// for three minutes while the engine also saw no progress. Off unless turned on.

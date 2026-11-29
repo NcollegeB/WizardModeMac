@@ -120,6 +120,13 @@ final class ActivityFeedTests: XCTestCase {
                                                                "reason": "not back at the mark"], memory: &memory))
         XCTAssertEqual(failed.category, .problem)
         XCTAssertNil(ActivityText.describeEvent(["kind": "waypoint_left", "reason": "another world"], memory: &memory))
+        let start = try XCTUnwrap(ActivityText.describeEvent(["kind": "health_recovery_start", "health": 475, "max": 879, "until": 615],
+                                                             memory: &memory))
+        XCTAssertTrue(start.detail.hasSuffix("back to 615"), start.detail)
+        XCTAssertNil(ActivityText.describeEvent(["kind": "fight_cost", "zone": "Krokotopia/KT_Hub", "heal_to": 0.7], memory: &memory))
+        let costly = try XCTUnwrap(ActivityText.describeEvent(["kind": "fight_cost", "zone": "Krokotopia/KT_Hub", "heal_to": 0.82],
+                                                              memory: &memory))
+        XCTAssertEqual(costly.title, "Duels here cost more: he heals to 82% before going on")
     }
 
     func testEventsDescribeGearChanges() throws {

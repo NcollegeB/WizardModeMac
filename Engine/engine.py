@@ -33,10 +33,11 @@ in-game gold) unless --no-potions is given or the control file turns them off.
 - auto equip (not in Deimos, off unless --auto-equip): when the backpack or the level changes,
   compare the gear the wizard owns and put on what is better, damage first. A dry run that
   only reports unless --auto-equip-live is given. See auto_equip.py.
-- health guard (not in Deimos, on unless --no-health-guard): below 70% health the
+- health guard (not in Deimos, on unless --no-health-guard): below 60% health the
   wizard stops questing, collects health wisps, and rests where health regenerates
   (using the game's own home teleport in home's world, and its Go To Hub key to the
-  world's hub elsewhere, if nothing else helps) until back at 95%. Home, hubs and wisps
+  world's hub elsewhere, if nothing else helps) until back at 70% (more where the zone's
+  duels cost more; heal_here.py). Home, hubs and wisps
   come from the game's data and what the engine has seen: see places.py.
   Deimos alone walks a low-level wizard without potions straight back into the fight.
 - Team Up after a loss (not in Deimos, off unless --team-up-after-loss): after the
@@ -385,12 +386,13 @@ def read_control(client):
         emit("flags", **flags)
 
 
-# Deimos calls a potion "needed" below 55%. A low-level wizard that walked into the
-# Rattlebones fight at 66% beat the boss and then lost to his minion, so the guard
-# starts earlier and fills nearly all the way.
+# Deimos calls a potion "needed" below 55%. The guard stops questing below 60% (the user,
+# 2026-11-29: "maybe just like if he is above 60% he keeps questing"; it was 70%, and he healed
+# to 95% every time) and lets him go on at 70%, or higher where this zone's duels have cost more
+# (heal_here.heal_target). The wisps are taken up to 95%: they cost nothing.
 DOOR_CLEARANCE = teleport_governor.limit("door_clearance")   # a door volume is a sphere of about 200; walk no nearer
-RECOVER_BELOW = 0.70
-RECOVER_UNTIL = 0.95
+RECOVER_BELOW = heal_here.HEAL_FROM
+RECOVER_UNTIL = heal_here.HEAL_MOST
 # Mana too (the user, 2026-11-25: "he is out of mana rn"). He had walked into Triton Avenue with
 # 6 of 100 mana, could cast nothing and lost. Below 30% the guard holds questing as it does for
 # health, and lets go at 80%: a potion if he has one, then mana wisps, then rest in the hub.
@@ -430,8 +432,27 @@ def vitals_low(health, max_health, mana, max_mana) -> str | None:
     return None
 
 
-def vitals_restored(health, max_health, mana, max_mana) -> bool:
-    return (max_health <= 0 or health / max_health >= RECOVER_UNTIL) and (max_mana <= 0 or mana / max_mana >= MANA_RECOVER_UNTIL)
+def vitals_restored(health, max_health, mana, max_mana, until=RECOVER_UNTIL) -> bool:
+    return (max_health <= 0 or health / max_health >= until) and (max_mana <= 0 or mana / max_mana >= MANA_RECOVER_UNTIL)
+
+
+FIGHT_COSTS = LEARNED.handle("fight-costs")
+
+
+def health_wanted(zone) -> float:
+    """The share of his health the guard heals to before questing goes on from `zone`."""
+    with contextlib.suppress(Exception):
+        return heal_here.heal_target((FIGHT_COSTS.read({}) or {}).get(zone))
+    return heal_here.HEAL_TO
+
+
+def note_fight_cost(zone, start, end, maximum):
+    """What one duel in `zone` took (heal_here.fight_cost_step), kept for health_wanted."""
+    with contextlib.suppress(Exception):
+        learned, share = heal_here.fight_cost_step(FIGHT_COSTS.read({}) or {}, zone, start, end, maximum)
+        if share is not None:
+            FIGHT_COSTS.write(learned)
+            emit("fight_cost", zone=zone, start=start, end=end, share=share, heal_to=heal_here.heal_target(learned[zone]))
 
 
 async def health_guard(client) -> bool:
@@ -453,11 +474,13 @@ async def health_guard(client) -> bool:
         if why is None:
             await back_from_healing(client)   # well again, but a duel or a dialogue held up the Recall
             return False
+        zone = await client.zone_name()
         recovery.update(active=True, last_hp=health, last_mp=mana, last_gain=now, left_the_street=False, potion_tried=False,
-                        rest_here=None)
+                        rest_here=None, until=health_wanted(zone))
         emit("health_recovery_start", health=health, max=maximum, mana=mana, max_mana=max_mana, low=why,
-             zone=await client.zone_name())
-    if vitals_restored(health, maximum, mana, max_mana):
+             zone=zone, until=round(recovery["until"] * maximum))
+    until = recovery.get("until") or heal_here.HEAL_TO   # for the zone he left from, not the hub he rests in
+    if vitals_restored(health, maximum, mana, max_mana, until):
         recovery["active"] = False
         emit("health_recovery_done", health=health, max=maximum, mana=mana, max_mana=max_mana,
              rested_here=bool(recovery.get("rest_here")))
@@ -504,8 +527,8 @@ async def health_guard(client) -> bool:
         if wisps:
             await asyncio.sleep(1)
         health, maximum, mana, max_mana = await vitals(client)
-        if not vitals_restored(health, maximum, mana, max_mana) and await is_free(client):
-            choice = await quickest_heal(client, health, maximum, mana)
+        if not vitals_restored(health, maximum, mana, max_mana, until) and await is_free(client):
+            choice = await quickest_heal(client, health, maximum, mana, until)
             emit("heal_choice", way=choice["way"], seconds=choice["seconds"], other=choice["other"], wisps=len(wisps),
                  health=health, max=maximum, zone=zone)
             if choice["way"] == "rest here":
@@ -542,7 +565,7 @@ async def health_guard(client) -> bool:
             await asyncio.sleep(0.4)
         recovery["last_gain"] = now - 3  # give the wisps a moment before trying anything else
         return True
-    if health / maximum >= RECOVER_UNTIL and max_mana > 0 and mana / max_mana < MANA_RECOVER_UNTIL:
+    if health / maximum >= until and max_mana > 0 and mana / max_mana < MANA_RECOVER_UNTIL:
         # Health is back but mana is not, and mana does not come back by resting (2026-11-25:
         # 0 of 100 for minutes in the hub while health refilled). With no potion and no gold
         # for one, mana wisps are the way: go where they are.
@@ -922,12 +945,12 @@ async def mob_spots(client) -> list:
     return spots
 
 
-async def quickest_heal(client, health, maximum, mana):
-    """heal_here.quickest_heal for where he stands now: no mob near him, and a mark he can make
-    (mana for it, and the Recall button's cool-down not running)."""
+async def quickest_heal(client, health, maximum, mana, until=heal_here.HEAL_TO):
+    """heal_here.quickest_heal for where he stands now, up to `until` of his health: no mob near
+    him, and a mark he can make (mana for it, and the Recall button's cool-down not running)."""
     safe = heal_here.mobs_clear(await standing_at(client), await mob_spots(client))
     can_mark = mana > 0 and (await recall_button(client))[1] <= 0
-    return heal_here.quickest_heal(RECOVER_UNTIL * maximum - health, safe, can_mark, HEAL_RATES.read({}))
+    return heal_here.quickest_heal(until * maximum - health, safe, can_mark, HEAL_RATES.read({}))
 
 
 def resting_place(zone) -> bool:
@@ -3327,8 +3350,9 @@ async def combat_loop(client):
             await asyncio.sleep(1)
         if await client.in_battle():
             logger.debug(f"Client {client.title} in combat, handling combat.")
-            before = {"zone": await client.zone_name(), "objective": state.get("quest_objective")}
-            emit("combat_start", health=await client.stats.current_hitpoints(), position=str(await client.body.position()))
+            before = {"zone": await client.zone_name(), "objective": state.get("quest_objective"),
+                      "health": await client.stats.current_hitpoints()}
+            emit("combat_start", health=before["health"], position=str(await client.body.position()))
             battle = make_battle(client)
             report = asyncio.create_task(report_combat_reads(client))
             timeline = asyncio.create_task(card_timeline(client)) if CARD_TIMELINE else None
@@ -3338,7 +3362,10 @@ async def combat_loop(client):
                 report.cancel()
                 if timeline is not None:
                     timeline.cancel()
-            emit("combat_end", health=await client.stats.current_hitpoints())
+            after = await client.stats.current_hitpoints()
+            emit("combat_end", health=after)
+            with contextlib.suppress(Exception):
+                note_fight_cost(before["zone"], before["health"], after, await client.stats.max_hitpoints())
             with contextlib.suppress(Exception):
                 await note_duel_outcome(client, before)
 

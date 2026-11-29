@@ -49,7 +49,7 @@ class Rules(unittest.TestCase):
 class Quickest(unittest.TestCase):
     """heal_here.quickest_heal: 54% of 879 at 04:36Z, no wisps."""
 
-    DEFICIT = 0.95 * 879 - 475
+    DEFICIT = 0.70 * 879 - 475
 
     def test_with_mobs_near_the_hub_with_a_mark(self):
         choice = heal_here.quickest_heal(self.DEFICIT, safe_here=False, can_mark=True)
@@ -75,6 +75,40 @@ class Quickest(unittest.TestCase):
         self.assertTrue(heal_here.mobs_clear(TOP, [(TOP[0] + heal_here.MOBS_CLEAR + 1, TOP[1], TOP[2])]))
         self.assertFalse(heal_here.mobs_clear(TOP, [(TOP[0] + 500, TOP[1], TOP[2])]))
         self.assertFalse(heal_here.mobs_clear(None, []), "where he stands unknown: not safe")
+
+
+class HowFar(unittest.TestCase):
+    """The user, 2026-11-29: "is there any other way to maybe make it so he doesnt heal to full
+    every time" "maybe just like if he is above 60% he keeps questing"."""
+
+    def test_he_heals_from_60_to_70_percent(self):
+        self.assertEqual((heal_here.HEAL_FROM, heal_here.heal_target(None), heal_here.heal_target([])), (0.60, 0.70, 0.70))
+
+    def test_further_where_the_zone_s_duels_cost_more(self):
+        self.assertEqual(heal_here.heal_target([0.463]), 0.70, "the Nirini duel (879 to 472) is covered at 70%")
+        self.assertEqual(heal_here.heal_target([0.2, 0.72, 0.3]), 0.82)
+        self.assertEqual(heal_here.heal_target([0.99]), 0.95, "never past 95%")
+        self.assertEqual(heal_here.heal_target([0.9, 0.2, 0.2, 0.2]), 0.70, "the last three only")
+
+    def test_what_a_duel_cost(self):
+        learned, share = heal_here.fight_cost_step({}, RAMP, 879, 472, 879)
+        self.assertEqual((share, learned), (0.463, {RAMP: [0.463]}))
+        learned, share = heal_here.fight_cost_step(learned, RAMP, 600, 1, 879)
+        self.assertEqual(share, round(600 / 879, 3), "a lost duel cost at least all he went in with")
+        learned, share = heal_here.fight_cost_step(learned, RAMP, 500, 650, 879)
+        self.assertEqual(share, 0.0, "a duel he healed in cost nothing")
+        learned, _ = heal_here.fight_cost_step(learned, RAMP, 879, 800, 879)
+        self.assertEqual(len(learned[RAMP]), heal_here.FIGHTS_KEPT)
+        self.assertEqual(heal_here.fight_cost_step(learned, None, 879, 800, 879), (learned, None))
+
+    def test_the_zones_kept_are_the_latest(self):
+        learned = {}
+        for n in range(heal_here.ZONES_KEPT + 5):
+            learned, _ = heal_here.fight_cost_step(learned, f"Z{n}", 500, 400, 879)
+        learned, _ = heal_here.fight_cost_step(learned, "Z10", 500, 400, 879)
+        self.assertEqual(len(learned), heal_here.ZONES_KEPT)
+        self.assertNotIn("Z0", learned)
+        self.assertEqual(list(learned)[-1], "Z10")
 
 
 class Rates(unittest.TestCase):
@@ -203,8 +237,9 @@ class Trips(fakes.EngineTestCase):
                             ("home_leads_to", mock.AsyncMock(return_value=None)), ("zone_map", lambda zone: {})):
             self.patch(engine, name, value)
         self.patch(engine.PLACES, "rest_zones", lambda: {HUB})
-        engine.HEAL_RATES.write({})
-        self.addCleanup(engine.HEAL_RATES.write, {})
+        for store in (engine.HEAL_RATES, engine.FIGHT_COSTS):
+            store.write({})
+            self.addCleanup(store.write, {})
         engine.state["waypoint"] = None
         engine.recovery.update(active=False, rest_here=None, left_the_street=False, dorm_tried=0.0, regen_sample=None,
                                potion_tried=False, hub_zone=None, last_hp=0, last_mp=0, last_gain=0.0)
@@ -302,6 +337,39 @@ class Trips(fakes.EngineTestCase):
         self.assertEqual(self.events("heal_rest_here_left")[0]["reason"], "a mob came near")
         self.assertEqual(self.world.zone, HUB)
         self.assertEqual(self.engine.state["waypoint"]["zone"], RAMP)
+
+    # -- how far he heals
+
+    def test_above_60_percent_questing_goes_on(self):
+        self.world.health = 540   # 61%
+        self.assertFalse(self.guard())
+        self.assertEqual(self.events("health_recovery_start"), [])
+
+    def test_he_goes_on_at_70_percent_not_95(self):
+        self.world.mobs = [(TOP[0] + 600, TOP[1], TOP[2])]
+        self.guard()
+        self.assertEqual(self.events("health_recovery_start")[0]["until"], round(0.70 * 879))
+        self.world.health = 610
+        self.assertTrue(self.guard(), "69%: still resting in the hub")
+        self.world.health = 616
+        self.assertFalse(self.guard())
+        self.assertEqual((self.world.zone, self.world.at), (RAMP, TOP), "recalled at 70%")
+
+    def test_where_duels_cost_more_he_heals_further(self):
+        self.engine.note_fight_cost(RAMP, 879, 246, 879)   # 72% of his health in one duel
+        self.assertEqual(self.events("fight_cost")[0]["heal_to"], 0.82)
+        self.world.mobs = [(TOP[0] + 600, TOP[1], TOP[2])]
+        self.guard()
+        self.world.health = 700
+        self.assertTrue(self.guard(), "80%: not enough for the ramp's duels")
+        self.world.health = 721
+        self.assertFalse(self.guard())
+
+    def test_a_duel_s_cost_is_learned_in_the_combat_loop(self):
+        with open(fakes.ENGINE_FILE, encoding="utf-8") as f:
+            source = f.read()
+        loop = source[source.index("async def combat_loop"):source.index("async def dialogue_loop")]
+        self.assertIn('note_fight_cost(before["zone"], before["health"], after,', loop)
 
     def test_health_is_learned_out_of_duels_only(self):
         # Above the guard's line, out on the ramp: questing goes on, and the rates are learned.

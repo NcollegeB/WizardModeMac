@@ -153,3 +153,38 @@ def quickest_heal(deficit, safe_here, can_mark, learned=None) -> dict:
         options["hub"] = TRIP_SECONDS + WALK_BACK_GUESS + deficit / rest
     way = min(options, key=options.get)
     return {"way": way, "seconds": round(options[way]), "other": {k: round(v) for k, v in options.items() if k != way}}
+
+
+# How much health to get back (the user, 2026-11-29: "is there any other way to maybe make it so
+# he doesnt heal to full every time" "maybe just like if he is above 60% he keeps questing").
+# Below 60% he stops to heal, and goes on at 70%, or more where the fights of the zone he left
+# from have cost more than 60% of his health could cover: the worst of the last three there,
+# plus a tenth of his health, at most 95%.
+HEAL_FROM = 0.60
+HEAL_TO = 0.70
+FIGHT_MARGIN = 0.10
+HEAL_MOST = 0.95
+FIGHTS_KEPT = 3            # per zone
+ZONES_KEPT = 300
+
+
+def heal_target(costs) -> float:
+    """The share of his health to heal to, for a zone whose last fights cost `costs` (shares of
+    his health, newest last)."""
+    worst = max((costs or [])[-FIGHTS_KEPT:], default=0.0)
+    return round(min(HEAL_MOST, max(HEAL_TO, worst + FIGHT_MARGIN)), 3)
+
+
+def fight_cost_step(learned, zone, start, end, maximum) -> tuple:
+    """One duel in `zone`, from `start` to `end` health: (the costs kept, the share it cost).
+    A duel lost (5% of his health or less left) cost at least all he went in with."""
+    if not zone or maximum <= 0 or start is None or end is None:
+        return learned, None
+    lost = end <= max(1, maximum * 0.05)
+    share = round(max(0.0, (start if lost else start - end) / maximum), 3)
+    learned = dict(learned or {})
+    costs = (list(learned.pop(zone, [])) + [share])[-FIGHTS_KEPT:]
+    learned[zone] = costs   # newest zone last
+    while len(learned) > ZONES_KEPT:
+        learned.pop(next(iter(learned)))
+    return learned, share
