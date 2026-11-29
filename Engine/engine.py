@@ -2578,6 +2578,7 @@ INSIDE = dungeon.Inside()
 GUARDS = dungeon.GuardTally()
 FOUNTAINS = LEARNED.handle("fountains")
 DUNGEON_WATCH_SECONDS = 1.0
+ROOM_LOOK_SECONDS = 20.0     # a small room or building with no enemies seen yet is looked at this long
 GUARD_STEPS = 6              # looks (and steps forward) once beside an enemy, for its duel to start
 GUARD_ARRIVE = 300.0         # this near an enemy he steps into its circle instead of walking on
 DEFEAT_FIGHT_NEAR = 1500.0   # live enemies this near the spot of a lost team duel: the team still fights
@@ -2611,6 +2612,17 @@ def team_instance(zone) -> bool:
     return team_up.get("instance") == zone or (INSIDE.holds(zone) and INSIDE.why == "team up")
 
 
+def spiral_door_room(zone) -> bool:
+    """A world's Spiral door room (the navigator's ZONEDOOR zones: KT_WorldTeleporter,
+    WC_Ravenwood_Teleporter...), which is never a dungeon."""
+    if "spiral_rooms" not in state:
+        rooms = set()
+        with contextlib.suppress(Exception):
+            rooms = set(worlds.spiral_door_zones(navigator_data("uniqueObjectLocations.txt")).values())
+        state["spiral_rooms"] = rooms
+    return bool(zone) and zone in state["spiral_rooms"]
+
+
 async def zone_size(zone):
     """The span of the zone's walking map (dungeon.zone_span), read once per zone off the event
     loop and logged (zone_size), so the small-room line can be checked against real zones."""
@@ -2621,20 +2633,26 @@ async def zone_size(zone):
             spans[zone] = await asyncio.to_thread(dungeon.zone_span, zone)
         span = spans[zone]
         emit("zone_size", zone=zone, span=None if span is None else round(span),
-             inside=dungeon.enclosed_here(zone, span, team_instance(zone)))
+             inside=dungeon.enclosed_here(zone, span, team_instance(zone), spiral_door_room(zone)),
+             spiral_door=spiral_door_room(zone) or None)
     return spans.get(zone)
 
 
 async def inside_reason(client, zone=None):
     """Why he counts as inside where he is (dungeon.inside_why), or None."""
     zone = zone or await client.zone_name()
-    return dungeon.inside_why(zone, await zone_size(zone), INSIDE, team_instance(zone))
+    return dungeon.inside_why(zone, await zone_size(zone), INSIDE, team_instance(zone), spiral_door_room(zone))
 
 
 async def dungeon_watch_loop(client):
     """Follows the zones he is in for dungeon.Inside (held through a dungeon's inner doors). It
-    only reads where he is."""
-    previous = None
+    only reads where he is.
+
+    A step into a small room or a building starts a dungeon only once enemies are seen in it:
+    the zone is looked at for ROOM_LOOK_SECONDS (enemies can show a moment after the load), and
+    with none it counts as open (live, 2026-11-29: Krokotopia's Spiral door room, 4,845 units
+    across and with no enemies, was taken for a dungeon)."""
+    previous, looking = None, (None, 0.0)
     while True:
         await asyncio.sleep(DUNGEON_WATCH_SECONDS)
         try:
@@ -2643,7 +2661,15 @@ async def dungeon_watch_loop(client):
             zone = await client.zone_name()
             if not zone or zone == previous:
                 continue
-            here = dungeon.enclosed_here(zone, await zone_size(zone), team_instance(zone))
+            if looking[0] != zone:
+                looking = (zone, time.time())
+            span, passage, team = await zone_size(zone), spiral_door_room(zone), team_instance(zone)
+            mobs = None
+            if not INSIDE.active and dungeon.enclosed_here(zone, span, team, passage) in ("small room", "building"):
+                mobs = len(await live_mobs(client))
+                if not mobs and time.time() - looking[1] < ROOM_LOOK_SECONDS:
+                    continue   # looked at again in a moment
+            here = dungeon.enclosed_here(zone, span, team, passage, mobs)
             note_dungeon(INSIDE.moved(zone, previous, here, home=at_home(zone), now=time.time()))
             previous = zone
         except asyncio.CancelledError:

@@ -12,10 +12,12 @@ always find".
 
 Run: python3 -m unittest discover -s Tests/EngineTests
 """
+import contextlib
 import os
 import struct
 import sys
 import tempfile
+import time
 import unittest
 import zlib
 from unittest import mock
@@ -30,6 +32,7 @@ STREET = "WizardCity/WC_Streets/WC_Triton"
 DUNGEON = "WizardCity/WC_Streets/WC_Sunken_City"
 TOWER = "WizardCity/WC_Streets/Interiors/WC_Sunken_City_T2"
 DORM = "WizardCity/Interiors/WC_Housing_Dorm_Interior"
+SPIRAL = "Krokotopia/KT_WorldTeleporter"
 # The tower as the run saw it: in at the door, the arrow across the room, the wraiths on the way.
 DOOR, ARROW, WRAITHS = (7.0, -918.0, 2.0), (288.0, 882.0, 2.0), (-38.0, -551.0, 2.0)
 
@@ -81,6 +84,14 @@ class ZoneSize(unittest.TestCase):
         self.assertIsNone(dungeon.enclosed_here(STREET, 30000.0))
         self.assertEqual(dungeon.enclosed_here("WizardCity/WC_Cave", 2500.0), "small room", "a room with no building name")
         self.assertEqual(dungeon.enclosed_here(DUNGEON, 30000.0, team_instance=True), "team instance")
+
+    def test_the_spiral_door_room_and_rooms_with_no_enemies_are_not_inside(self):
+        # Live, 2026-11-29: Krokotopia's Spiral door room, 4,845 units across, was taken for a room.
+        self.assertIsNone(dungeon.enclosed_here(SPIRAL, 4845.0, passage=True))
+        self.assertIsNone(dungeon.enclosed_here(TOWER, 3000.0, mobs=0), "nothing to fight through")
+        self.assertEqual(dungeon.enclosed_here(TOWER, 3000.0, mobs=2), "small room")
+        self.assertEqual(dungeon.enclosed_here(TOWER, 3000.0, mobs=None), "small room", "not counted: by its size")
+        self.assertIsNone(dungeon.inside_why(SPIRAL, 4845.0, dungeon.Inside(), passage=True))
 
 
 class InsideTheDungeon(unittest.TestCase):
@@ -233,7 +244,7 @@ class RoomCase(fakes.EngineTestCase):
             await real_sleep(0)
 
         async def zone_size(zone):
-            return {TOWER: 3000.0, STREET: 30000.0, DUNGEON: 30000.0}.get(zone)
+            return {TOWER: 3000.0, STREET: 30000.0, DUNGEON: 30000.0, SPIRAL: 4845.0}.get(zone)
 
         async def live_mobs(client):
             return [(dungeon.mob_key(spot), spot, name) for name, spot in self.room.mobs.items()]
@@ -570,6 +581,43 @@ class GuardedItem(RoomCase):
         guarded = self.events("collectible_guarded")
         self.assertEqual((len(guarded), guarded[0]["inside"]), (1, None))
         self.assertEqual(self.events("collectible_no_prompt_beside"), [], "not counted as refused")
+
+
+class WatchingTheZones(RoomCase):
+    """dungeon_watch_loop: a step from a street into a room starts a dungeon only with enemies in it."""
+
+    def watch(self, steps):
+        """Run the watch through `steps`, [(zone, mobs, seconds there)], and return the events."""
+        engine, room, client = self.engine, self.room, self.game()
+
+        async def scenario():
+            task = engine.asyncio.ensure_future(engine.dungeon_watch_loop(client))
+            for zone, mobs, seconds in steps:
+                room.zone, room.mobs = zone, dict(mobs)
+                end = time.time() + seconds
+                while time.time() < end:
+                    await engine.asyncio.sleep(0)
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+
+        with mock.patch.object(self.engine, "ROOM_LOOK_SECONDS", 0.2):
+            self.run_async(scenario())
+        return [e["kind"] for e in self.events() if e["kind"].startswith("dungeon_")]
+
+    def test_the_spiral_door_room_is_not_a_dungeon(self):
+        self.engine.state["spiral_rooms"] = {SPIRAL}
+        self.assertEqual(self.watch([(STREET, {}, 0.05), (SPIRAL, {}, 0.4), (STREET, {}, 0.05)]), [])
+        self.assertFalse(self.engine.INSIDE.active)
+
+    def test_a_room_with_no_enemies_is_not_a_dungeon(self):
+        self.assertEqual(self.watch([(STREET, {}, 0.05), (TOWER, {}, 0.4)]), [])
+        self.assertFalse(self.engine.INSIDE.active)
+
+    def test_enemies_that_show_a_moment_after_the_load_start_it(self):
+        kinds = self.watch([(STREET, {}, 0.05), (TOWER, {}, 0.05), (TOWER, {"Wailing Wraith": WRAITHS}, 0.1)])
+        self.assertEqual(kinds, ["dungeon_entered"])
+        self.assertTrue(self.engine.INSIDE.holds(TOWER))
 
 
 class DungeonBox(RoomCase):

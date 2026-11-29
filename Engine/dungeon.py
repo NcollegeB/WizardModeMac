@@ -140,13 +140,20 @@ def is_building(zone) -> bool:
     return BUILDING_PART in [part.lower() for part in (zone or "").split("/")]
 
 
-def enclosed_here(zone, span, team_instance=False) -> str | None:
+def enclosed_here(zone, span, team_instance=False, passage=False, mobs=None) -> str | None:
     """Why `zone` counts as inside on its own, or None: "team instance", "small room" or
-    "building". The dungeon he is in (Inside) is the other way to be inside."""
+    "building". The dungeon he is in (Inside) is the other way to be inside.
+
+    `passage`: the zone is a world's Spiral door room (the game data's ZONEDOOR zones), which is
+    never a dungeon. Live, 2026-11-29: Krokotopia's (span 4,845) was taken for a small room.
+    `mobs`: the live enemies counted in it, None when not counted. A room or building where none
+    is seen has nothing to fight through, so its size and name alone do not make it a dungeon."""
     if not zone:
         return None
     if team_instance:
         return "team instance"
+    if passage or mobs == 0:
+        return None
     if span is not None and span <= SMALL_ROOM_SPAN:
         return "small room"
     if is_building(zone) and (span is None or span <= BUILDING_MOST_SPAN):
@@ -216,10 +223,10 @@ class Inside:
         return None
 
 
-def inside_why(zone, span, inside: Inside, team_instance=False) -> str | None:
+def inside_why(zone, span, inside: Inside, team_instance=False, passage=False) -> str | None:
     """Why he counts as inside in `zone` now (the room, the building, the team's instance or the
     dungeon he is in), or None outside."""
-    here = enclosed_here(zone, span, team_instance)
+    here = enclosed_here(zone, span, team_instance, passage)
     if here:
         return here
     if inside.holds(zone):
